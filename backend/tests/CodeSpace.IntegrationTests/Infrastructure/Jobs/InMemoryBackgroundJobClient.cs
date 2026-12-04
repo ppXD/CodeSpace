@@ -156,16 +156,16 @@ public sealed class InMemoryBackgroundJobClient : ICodeSpaceBackgroundJobClient
         Record(typeof(T), methodCall.Body);
 
     public string Schedule(Expression<Func<Task>> methodCall, TimeSpan delay, string queue = HangfireConstants.DefaultQueue) =>
-        Record(typeof(object), methodCall.Body);
+        Record(typeof(object), methodCall.Body, queue);
 
     public string Schedule(Expression<Func<Task>> methodCall, DateTimeOffset enqueueAt, string queue = HangfireConstants.DefaultQueue) =>
-        Record(typeof(object), methodCall.Body);
+        Record(typeof(object), methodCall.Body, queue);
 
     public string Schedule<T>(Expression<Func<T, Task>> methodCall, TimeSpan delay, string queue = HangfireConstants.DefaultQueue) =>
-        Record(typeof(T), methodCall.Body);
+        Record(typeof(T), methodCall.Body, queue);
 
     public string Schedule<T>(Expression<Func<T, Task>> methodCall, DateTimeOffset enqueueAt, string queue = HangfireConstants.DefaultQueue) =>
-        Record(typeof(T), methodCall.Body);
+        Record(typeof(T), methodCall.Body, queue);
 
     public string ContinueJobWith(string parentJobId, Expression<Func<Task>> methodCall, string queue = HangfireConstants.DefaultQueue) =>
         Record(typeof(object), methodCall.Body);

@@ -1195,6 +1195,7 @@ public sealed class AgentRunReattachFlowTests : IDisposable
     private sealed class FixedFleetGate(bool supported) : IFleetCapabilities
     {
         public bool AllWorkersSupport(string capability) => supported;
+        public bool AnyWorkerSupports(string capability) => supported;
     }
 
     private sealed class RecordingLogCaptureBridge : IAgentRunLogCaptureBridge

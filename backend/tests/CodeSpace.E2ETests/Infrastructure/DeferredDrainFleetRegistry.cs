@@ -17,5 +17,5 @@ public sealed class DeferredDrainFleetRegistry : IWorkerFleetRegistry
     public bool ObservesFleet => true;
 
     /// <summary>One server with no recorded heartbeat — the rules take it as alive — listening where the drain runs jobs, with every marker this build advertises.</summary>
-    public IReadOnlyList<WorkerServerHeartbeat> ReadServers() => [new("deferred-job-drain", [HangfireConstants.DefaultQueue, HangfireConstants.AgentQueue, .. FleetCapabilityMarkers.Advertised], null)];
+    public IReadOnlyList<WorkerServerHeartbeat> ReadServers() => [new("deferred-job-drain", [HangfireConstants.WorkflowQueue, HangfireConstants.DefaultQueue, HangfireConstants.AgentQueue, .. FleetCapabilityMarkers.Advertised], null)];
 }

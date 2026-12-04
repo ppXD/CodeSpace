@@ -87,6 +87,19 @@ public sealed class FleetCapabilitiesTests
     }
 
     [Fact]
+    public void Any_worker_supports_is_true_in_a_mixed_fleet_and_false_when_only_legacy_or_unreadable()
+    {
+        var clock = new FakeTimeProvider(new DateTimeOffset(2026, 10, 13, 12, 0, 0, TimeSpan.Zero));
+        var mixed = new FleetCapabilities(new ScriptedRegistry(clock, () => [Live("new", "workflows", "default"), Live("old", "default")]), clock, NullLogger<FleetCapabilities>.Instance);
+        var legacyOnly = new FleetCapabilities(new ScriptedRegistry(clock, () => [Live("old", "default")]), clock, NullLogger<FleetCapabilities>.Instance);
+        var unreadable = new FleetCapabilities(new ScriptedRegistry(clock, () => throw new InvalidOperationException("down")), clock, NullLogger<FleetCapabilities>.Instance);
+
+        mixed.AnyWorkerSupports("workflows").ShouldBeTrue("one current control worker is enough to drain the guarded workflow queue");
+        legacyOnly.AnyWorkerSupports("workflows").ShouldBeFalse("during a full rollback to pre-guard workers only default is polled");
+        unreadable.AnyWorkerSupports("workflows").ShouldBeFalse("when the fleet cannot be read, fall back to the queue every worker polls");
+    }
+
+    [Fact]
     public void The_hangfire_registry_observes_a_fleet_only_over_job_storage() => new HangfireWorkerFleetRegistry().ObservesFleet.ShouldBeFalse();
 
     private static Func<DateTimeOffset, WorkerServerHeartbeat> Live(string id, params string[] queues) => now => new WorkerServerHeartbeat(id, queues, now.UtcDateTime);

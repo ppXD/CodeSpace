@@ -8,4 +8,10 @@ namespace CodeSpace.Core.Services.Fleet;
 public interface IFleetCapabilities
 {
     bool AllWorkersSupport(string capability);
+
+    /// <summary>
+    /// Whether at least one live job server advertises <paramref name="capability"/> (a queue it polls or a marker it
+    /// carries). True when the host observes no fleet at all (an in-process test host with no job storage).
+    /// </summary>
+    bool AnyWorkerSupports(string capability);
 }

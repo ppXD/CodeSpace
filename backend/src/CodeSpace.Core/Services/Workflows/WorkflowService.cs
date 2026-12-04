@@ -486,7 +486,7 @@ public sealed class WorkflowService : IWorkflowService, IScopedDependency
         if (node.ParentId != null)
             throw new RerunTargetNotFoundException($"Node '{mapNodeId}' is inside a container; only a top-level map's branch can be re-run.");
 
-        if (_nodeRegistry.Resolve(node.TypeKey).Manifest.Kind != NodeKind.Map)
+        if (!_nodeRegistry.Contains(node.TypeKey) || _nodeRegistry.Resolve(node.TypeKey).Manifest.Kind != NodeKind.Map)
             throw new RerunTargetNotFoundException($"Node '{mapNodeId}' is not a map; map-branch rerun requires a flow.map target.");
     }
 
@@ -781,7 +781,7 @@ public sealed class WorkflowService : IWorkflowService, IScopedDependency
         var typeByNode = definition.Nodes.ToDictionary(n => n.Id, n => n.TypeKey);
 
         var blocked = plan.ReRunNodeIds
-            .Where(id => typeByNode.TryGetValue(id, out var typeKey) && IsRerunUnsupported(_nodeRegistry.Resolve(typeKey).Manifest, id, exemptMapId))
+            .Where(id => typeByNode.TryGetValue(id, out var typeKey) && (!_nodeRegistry.Contains(typeKey) || IsRerunUnsupported(_nodeRegistry.Resolve(typeKey).Manifest, id, exemptMapId)))
             .OrderBy(id => id)
             .ToList();
 
