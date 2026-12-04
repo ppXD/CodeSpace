@@ -1,5 +1,6 @@
 using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Services.Fleet;
 using CodeSpace.Core.Services.Jobs;
 using CodeSpace.Core.Services.Workflows.Engine;
 using CodeSpace.Messages.Enums;
@@ -16,12 +17,14 @@ public sealed class WorkflowRunDispatcher : IWorkflowRunDispatcher, IScopedDepen
 {
     private readonly CodeSpaceDbContext _db;
     private readonly ICodeSpaceBackgroundJobClient _backgroundJobClient;
+    private readonly IFleetCapabilities _fleet;
     private readonly ILogger<WorkflowRunDispatcher> _logger;
 
-    public WorkflowRunDispatcher(CodeSpaceDbContext db, ICodeSpaceBackgroundJobClient backgroundJobClient, ILogger<WorkflowRunDispatcher> logger)
+    public WorkflowRunDispatcher(CodeSpaceDbContext db, ICodeSpaceBackgroundJobClient backgroundJobClient, IFleetCapabilities fleet, ILogger<WorkflowRunDispatcher> logger)
     {
         _db = db;
         _backgroundJobClient = backgroundJobClient;
+        _fleet = fleet;
         _logger = logger;
     }
 
@@ -63,8 +66,9 @@ public sealed class WorkflowRunDispatcher : IWorkflowRunDispatcher, IScopedDepen
         // longer threshold (Enqueued + last_modified < now-10min → re-dispatch).
         try
         {
-            var jobId = _backgroundJobClient.Enqueue<IWorkflowEngine>(e => e.ExecuteRunAsync(runId, CancellationToken.None));
-            _logger.LogInformation("WorkflowRunDispatcher: run {RunId} enqueued as background job {JobId}", runId, jobId);
+            var queue = await ResolveDispatchQueueAsync(runId, cancellationToken).ConfigureAwait(false);
+            var jobId = _backgroundJobClient.Enqueue<IWorkflowEngine>(e => e.ExecuteRunAsync(runId, CancellationToken.None), queue);
+            _logger.LogInformation("WorkflowRunDispatcher: run {RunId} enqueued as background job {JobId} on queue '{Queue}'", runId, jobId, queue);
             return true;
         }
         catch (Exception ex)
@@ -108,5 +112,20 @@ public sealed class WorkflowRunDispatcher : IWorkflowRunDispatcher, IScopedDepen
     {
         _logger.LogInformation("WorkflowRunDispatcher: run {RunId} not dispatched — it is a sub-workflow whose parent run has finished, so nothing is waiting for it", runId);
         return false;
+    }
+
+    private async Task<string> ResolveDispatchQueueAsync(Guid runId, CancellationToken cancellationToken)
+    {
+        var pointer = await _db.WorkflowRun.AsNoTracking()
+            .Where(r => r.Id == runId)
+            .Select(r => new { r.WorkflowId, r.WorkflowVersion, r.DefinitionSnapshotJson })
+            .SingleOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var definition = pointer is null
+            ? null
+            : await WorkflowDispatchQueue.TryLoadDefinitionAsync(_db, pointer.WorkflowId, pointer.WorkflowVersion, pointer.DefinitionSnapshotJson, cancellationToken).ConfigureAwait(false);
+
+        return WorkflowDispatchQueue.Select(definition, _fleet);
     }
 }

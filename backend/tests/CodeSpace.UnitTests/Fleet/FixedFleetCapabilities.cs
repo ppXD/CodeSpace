@@ -16,4 +16,10 @@ public sealed class FixedFleetCapabilities(bool supported) : IFleetCapabilities
         Asks++;
         return supported;
     }
+
+    public bool AnyWorkerSupports(string capability)
+    {
+        Asks++;
+        return supported;
+    }
 }

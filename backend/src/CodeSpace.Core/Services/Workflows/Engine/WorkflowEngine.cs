@@ -8,6 +8,7 @@ using CodeSpace.Core.Failures;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Agents;
+using CodeSpace.Core.Services.Fleet;
 using CodeSpace.Core.Services.Jobs;
 using CodeSpace.Core.Services.Variables;
 using CodeSpace.Core.Services.Workflows;
@@ -71,10 +72,25 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
     private readonly IAgentDefinitionResolver _agentDefinitionResolver;
     private readonly IRunCancellationRegistry _cancellationRegistry;
     private readonly ICellFailureReader _cellFailureReader;
+    private readonly IWorkerFleetRegistry _fleetRegistry;
+    private readonly IFleetCapabilities _fleetCapabilities;
+    private readonly TimeProvider _clock;
     // The run's lifetime scope — BeginLifetimeScope() per parallel node gives each its own DbContext +
     // record logger so concurrent nodes never share an EF change-tracker (see RunNodeInChildScopeAsync).
     private readonly ILifetimeScope _lifetimeScope;
     private readonly int _maxParallelism;
+
+    /// <summary>
+    /// How long a worker lacking an <see cref="INodeRuntime"/> required by a run's definition yields the run back to
+    /// the queue without claiming it, giving a current-version worker time to pick it up during a rolling deploy.
+    /// Bounded strictly below <c>StuckRunReconcilerService.EnqueuedStuckAfter</c> (10 min) so a permanently missing
+    /// node type (e.g. a full worker rollback with no capable worker left) terminates deterministically instead of
+    /// spinning in Hangfire forever.
+    /// </summary>
+    public static readonly TimeSpan UnsupportedNodeDeferralWindow = TimeSpan.FromMinutes(5);
+
+    /// <summary>Delay before re-queuing a run yielded by a worker that lacks one of its node runtimes.</summary>
+    public static readonly TimeSpan UnsupportedNodeRetryDelay = TimeSpan.FromSeconds(2);
 
     /// <summary>
     /// The run generation this walk claimed (<see cref="WorkflowRun.Generation"/>). Every wave check — top-level, loop
@@ -95,7 +111,7 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
     internal const int DefaultMaxParallelism = 8;
     internal const int MaxParallelismCeiling = 64;
 
-    public WorkflowEngine(CodeSpaceDbContext db, INodeRegistry nodeRegistry, IVariableService variableService, IRunRecordLogger recordLogger, IPayloadRedactor redactor, IWorkflowSensitivePayloadStore sensitivePayloadStore, IRunDataCompletenessWriter completenessWriter, IArtifactStore artifactStore, IArtifactOffloader offloader, ILogger<WorkflowEngine> logger, ILoggerFactory loggerFactory, ICodeSpaceBackgroundJobClient backgroundJobClient, ISubworkflowService subworkflowService, IWorkflowResumeService resumeService, IAgentRunService agentRunService, IAgentDefinitionResolver agentDefinitionResolver, IRunCancellationRegistry cancellationRegistry, ICellFailureReader cellFailureReader, ILifetimeScope lifetimeScope, Completion.ICompletionTerminalAuthority terminalAuthority)
+    public WorkflowEngine(CodeSpaceDbContext db, INodeRegistry nodeRegistry, IVariableService variableService, IRunRecordLogger recordLogger, IPayloadRedactor redactor, IWorkflowSensitivePayloadStore sensitivePayloadStore, IRunDataCompletenessWriter completenessWriter, IArtifactStore artifactStore, IArtifactOffloader offloader, ILogger<WorkflowEngine> logger, ILoggerFactory loggerFactory, ICodeSpaceBackgroundJobClient backgroundJobClient, ISubworkflowService subworkflowService, IWorkflowResumeService resumeService, IAgentRunService agentRunService, IAgentDefinitionResolver agentDefinitionResolver, IRunCancellationRegistry cancellationRegistry, ICellFailureReader cellFailureReader, ILifetimeScope lifetimeScope, Completion.ICompletionTerminalAuthority terminalAuthority, IWorkerFleetRegistry fleetRegistry, IFleetCapabilities fleetCapabilities, TimeProvider clock)
     {
         _terminalAuthority = terminalAuthority;
         _db = db;
@@ -117,6 +133,9 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
         _cancellationRegistry = cancellationRegistry;
         _cellFailureReader = cellFailureReader;
         _lifetimeScope = lifetimeScope;
+        _fleetRegistry = fleetRegistry;
+        _fleetCapabilities = fleetCapabilities;
+        _clock = clock;
         _maxParallelism = ParseMaxParallelism(Environment.GetEnvironmentVariable(MaxParallelismEnvVar));
     }
 
@@ -152,8 +171,38 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
         //
         // The claim is also pinned to the generation read just before it, so this walk owns exactly that revival: a
         // Continue that re-dispatches the run in between bumps it, and the worker of THAT dispatch claims instead.
+        // Pre-claim admission: inspect the candidate row + its frozen/versioned definition BEFORE flipping
+        // Enqueued → Running. During a rolling deploy (or when a previous-version worker is still draining), a worker
+        // that lacks an INodeRuntime used by the workflow MUST NOT claim the run and poison it into terminal Failure;
+        // instead it leaves the row Enqueued and schedules a short retry so a current worker claims it.
+        var candidate = await _db.WorkflowRun.AsNoTracking()
+            .Where(r => r.Id == runId)
+            .Select(r => new
+            {
+                r.Status,
+                r.Generation,
+                r.EnqueuedAt,
+                r.CreatedDate,
+                r.WorkflowId,
+                r.WorkflowVersion,
+                r.DefinitionSnapshotJson,
+            })
+            .SingleOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        if (candidate is null || candidate.Status != WorkflowRunStatus.Enqueued)
+        {
+            _logger.LogInformation(
+                "Run {RunId} not claimable for execution (current status: {Status}); short-circuiting — no-double-execution guarantee enforced",
+                runId, candidate?.Status);
+            return;
+        }
+
+        if (await TryDeferForMissingNodeRuntimesAsync(runId, candidate.EnqueuedAt ?? candidate.CreatedDate, candidate.WorkflowId, candidate.WorkflowVersion, candidate.DefinitionSnapshotJson, cancellationToken).ConfigureAwait(false))
+            return;
+
         var startedAt = DateTimeOffset.UtcNow;
-        var generation = await ReadGenerationAsync(runId, cancellationToken).ConfigureAwait(false);
+        var generation = candidate.Generation;
         var claimed = await _db.WorkflowRun
             .Where(r => r.Id == runId && r.Status == WorkflowRunStatus.Enqueued && r.Generation == generation)
             .ExecuteUpdateAsync(s => s
@@ -220,6 +269,7 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
         await _recordLogger.RunStartedAsync(run.Id, cancellationToken).ConfigureAwait(false);
 
         var (definition, releaseHash) = await LoadDefinitionAndHashAsync(run, cancellationToken).ConfigureAwait(false);
+        EnsureAllNodeRuntimesRegistered(definition, _nodeRegistry);
         await _recordLogger.ReleaseLoadedAsync(run.Id, run.WorkflowVersion ?? 0, releaseHash, definition.Nodes.Count, definition.Edges.Count, cancellationToken).ConfigureAwait(false);
 
         // Fork on snapshot existence. First-run path builds scope from current variable state
@@ -398,9 +448,50 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
             throw new OperationCanceledException($"Run {runId} was cancelled by an operator.");
     }
 
-    /// <summary>The run's current generation, read just before the claim so the claim can pin it. A missing row reads 0, and its claim then matches nothing.</summary>
-    private async Task<int> ReadGenerationAsync(Guid runId, CancellationToken cancellationToken) =>
-        await _db.WorkflowRun.AsNoTracking().Where(r => r.Id == runId).Select(r => r.Generation).FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+    /// <summary>
+    /// Pre-claim node-runtime gate: when this worker lacks any <see cref="INodeRuntime"/> required by <paramref name="runId"/>'s
+    /// definition AND the host observes a worker fleet within <see cref="UnsupportedNodeDeferralWindow"/>, schedule a short
+    /// retry without touching <see cref="WorkflowRun.Status"/> so a current-version worker claims the run instead.
+    /// </summary>
+    private async Task<bool> TryDeferForMissingNodeRuntimesAsync(Guid runId, DateTimeOffset enqueuedSince, Guid? workflowId, int? workflowVersion, string? definitionSnapshotJson, CancellationToken cancellationToken)
+    {
+        var definition = await Dispatch.WorkflowDispatchQueue.TryLoadDefinitionAsync(_db, workflowId, workflowVersion, definitionSnapshotJson, cancellationToken).ConfigureAwait(false);
+        if (definition is null) return false;
+
+        var missing = FindMissingNodeTypeKeys(definition, _nodeRegistry);
+        if (missing.Count == 0) return false;
+
+        var age = _clock.GetUtcNow() - enqueuedSince;
+        if (!_fleetRegistry.ObservesFleet || age >= UnsupportedNodeDeferralWindow)
+            return false;
+
+        var queue = Dispatch.WorkflowDispatchQueue.Select(definition, _fleetCapabilities);
+        _backgroundJobClient.Schedule<IWorkflowEngine>(e => e.ExecuteRunAsync(runId, CancellationToken.None), UnsupportedNodeRetryDelay, queue);
+
+        _logger.LogWarning(
+            "Run {RunId} requires node runtime(s) [{MissingTypeKeys}] not registered on this worker (build {Build}); leaving Enqueued (age {AgeSeconds:F1}s < {WindowSeconds:F0}s) and rescheduling on '{Queue}' in {DelaySeconds:F0}s for a current worker",
+            runId, string.Join(", ", missing), Settings.Logging.BuildIdentity.Value, Math.Max(0, age.TotalSeconds), UnsupportedNodeDeferralWindow.TotalSeconds, queue, UnsupportedNodeRetryDelay.TotalSeconds);
+
+        return true;
+    }
+
+    /// <summary>Distinct, sorted non-empty <c>TypeKey</c>s in <paramref name="definition"/> absent from <paramref name="nodeRegistry"/>.</summary>
+    internal static IReadOnlyList<string> FindMissingNodeTypeKeys(WorkflowDefinition definition, INodeRegistry nodeRegistry) =>
+        definition.Nodes
+            .Select(n => n.TypeKey)
+            .Where(typeKey => !string.IsNullOrWhiteSpace(typeKey) && !nodeRegistry.Contains(typeKey))
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(typeKey => typeKey, StringComparer.Ordinal)
+            .ToArray();
+
+    private static void EnsureAllNodeRuntimesRegistered(WorkflowDefinition definition, INodeRegistry nodeRegistry)
+    {
+        var missing = FindMissingNodeTypeKeys(definition, nodeRegistry);
+        if (missing.Count == 0) return;
+
+        var extra = missing.Count > 1 ? $" (and {missing.Count - 1} more: {string.Join(", ", missing.Skip(1))})" : string.Empty;
+        throw new InvalidOperationException($"No INodeRuntime registered for TypeKey '{missing[0]}'{extra} on worker build '{Settings.Logging.BuildIdentity.Value}'.");
+    }
 
     /// <summary>Whether a Continue has revived the run past the generation this walk claimed.</summary>
     private async Task<bool> IsSupersededAsync(Guid runId, CancellationToken cancellationToken) =>
@@ -1435,7 +1526,7 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
 
         foreach (var node in state.NodeById.Values)
         {
-            if (!state.Statuses.TryGetValue(node.Id, out var status) || status != NodeStatus.Success || _nodeRegistry.Resolve(node.TypeKey).Manifest.Kind != NodeKind.Map) continue;
+            if (!state.Statuses.TryGetValue(node.Id, out var status) || status != NodeStatus.Success || !_nodeRegistry.Contains(node.TypeKey) || _nodeRegistry.Resolve(node.TypeKey).Manifest.Kind != NodeKind.Map) continue;
 
             scope.Nodes.TryGetValue(node.Id, out var outputs);
             facts.Add(new MapCompletionFacts(node.Id, ReadMapCounter(outputs, WorkflowOutputKeys.MapCount), ReadMapCounter(outputs, WorkflowOutputKeys.MapFailed)));
@@ -2956,7 +3047,7 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
         foreach (var node in definition.Nodes)
         {
             if (!completedAt.TryGetValue(node.Id, out var when)) continue;
-            if (_nodeRegistry.Resolve(node.TypeKey).Manifest.Kind != NodeKind.Terminal) continue;
+            if (!_nodeRegistry.Contains(node.TypeKey) || _nodeRegistry.Resolve(node.TypeKey).Manifest.Kind != NodeKind.Terminal) continue;
 
             if (lastTerminal == null || when >= lastCompleted) { lastTerminal = node; lastCompleted = when; }
         }

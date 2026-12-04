@@ -16,13 +16,15 @@ public class HangfireQueueConstantsTests
     public void Queue_names_are_pinned()
     {
         HangfireConstants.DefaultQueue.ShouldBe("default");
+        HangfireConstants.WorkflowQueue.ShouldBe("workflows");
         HangfireConstants.AgentQueue.ShouldBe("agents");
     }
 
     [Fact]
-    public void The_two_queues_are_distinct()
+    public void All_queues_are_distinct()
     {
-        HangfireConstants.AgentQueue.ShouldNotBe(HangfireConstants.DefaultQueue,
-            "the agent pool and the control-plane pool must process DIFFERENT queues — same name would re-merge them and defeat the anti-starvation split");
+        var queues = new[] { HangfireConstants.DefaultQueue, HangfireConstants.WorkflowQueue, HangfireConstants.AgentQueue };
+        queues.Distinct(StringComparer.Ordinal).Count().ShouldBe(queues.Length,
+            "control-plane, guarded-workflow, and agent pools must have distinct queue names so neither pool isolation nor version-skew routing collapses");
     }
 }

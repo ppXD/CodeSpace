@@ -33,6 +33,18 @@ public sealed class FleetCapabilityRulesTests
     public void A_capability_holds_only_when_every_live_server_advertises_it(string fleet, bool expected) =>
         FleetCapabilityRules.EveryLiveServerAdvertises(Fleet(fleet), Marker, Now).ShouldBe(expected);
 
+    [Theory]
+    [InlineData("all-new", true)]
+    [InlineData("mixed", true)]
+    [InlineData("old-only", false)]
+    [InlineData("old-stale-new-live", true)]
+    [InlineData("old-live-new-stale", false)]
+    [InlineData("only-stale", false)]
+    [InlineData("empty", false)]
+    [InlineData("marker-case-differs", false)]
+    public void Any_live_server_advertising_holds_as_soon_as_one_live_server_carries_it(string fleet, bool expected) =>
+        FleetCapabilityRules.AnyLiveServerAdvertises(Fleet(fleet), Marker, Now).ShouldBe(expected);
+
     [Fact]
     public void The_live_servers_lacking_a_capability_are_named()
     {

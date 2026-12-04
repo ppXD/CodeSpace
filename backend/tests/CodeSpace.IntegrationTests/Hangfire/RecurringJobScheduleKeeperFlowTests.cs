@@ -80,7 +80,7 @@ public sealed class RecurringJobScheduleKeeperFlowTests
     public void Both_worker_pools_advertise_every_capability_marker_after_their_own_queue()
     {
         // A pool without the marker reads to every peer as a previous-version worker, and sealing would never resume.
-        WorkerHangfireRegistrar.ControlQueues.ShouldBe([Core.Constants.HangfireConstants.DefaultQueue, .. FleetCapabilityMarkers.Advertised]);
+        WorkerHangfireRegistrar.ControlQueues.ShouldBe([Core.Constants.HangfireConstants.WorkflowQueue, Core.Constants.HangfireConstants.DefaultQueue, .. FleetCapabilityMarkers.Advertised]);
         WorkerHangfireRegistrar.AgentQueues.ShouldBe([Core.Constants.HangfireConstants.AgentQueue, .. FleetCapabilityMarkers.Advertised]);
     }
 

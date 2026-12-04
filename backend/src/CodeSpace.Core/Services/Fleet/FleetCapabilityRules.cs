@@ -18,6 +18,10 @@ public static class FleetCapabilityRules
     public static bool EveryLiveServerAdvertises(IReadOnlyCollection<WorkerServerHeartbeat> servers, string capability, DateTime nowUtc) =>
         servers.Any(server => IsLive(server, nowUtc)) && LiveServersLacking(servers, capability, nowUtc).Count == 0;
 
+    /// <summary>Whether at least one live server advertises <paramref name="capability"/> (e.g. polls a capability-gated control queue).</summary>
+    public static bool AnyLiveServerAdvertises(IReadOnlyCollection<WorkerServerHeartbeat> servers, string capability, DateTime nowUtc) =>
+        servers.Any(server => IsLive(server, nowUtc) && Advertises(server, capability));
+
     /// <summary>The ids of the live servers that do not advertise <paramref name="capability"/> — the ones holding it back.</summary>
     public static IReadOnlyList<string> LiveServersLacking(IReadOnlyCollection<WorkerServerHeartbeat> servers, string capability, DateTime nowUtc) =>
         servers.Where(server => IsLive(server, nowUtc) && !Advertises(server, capability)).Select(server => server.ServerId).ToList();

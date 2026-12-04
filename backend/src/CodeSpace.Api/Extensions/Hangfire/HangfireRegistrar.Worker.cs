@@ -63,12 +63,14 @@ public class WorkerHangfireRegistrar : HangfireRegistrarBase
     }
 
     /// <summary>
-    /// Each pool's own queue, then the fleet capability markers this build advertises: queue names nothing is ever
+    /// Each pool's own queue(s), then the fleet capability markers this build advertises: queue names nothing is ever
     /// enqueued to, which the server table carries to every peer so it can tell this build's workers from a previous
     /// build's (<see cref="FleetCapabilityMarkers"/>). Both pools list them — a server without a marker reads to the
-    /// fleet gate as a previous-version worker.
+    /// fleet gate as a previous-version worker. The control pool polls <see cref="HangfireConstants.WorkflowQueue"/>
+    /// ahead of <see cref="HangfireConstants.DefaultQueue"/> so pre-guard workers (which only listen on <c>default</c>)
+    /// never steal workflow runs while any current control worker is live.
     /// </summary>
-    internal static readonly string[] ControlQueues = [HangfireConstants.DefaultQueue, .. FleetCapabilityMarkers.Advertised];
+    internal static readonly string[] ControlQueues = [HangfireConstants.WorkflowQueue, HangfireConstants.DefaultQueue, .. FleetCapabilityMarkers.Advertised];
 
     internal static readonly string[] AgentQueues = [HangfireConstants.AgentQueue, .. FleetCapabilityMarkers.Advertised];
 

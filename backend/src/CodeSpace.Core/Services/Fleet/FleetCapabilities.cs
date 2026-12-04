@@ -45,6 +45,14 @@ public sealed class FleetCapabilities : IFleetCapabilities, ISingletonDependency
         return supported;
     }
 
+    public bool AnyWorkerSupports(string capability)
+    {
+        if (!_registry.ObservesFleet) return true;
+
+        var snapshot = CurrentSnapshot();
+        return snapshot.Servers is { } servers && FleetCapabilityRules.AnyLiveServerAdvertises(servers, capability, snapshot.ReadAtUtc);
+    }
+
     private FleetSnapshot CurrentSnapshot()
     {
         if (Fresh(Volatile.Read(ref _snapshot)) is { } fresh) return fresh;
