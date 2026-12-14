@@ -1,0 +1,52 @@
+using Autofac;
+using CodeSpace.Core.Services.Agents.Instances;
+using CodeSpace.Core.Services.Identity;
+using CodeSpace.Messages.Constants;
+using CodeSpace.Messages.Enums;
+using States = CodeSpace.Messages.Agents.AgentDispatchStates;
+using Events = CodeSpace.Messages.Agents.AgentDispatchEventKinds;
+
+namespace CodeSpace.Core.Services.Agents.Dispatch;
+
+public sealed partial class AgentDispatchService
+{
+    public Task<ReconcileReconnectResult> ReconcileReconnectAsync(AuthenticatedAgentInstance instance, ReconcileReconnectCommand command, CancellationToken cancellationToken) =>
+        WithLockAsync(instance.TeamId, command.AgentRunId, new ReconcileReconnectResult("Stale"), locked =>
+        {
+            var row = locked.Dispatch;
+            if (instance.LifecycleStatus != "Active" || row.AgentInstanceId != instance.AgentInstanceId
+                || row.DispatchState is not (States.StartGranted or States.Started or States.Uncertain)
+                || row.ExternalSessionRef != null && row.ExternalSessionRef != command.ExternalSessionRef)
+                return Task.FromResult(new ReconcileReconnectResult("Stale"));
+            row.DispatchState = locked.Run.Status == AgentRunStatus.Running ? States.Started : States.StartGranted;
+            row.LeaseGeneration++;
+            row.LeaseId = Guid.NewGuid();
+            row.LeaseExpiresAt = locked.Now + AgentRunLiveness.LeaseDuration;
+            return Task.FromResult(new ReconcileReconnectResult(null, Lease(row)));
+        }, cancellationToken);
+
+    public Task<CancelDispatchResult> RequestCancelAsync(Guid teamId, Guid agentRunId, CancellationToken cancellationToken) =>
+        WithLockAsync(teamId, agentRunId, new CancelDispatchResult("NotFound"), async locked =>
+        {
+            var row = locked.Dispatch;
+            if (row.DispatchState == States.Settled) return new();
+            row.CancelRequestedAt ??= locked.Now;
+            if (row.DispatchState is States.Queued or States.Leased && locked.Run.Status == AgentRunStatus.Queued)
+            {
+                await locked.CancelAsync(Events.Cancelled, "Cancelled before start", cancellationToken);
+                return new();
+            }
+            return new(null, row.AgentInstanceId);
+        }, cancellationToken);
+
+    public Task<ForceReleaseResult> ForceReleaseAsync(Guid teamId, Guid agentRunId, string reason, CancellationToken cancellationToken)
+    {
+        if (!owner.Resolve<ICurrentUser>().HasRole(Roles.Admin)) return Task.FromResult(new ForceReleaseResult("Forbidden"));
+        return WithLockAsync(teamId, agentRunId, new ForceReleaseResult("NotFound"), async locked =>
+        {
+            if (locked.Dispatch.DispatchState != States.Uncertain || string.IsNullOrWhiteSpace(reason)) return new("Conflict");
+            await locked.CancelAsync(Events.ForceReleased, reason, cancellationToken);
+            return new();
+        }, cancellationToken);
+    }
+}
