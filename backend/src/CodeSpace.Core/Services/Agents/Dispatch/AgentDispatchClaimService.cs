@@ -159,7 +159,7 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         return result;
     }
 
-    private sealed record EventSnapshot(string DispatchState, AgentRunStatus RunStatus, BoardProgress? Progress, JsonElement? Result);
+    internal sealed record EventSnapshot(string DispatchState, AgentRunStatus RunStatus, BoardProgress? Progress, JsonElement? Result);
 
     private sealed record LockedRun(CodeSpaceDbContext Db, AgentRunDispatch Dispatch, AgentRun Run, DateTimeOffset Now)
     {

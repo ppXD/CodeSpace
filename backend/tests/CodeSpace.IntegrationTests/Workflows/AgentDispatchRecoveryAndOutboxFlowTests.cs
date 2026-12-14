@@ -3,6 +3,7 @@ using CodeSpace.Core.Constants;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.Dispatch;
+using CodeSpace.Core.Services.Agents.Dispatch.Ports;
 using CodeSpace.IntegrationTests.Infrastructure;
 using CodeSpace.IntegrationTests.Infrastructure.Jobs;
 using CodeSpace.Messages.Constants;
@@ -16,6 +17,75 @@ namespace CodeSpace.IntegrationTests.Workflows;
 [Trait("Category", "Integration")]
 public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixture)
 {
+    [Theory]
+    [InlineData("Leased")]
+    [InlineData("StartGranted")]
+    [InlineData("Started")]
+    public async Task Expiry_releases_only_when_start_permission_has_not_been_issued(string state)
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var service = scope.Resolve<IAgentDispatchService>();
+        var lease = state == "Started" ? await seed.StartAsync(service) : (await service.ClaimAsync(seed.Instance, seed.Claim)).Lease!;
+        if (state == "StartGranted") (await service.GrantStartAsync(seed.Instance, new(lease.AgentRunId, lease.LeaseId, 1))).Error.ShouldBeNull();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        await DispatchFixture.ExpireAsync(db, lease.AgentRunId);
+        var jobs = scope.Resolve<AgentDispatchOutboxService>();
+        await jobs.SweepExpiredLeasesAsync();
+        await jobs.SweepExpiredLeasesAsync();
+        var released = state == "Leased";
+        var dispatch = await db.AgentRunDispatch.SingleAsync(row => row.AgentRunId == lease.AgentRunId);
+        dispatch.DispatchState.ShouldBe(released ? "Settled" : "Uncertain");
+        var events = await db.AgentRunDispatchEvent.Where(row => row.AgentRunId == lease.AgentRunId)
+            .OrderBy(row => row.EventSeq).Select(row => row.EventKind).ToListAsync();
+        events.Single(kind => kind is "ReleasedBeforeStart" or "MarkedUncertain").ShouldBe(released ? "ReleasedBeforeStart" : "MarkedUncertain");
+        var other = seed.Instance with { AgentInstanceId = Guid.NewGuid() };
+        var retry = await service.ClaimAsync(other, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"));
+        retry.Error.ShouldBe(released ? null : "AlreadyClaimed");
+        seed.CardId = Guid.NewGuid();
+        var slot = await service.ClaimAsync(seed.Instance, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"));
+        slot.Error.ShouldBe(released ? null : "InstanceBusy");
+    }
+
+    private sealed class BoardSink(Guid runId) : IBoardExecutionEventSink
+    {
+        public List<BoardExecutionEventEnvelope> Attempts { get; } = [];
+        public Task<BoardEventDeliveryResult> DeliverAsync(BoardExecutionEventEnvelope envelope, CancellationToken cancellationToken)
+        {
+            Attempts.Add(envelope);
+            return Task.FromResult(new BoardEventDeliveryResult(envelope.AgentRunId == runId &&
+                (envelope.EventSeq != 2 || Attempts.Count(item => item.AgentRunId == runId && item.EventSeq == 2) > 1)));
+        }
+    }
+
+    [Fact]
+    public async Task Board_delivery_preserves_snapshots_retries_in_order_and_ignores_trials()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var service = scope.Resolve<IAgentDispatchService>();
+        var lease = await seed.StartAsync(service);
+        var runId = lease.AgentRunId;
+        (await service.ReportProgressAsync(seed.Instance, new(runId, lease.LeaseId, 1, Guid.NewGuid(), "working"))).Error.ShouldBeNull();
+        (await service.CompleteAsync(seed.Instance, DispatchFixture.Completion(lease))).Error.ShouldBeNull();
+        seed.Kind = "Trial";
+        var trial = (await service.ClaimAsync(seed.Instance, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
+        var sink = new BoardSink(runId);
+        using var delivery = fixture.BeginScope(builder => builder.RegisterInstance(sink).As<IBoardExecutionEventSink>());
+        var jobs = delivery.Resolve<AgentDispatchOutboxService>();
+        (await jobs.DeliverPendingBoardEventsAsync()).ShouldBe(1);
+        (await jobs.DeliverPendingBoardEventsAsync()).ShouldBe(4);
+        (await jobs.DeliverPendingBoardEventsAsync()).ShouldBe(0);
+        sink.Attempts.Any(item => item.AgentRunId == trial.AgentRunId).ShouldBeFalse();
+        var events = sink.Attempts.Where(item => item.AgentRunId == runId).ToList();
+        events.Select(item => item.EventSeq).ShouldBe(new long[] { 1, 2, 2, 3, 4, 5 });
+        events.First().DispatchState.ShouldBe("Leased");
+        events.First().RunStatus.ShouldBe(AgentRunStatus.Queued);
+        events.Single(item => item.EventSeq == 4).Progress!.Message.ShouldBe("working");
+        events.Last().Result!.Value.GetProperty("summary").GetString().ShouldBe("done");
+        (await scope.Resolve<CodeSpaceDbContext>().AgentRunDispatchEvent.CountAsync(row => row.AgentRunId == runId && row.DeliveredAt != null)).ShouldBe(5);
+    }
+
     private static Task MarkUncertainAsync(CodeSpaceDbContext db, Guid runId) => db.AgentRunDispatch
         .Where(row => row.AgentRunId == runId).ExecuteUpdateAsync(update => update.SetProperty(row => row.DispatchState, "Uncertain"));
 
