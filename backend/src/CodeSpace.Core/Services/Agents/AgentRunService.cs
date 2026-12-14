@@ -244,6 +244,8 @@ public sealed partial class AgentRunService : IAgentRunService, IRunningAgentCan
 
     private async Task<AgentRun> PersistCreatedAsync(AgentRunCreation creation, CancellationToken cancellationToken)
     {
+        var hostType = AgentHostTypes.NormalizeOrDefault(creation.Task.AgentHostType);
+
         // A task staged while a workflow node executes (a supervisor's spawn, a plan reviewer) embeds that node scope's
         // secrets exactly like one the engine stages for agent.run — the node's ambient capture redactor IS its scope's
         // persistence redactor — so it is masked the same way whichever caller created it.
@@ -254,6 +256,8 @@ public sealed partial class AgentRunService : IAgentRunService, IRunningAgentCan
         {
             Id = creation.RunId,
             TeamId = creation.TeamId,
+            AgentHostType = hostType,
+            AgentInstanceId = null,
             WorkflowRunId = creation.WorkflowRunId,
             NodeId = creation.NodeId,
             IterationKey = creation.IterationKey,
