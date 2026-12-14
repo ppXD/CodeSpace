@@ -2,7 +2,6 @@ using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using System.Text.Json;
 using CodeSpace.Core.Persistence.Db;
-using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Messages.Agents;
@@ -23,6 +22,7 @@ public static class AgentInstanceWsExtensions
 public sealed class AgentInstanceWsMiddleware
 {
     private const int MaxMessageBytes = 64 * 1024;
+    private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(3);
     private readonly IServiceScopeFactory _scopes;
     private readonly IAgentInstanceConnectionRegistry _registry;
 
@@ -44,7 +44,7 @@ public sealed class AgentInstanceWsMiddleware
         if (!AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization, out var header)
             || !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase)
             || string.IsNullOrWhiteSpace(header.Parameter)
-            || await VerifyAsync(header.Parameter, context.RequestAborted) is not { LifecycleStatus: "Active" } instance)
+            || await VerifyAsync(header.Parameter, context.RequestAborted) is not { CanMaintainLease: true } instance)
         {
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;
             return;
@@ -58,10 +58,17 @@ public sealed class AgentInstanceWsMiddleware
         using var socket = await context.WebSockets.AcceptWebSocketAsync();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
         var stopped = lifetime.Token;
-        using var gate = new SemaphoreSlim(1, 1);
+        var gate = new SemaphoreSlim(1, 1);
         var writers = new Lock();
         var activeSends = 0;
         TaskCompletionSource? draining = null;
+
+        void FinishDrainingIfIdle()
+        {
+            if (activeSends != 0 || draining == null) return;
+            gate.Dispose();
+            draining.SetResult();
+        }
 
         async Task SendAsync(WsEnvelope frame, CancellationToken cancellationToken)
         {
@@ -78,7 +85,7 @@ public sealed class AgentInstanceWsMiddleware
                 {
                     lock (writers)
                         if (draining != null) throw new OperationCanceledException();
-                    var bytes = JsonSerializer.SerializeToUtf8Bytes(frame, JsonSerializerOptions.Web);
+                    var bytes = JsonSerializer.SerializeToUtf8Bytes(frame, WsEnvelope.JsonOptions);
                     await socket.SendAsync(bytes, WebSocketMessageType.Text, true, linked.Token);
                 }
                 finally { gate.Release(); }
@@ -86,7 +93,10 @@ public sealed class AgentInstanceWsMiddleware
             finally
             {
                 lock (writers)
-                    if (--activeSends == 0) draining?.TrySetResult();
+                {
+                    activeSends--;
+                    FinishDrainingIfIdle();
+                }
             }
         }
 
@@ -103,20 +113,32 @@ public sealed class AgentInstanceWsMiddleware
             lock (writers)
             {
                 draining = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                if (activeSends == 0) draining.SetResult();
+                FinishDrainingIfIdle();
             }
             registration.Dispose();
             if (status == null) await lifetime.CancelAsync();
-            await draining.Task;
-            if (status == null) return;
-
             try
             {
-                await gate.WaitAsync(stopped);
-                try { await socket.CloseOutputAsync(status.Value, null, stopped); }
-                finally { gate.Release(); }
+                await draining.Task.WaitAsync(DrainTimeout);
             }
-            catch (OperationCanceledException) when (stopped.IsCancellationRequested || socket.State == WebSocketState.Aborted) { }
+            catch (TimeoutException)
+            {
+                socket.Abort();
+                await lifetime.CancelAsync();
+                return;
+            }
+            if (status == null) return;
+
+            using var closeTimeout = CancellationTokenSource.CreateLinkedTokenSource(stopped);
+            closeTimeout.CancelAfter(DrainTimeout);
+            try
+            {
+                await socket.CloseOutputAsync(status.Value, null, closeTimeout.Token).WaitAsync(closeTimeout.Token);
+            }
+            catch (OperationCanceledException) when (closeTimeout.IsCancellationRequested || socket.State == WebSocketState.Aborted)
+            {
+                if (!stopped.IsCancellationRequested && socket.State != WebSocketState.Aborted) socket.Abort();
+            }
             catch (WebSocketException) { }
         }
 
@@ -128,7 +150,9 @@ public sealed class AgentInstanceWsMiddleware
                 var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
                 var pending = await db.AgentRunDispatch.Where(row => row.TeamId == instance.TeamId
                         && row.AgentInstanceId == instance.AgentInstanceId && row.CancelRequestedAt != null
-                        && row.DispatchState != AgentDispatchStates.Settled)
+                        && row.LeaseGeneration > 0 && (row.DispatchState == AgentDispatchStates.Leased
+                            || row.DispatchState == AgentDispatchStates.StartGranted || row.DispatchState == AgentDispatchStates.Started
+                            || row.DispatchState == AgentDispatchStates.Uncertain))
                     .Select(row => row.AgentRunId).ToListAsync(stopped);
                 foreach (var runId in pending)
                     await SendAsync(WsEnvelope.Create("CancelRequested", Guid.NewGuid().ToString(), new CancelRequestedNotice(runId)), stopped);
@@ -160,25 +184,25 @@ public sealed class AgentInstanceWsMiddleware
                     }
                 } while (!part.EndOfMessage);
 
-                var frame = JsonSerializer.Deserialize<WsEnvelope>(buffer.AsSpan(0, count), JsonSerializerOptions.Web);
+                var frame = JsonSerializer.Deserialize<WsEnvelope>(buffer.AsSpan(0, count), WsEnvelope.JsonOptions);
                 if (frame is not { ProtocolVersion: 1, Payload.ValueKind: JsonValueKind.Object }
                     || string.IsNullOrWhiteSpace(frame.RequestId) || string.IsNullOrWhiteSpace(frame.Type)) throw new JsonException();
                 await using var message = _scopes.CreateAsyncScope();
                 var services = message.ServiceProvider;
-                var active = await services.GetRequiredService<IAgentInstanceAuthVerifier>().VerifyTokenAsync(header.Parameter, stopped);
-                if (active is not { LifecycleStatus: "Active" } || active.AgentInstanceId != instance.AgentInstanceId
-                    || active.TeamId != instance.TeamId || active.OwnerUserId != instance.OwnerUserId)
+                var verified = await services.GetRequiredService<IAgentInstanceAuthVerifier>().VerifyTokenAsync(header.Parameter, stopped);
+                if (verified is not { CanMaintainLease: true } || verified.AgentInstanceId != instance.AgentInstanceId
+                    || verified.TeamId != instance.TeamId || verified.OwnerUserId != instance.OwnerUserId)
                 {
                     closeStatus = WebSocketCloseStatus.PolicyViolation;
                     return;
                 }
-                var response = await DispatchAsync(services, active, frame, stopped);
+                var response = await DispatchAsync(services, verified, frame, stopped);
                 await SendAsync(response, stopped);
             }
         }
-        catch (JsonException) when (socket.State == WebSocketState.Open)
+        catch (JsonException)
         {
-            closeStatus = WebSocketCloseStatus.InvalidPayloadData;
+            if (socket.State == WebSocketState.Open) closeStatus = WebSocketCloseStatus.InvalidPayloadData;
         }
         catch (OperationCanceledException) when (stopped.IsCancellationRequested || socket.State == WebSocketState.Aborted) { }
         catch (WebSocketException) { }
@@ -189,7 +213,7 @@ public sealed class AgentInstanceWsMiddleware
         WsEnvelope frame, CancellationToken cancellationToken)
     {
         var service = services.GetRequiredService<IAgentDispatchService>();
-        T Read<T>() => frame.Payload.Deserialize<T>(AgentJson.Options) ?? throw new JsonException();
+        T Read<T>() => frame.Payload.Deserialize<T>(WsEnvelope.JsonOptions) ?? throw new JsonException();
         object result = frame.Type switch
         {
             "Claim" => await service.ClaimAsync(instance, Read<ClaimDispatchCommand>(), cancellationToken),

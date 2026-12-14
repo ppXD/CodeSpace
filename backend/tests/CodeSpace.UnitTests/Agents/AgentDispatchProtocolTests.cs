@@ -8,6 +8,19 @@ namespace CodeSpace.UnitTests.Agents;
 
 public sealed class AgentDispatchProtocolTests
 {
+    [Fact]
+    public void Claim_ack_encodes_task_enums_as_strings()
+    {
+        var task = new AgentTask
+        {
+            Goal = "dispatch", Harness = "codex-cli", Autonomy = AgentAutonomyLevel.Trusted, OutputReviewMode = ReviewMode.Gate
+        };
+        var frame = WsEnvelope.Create("ClaimAck", "request-1", new ClaimAck(null, null, task));
+        var payload = frame.Payload.GetProperty("task");
+        payload.GetProperty("autonomy").GetString().ShouldBe("Trusted");
+        payload.GetProperty("outputReviewMode").GetString().ShouldBe("Gate");
+    }
+
     [Theory]
     [InlineData(AgentHostTypes.Client)]
     [InlineData(AgentHostTypes.BuiltIn)]

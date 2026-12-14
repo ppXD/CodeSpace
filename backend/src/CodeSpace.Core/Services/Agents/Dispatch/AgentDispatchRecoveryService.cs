@@ -15,7 +15,7 @@ public sealed partial class AgentDispatchService
         WithLockAsync(instance.TeamId, command.AgentRunId, new ReconcileReconnectResult("Stale"), locked =>
         {
             var row = locked.Dispatch;
-            if (instance.LifecycleStatus != "Active" || row.AgentInstanceId != instance.AgentInstanceId
+            if (!instance.CanMaintainLease || row.AgentInstanceId != instance.AgentInstanceId
                 || row.DispatchState is not (States.StartGranted or States.Started or States.Uncertain)
                 || row.ExternalSessionRef != null && row.ExternalSessionRef != command.ExternalSessionRef)
                 return Task.FromResult(new ReconcileReconnectResult("Stale"));

@@ -7,8 +7,13 @@ namespace CodeSpace.Messages.Agents;
 
 public sealed record WsEnvelope(string Type, string RequestId, int ProtocolVersion, JsonElement Payload)
 {
+    public static JsonSerializerOptions JsonOptions { get; } = new(JsonSerializerDefaults.Web)
+    {
+        Converters = { new JsonStringEnumConverter() }
+    };
+
     public static WsEnvelope Create(string type, string requestId, object payload) =>
-        new(type, requestId, 1, JsonSerializer.SerializeToElement(payload, JsonSerializerOptions.Web));
+        new(type, requestId, 1, JsonSerializer.SerializeToElement(payload, JsonOptions));
 }
 
 public sealed record WorkAvailableNotice(Guid ExecutionRequestId);

@@ -5,6 +5,7 @@ using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.IntegrationTests.Infrastructure;
+using CodeSpace.IntegrationTests.Infrastructure.Jobs;
 using CodeSpace.IntegrationTests.Workflows.Infrastructure;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Enums;
@@ -88,6 +89,26 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
     }
 
     [Fact]
+    public async Task Builtin_retry_after_the_persisted_deadline_does_not_enqueue_the_run()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
+        var jobs = scope.Resolve<InMemoryBackgroundJobClient>();
+        using var manual = jobs.ManualExecution();
+        var service = scope.Resolve<IAgentDispatchService>();
+        var command = new SubmitBuiltInDispatchCommand(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment);
+        jobs.ThrowOnEnqueue = new InvalidOperationException("queue unavailable");
+        await Should.ThrowAsync<InvalidOperationException>(() => service.SubmitBuiltInDispatchAsync(command));
+        var dispatch = scope.Resolve<CodeSpaceDbContext>().AgentRunDispatch
+            .Where(row => row.ExecutionRequestId == command.ExecutionRequestId);
+        var runId = await dispatch.Select(row => row.AgentRunId).SingleAsync();
+        await dispatch.ExecuteUpdateAsync(update => update.SetProperty(row => row.DispatchDeadlineAt, DateTimeOffset.UtcNow.AddMinutes(-1)));
+
+        (await service.SubmitBuiltInDispatchAsync(command)).Error.ShouldBe("Stale");
+        jobs.Calls.ShouldNotContain(call => call.RunId == runId);
+    }
+
+    [Fact]
     public async Task Builtin_authority_denial_rejects_without_creating_a_run()
     {
         var seed = await DispatchFixture.CreateAsync(fixture);
@@ -146,6 +167,23 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
     }
 
     [Fact]
+    public async Task Settled_completion_conflicts_on_changed_status_or_result_and_preserves_the_original_receipt()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var service = scope.Resolve<IAgentDispatchService>();
+        var done = DispatchFixture.Completion(await seed.StartAsync(service));
+        (await service.CompleteAsync(seed.Instance, done)).Error.ShouldBeNull();
+
+        (await service.CompleteAsync(seed.Instance, done with { Status = AgentRunStatus.Failed })).Error.ShouldBe("Conflict");
+        var changed = done with { Result = JsonSerializer.SerializeToElement(new { summary = "changed" }) };
+        (await service.CompleteAsync(seed.Instance, changed)).Error.ShouldBe("Conflict");
+        (await service.CompleteAsync(seed.Instance, done)).Error.ShouldBeNull();
+        var events = scope.Resolve<CodeSpaceDbContext>().AgentRunDispatchEvent.Where(row => row.AgentRunId == done.AgentRunId);
+        (await events.SingleAsync(row => row.EventSeq > 3)).EventKind.ShouldBe("Delivered");
+    }
+
+    [Fact]
     public async Task Progress_replays_original_receipt_after_settlement_and_detects_changed_messages()
     {
         var seed = await DispatchFixture.CreateAsync(fixture);
@@ -178,6 +216,53 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
         var db = scope.Resolve<CodeSpaceDbContext>();
         (await db.AgentRunDispatchEvent.CountAsync(row => row.AgentRunId == lease.AgentRunId)).ShouldBe(3);
         (await db.AgentRun.SingleAsync(run => run.Id == lease.AgentRunId)).Status.ShouldBe(AgentRunStatus.Running);
+    }
+
+    [Fact]
+    public async Task Dispatch_index_migration_excludes_existing_trials_without_fabricating_receipts()
+    {
+        using var scope = fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TEMP TABLE agent_run_dispatch (agent_run_id int, source_kind text, agent_host_type text,
+                dispatch_state text, created_at timestamptz) ON COMMIT DROP;
+            CREATE TEMP TABLE agent_run_dispatch_event (agent_run_id int, event_seq bigint, created_at timestamptz,
+                delivered_at timestamptz) ON COMMIT DROP;
+            CREATE INDEX ix_agent_run_dispatch_event_undelivered ON agent_run_dispatch_event (created_at, agent_run_id, event_seq)
+                WHERE delivered_at IS NULL;
+            INSERT INTO agent_run_dispatch (agent_run_id, source_kind) VALUES (1, 'Trial'), (2, 'BoardCard');
+            INSERT INTO agent_run_dispatch_event (agent_run_id, event_seq, delivered_at) VALUES
+                (1, 1, NULL), (2, 1, NOW()), (2, 2, NULL);
+            """);
+        var script = Path.Combine(AppContext.BaseDirectory, "Persistence", "DbUpFiles", "0255_agent_run_dispatch_indexes.sql");
+        await db.Database.ExecuteSqlRawAsync(await File.ReadAllTextAsync(script));
+
+        var rows = await db.Database.SqlQueryRaw<string>("""
+            SELECT concat(agent_run_id, ':', event_seq, ':', requires_delivery::text, ':', (delivered_at IS NOT NULL)::text) AS "Value"
+            FROM agent_run_dispatch_event ORDER BY agent_run_id, event_seq
+            """).ToListAsync();
+        rows.ShouldBe(new[] { "1:1:false:false", "2:1:true:true", "2:2:true:false" });
+    }
+
+    [Fact]
+    public async Task Only_board_events_require_delivery_and_trials_have_no_receipt()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var service = scope.Resolve<IAgentDispatchService>();
+        var board = await seed.StartAsync(service);
+        (await service.CompleteAsync(seed.Instance, DispatchFixture.Completion(board))).Error.ShouldBeNull();
+        seed.Kind = "Trial";
+        var trial = (await service.ClaimAsync(seed.Instance, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease.ShouldNotBeNull();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var pending = await db.Database.SqlQuery<Guid>($"""
+            SELECT agent_run_id AS "Value" FROM agent_run_dispatch_event
+            WHERE agent_run_id IN ({board.AgentRunId}, {trial.AgentRunId}) AND requires_delivery AND delivered_at IS NULL
+            """).ToListAsync();
+        pending.Count.ShouldBe(4);
+        pending.ShouldAllBe(runId => runId == board.AgentRunId);
+        (await db.AgentRunDispatchEvent.SingleAsync(item => item.AgentRunId == trial.AgentRunId)).DeliveredAt.ShouldBeNull();
     }
 
     [Fact]
@@ -252,6 +337,7 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
         var instance = seed.Instance;
         var first = (await service.ClaimAsync(instance, seed.Claim)).Lease!;
         (await service.ReleaseBeforeStartAsync(instance, new(first.AgentRunId, first.LeaseId, 1, "workspace"))).Error.ShouldBeNull();
+        (await service.CompleteAsync(instance, DispatchFixture.Completion(first))).Error.ShouldBe("Stale");
         var next = (await service.ClaimAsync(instance, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
         var command = new GrantStartCommand(next.AgentRunId, next.LeaseId, 1);
         var grant = await service.GrantStartAsync(instance, command);

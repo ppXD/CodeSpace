@@ -4,7 +4,11 @@ namespace CodeSpace.Core.Services.Agents.Instances;
 
 public sealed record AuthenticatedAgentInstance(Guid AgentInstanceId, Guid TeamId, Guid OwnerUserId,
     string AgentHostType, string Harness, string DriverKey, string Os, string? Model, string LifecycleStatus,
-    bool AutoAcceptEnabled);
+    bool AutoAcceptEnabled)
+{
+    public bool CanClaim => LifecycleStatus == "Active";
+    public bool CanMaintainLease => CanClaim || LifecycleStatus == "Paused";
+}
 
 public sealed record AgentInstanceEligibilityQuery(AuthenticatedAgentInstance Instance, Guid ExecutionRequestId, string Mode);
 public sealed record DispatchAssignment(string SourceKind, Guid SourceId, Guid? BoardId, long? AssignmentRevision,

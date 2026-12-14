@@ -23,14 +23,22 @@ public sealed class AgentDispatchOutboxService(ILifetimeScope owner, AgentDispat
         var db = scope.Resolve<CodeSpaceDbContext>();
         var expired = await db.AgentRunDispatch.Where(row => row.LeaseExpiresAt <= DateTimeOffset.UtcNow &&
                 (row.DispatchState == States.Leased || row.DispatchState == States.StartGranted || row.DispatchState == States.Started))
-            .OrderBy(row => row.LeaseExpiresAt).Select(row => new { row.TeamId, row.AgentRunId }).ToListAsync(cancellationToken);
+            .OrderBy(row => row.LeaseExpiresAt).ThenBy(row => row.AgentRunId).Take(100)
+            .Select(row => new { row.TeamId, row.AgentRunId }).ToListAsync(cancellationToken);
         var released = 0;
         var uncertain = 0;
         foreach (var row in expired)
         {
-            var outcome = await dispatch.ExpireAsync(row.TeamId, row.AgentRunId, cancellationToken);
-            if (outcome == Events.ReleasedBeforeStart) released++;
-            if (outcome == Events.MarkedUncertain) uncertain++;
+            try
+            {
+                var outcome = await dispatch.ExpireAsync(row.TeamId, row.AgentRunId, cancellationToken);
+                if (outcome == Events.ReleasedBeforeStart) released++;
+                if (outcome == Events.MarkedUncertain) uncertain++;
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                logger.LogError(error, "Lease expiry failed for run {AgentRunId}", row.AgentRunId);
+            }
         }
         return new(released, uncertain);
     }
@@ -39,13 +47,18 @@ public sealed class AgentDispatchOutboxService(ILifetimeScope owner, AgentDispat
     {
         await using var scope = owner.BeginLifetimeScope();
         var db = scope.Resolve<CodeSpaceDbContext>();
-        var heads = db.AgentRunDispatchEvent.Where(item => item.DeliveredAt == null)
-            .GroupBy(item => item.AgentRunId).Select(group => new { RunId = group.Key, FirstSeq = group.Min(item => item.EventSeq) });
+        var heads = db.AgentRunDispatchEvent.Where(item => item.RequiresDelivery && item.DeliveredAt == null)
+            .GroupBy(item => item.AgentRunId).Select(group => new
+            {
+                RunId = group.Key,
+                FirstSeq = group.Min(item => item.EventSeq),
+                OldestPendingAt = group.Min(item => item.CreatedAt)
+            });
         var pending = await (from row in db.AgentRunDispatch.AsNoTracking()
             join head in heads on row.AgentRunId equals head.RunId
             where row.SourceKind == AgentDispatchSourceKinds.BoardCard
-            orderby row.AgentRunId
-            select new { Dispatch = row, head.FirstSeq }).ToListAsync(cancellationToken);
+            orderby head.OldestPendingAt, row.AgentRunId
+            select new { Dispatch = row, head.FirstSeq }).Take(100).ToListAsync(cancellationToken);
         var delivered = 0;
         foreach (var row in pending)
         {
@@ -53,7 +66,7 @@ public sealed class AgentDispatchOutboxService(ILifetimeScope owner, AgentDispat
             {
                 delivered += await DeliverRunAsync(row.Dispatch, row.FirstSeq, cancellationToken);
             }
-            catch (Exception error) when (error is not OperationCanceledException)
+            catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 logger.LogError(error, "Board outbox processing failed for run {AgentRunId}", row.Dispatch.AgentRunId);
             }
@@ -65,10 +78,9 @@ public sealed class AgentDispatchOutboxService(ILifetimeScope owner, AgentDispat
     {
         await using var deliveryScope = owner.BeginLifetimeScope();
         var store = deliveryScope.Resolve<CodeSpaceDbContext>();
-        var sink = deliveryScope.Resolve<IBoardExecutionEventSink>();
         await using var transaction = await store.Database.BeginTransactionAsync(cancellationToken);
         var events = await store.AgentRunDispatchEvent.FromSql($"""
-            SELECT * FROM agent_run_dispatch_event WHERE agent_run_id = {row.AgentRunId} AND delivered_at IS NULL
+            SELECT * FROM agent_run_dispatch_event WHERE agent_run_id = {row.AgentRunId} AND requires_delivery AND delivered_at IS NULL
             ORDER BY event_seq FOR UPDATE SKIP LOCKED
             """).ToListAsync(cancellationToken);
         var delivered = 0;
@@ -81,9 +93,11 @@ public sealed class AgentDispatchOutboxService(ILifetimeScope owner, AgentDispat
                 var envelope = new BoardExecutionEventEnvelope(row.ExecutionRequestId, row.BoardId!.Value, row.SourceId,
                     row.AssignmentRevision!.Value, row.AgentRunId, row.AgentHostType, row.AgentInstanceId, item.EventSeq,
                     item.EventKind, item.CreatedAt, snapshot.DispatchState, snapshot.RunStatus, snapshot.Progress, snapshot.Result);
+                await using var sinkScope = owner.BeginLifetimeScope();
+                var sink = sinkScope.Resolve<IBoardExecutionEventSink>();
                 if (!(await sink.DeliverAsync(envelope, cancellationToken)).Delivered) break;
             }
-            catch (Exception error) when (error is not OperationCanceledException)
+            catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 logger.LogWarning(error, "Board event delivery failed for run {AgentRunId} at sequence {EventSeq}", row.AgentRunId, item.EventSeq);
                 break;

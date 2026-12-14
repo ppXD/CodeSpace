@@ -2,9 +2,11 @@ using Autofac;
 using CodeSpace.Core.Constants;
 using CodeSpace.Core.Jobs.RecurringJobs;
 using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Dispatch.Ports;
+using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.IntegrationTests.Infrastructure;
 using CodeSpace.IntegrationTests.Infrastructure.Jobs;
 using CodeSpace.Messages.Constants;
@@ -49,21 +51,78 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         slot.Error.ShouldBe(released ? null : "InstanceBusy");
     }
 
-    private sealed class BoardSink(Guid runId, Guid? otherRunId = null, Exception? failure = null) : IBoardExecutionEventSink
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reconciliation_propagates_cancellation_but_isolates_a_failed_save_and_retries_it(bool builtIn)
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var parent = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
+        using var scope = parent.BeginLifetimeScope(builder => builder.RegisterInstance(seed).As<IAgentInstanceEligibilityReader>());
+        using var manual = scope.Resolve<InMemoryBackgroundJobClient>().ManualExecution();
+        var service = scope.Resolve<IAgentDispatchService>();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        async Task<Guid> PrepareAsync()
+        {
+            seed.CardId = Guid.NewGuid();
+            if (builtIn)
+            {
+                var submitted = await service.SubmitBuiltInDispatchAsync(new(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment));
+                var runId = submitted.AgentRunId!.Value;
+                await db.AgentRun.Where(run => run.Id == runId).ExecuteUpdateAsync(update => update.SetProperty(run => run.Status, AgentRunStatus.Succeeded));
+                return runId;
+            }
+            var instance = seed.Instance with { AgentInstanceId = Guid.NewGuid() };
+            var lease = (await service.ClaimAsync(instance, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
+            await DispatchFixture.ExpireAsync(db, lease.AgentRunId);
+            return lease.AgentRunId;
+        }
+
+        var first = await PrepareAsync();
+        var second = await PrepareAsync();
+        Exception failure = new OperationCanceledException();
+        using var faulty = scope.BeginLifetimeScope(builder => builder.RegisterType<CodeSpaceDbContext>()
+            .InstancePerLifetimeScope().OnActivated(args => args.Instance.SavingChanges += (_, _) =>
+            {
+                if (args.Instance.ChangeTracker.Entries<AgentRunDispatch>().Any(entry => entry.Entity.AgentRunId == first))
+                    throw failure;
+            }));
+        async Task ReconcileAsync(ILifetimeScope target)
+        {
+            if (builtIn) await target.Resolve<IAgentDispatchService>().SyncBuiltInDispatchesAsync();
+            else await target.Resolve<AgentDispatchOutboxService>().SweepExpiredLeasesAsync();
+        }
+        Task<string> StateAsync(Guid runId) => db.AgentRunDispatch.Where(row => row.AgentRunId == runId)
+            .Select(row => row.DispatchState).SingleAsync();
+
+        await Should.ThrowAsync<OperationCanceledException>(() => ReconcileAsync(faulty));
+        (await StateAsync(second)).ShouldBe(builtIn ? "Queued" : "Leased");
+        failure = new InvalidOperationException("save failed");
+        await ReconcileAsync(faulty);
+        (await StateAsync(first)).ShouldBe(builtIn ? "Queued" : "Leased");
+        (await StateAsync(second)).ShouldBe("Settled");
+        await ReconcileAsync(scope);
+        (await StateAsync(first)).ShouldBe("Settled");
+    }
+
+    private sealed class BoardSink(Guid runId, Guid? otherRunId = null, Func<CancellationToken, Task>? onSecond = null) : IBoardExecutionEventSink
     {
         public List<BoardExecutionEventEnvelope> Attempts { get; } = [];
-        public Task<BoardEventDeliveryResult> DeliverAsync(BoardExecutionEventEnvelope envelope, CancellationToken cancellationToken)
+        public async Task<BoardEventDeliveryResult> DeliverAsync(BoardExecutionEventEnvelope envelope, CancellationToken cancellationToken)
         {
             Attempts.Add(envelope);
-            if (envelope.AgentRunId == otherRunId) return Task.FromResult(new BoardEventDeliveryResult(true));
-            if (failure != null && envelope.AgentRunId == runId && envelope.EventSeq == 2) throw failure;
-            return Task.FromResult(new BoardEventDeliveryResult(envelope.AgentRunId == runId &&
-                (envelope.EventSeq != 2 || Attempts.Count(item => item.AgentRunId == runId && item.EventSeq == 2) > 1)));
+            if (envelope.AgentRunId == otherRunId) return new(true);
+            if (envelope.AgentRunId != runId) return new(false);
+            if (envelope.EventSeq != 2) return new(true);
+            if (onSecond != null) await onSecond(cancellationToken);
+            return new(Attempts.Count(item => item.AgentRunId == runId && item.EventSeq == 2) > 1);
         }
     }
 
-    [Fact]
-    public async Task Board_sink_exception_commits_the_delivered_prefix_and_continues_other_runs()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Board_sink_exception_commits_the_delivered_prefix_and_continues_other_runs(bool timeout)
     {
         var seed = await DispatchFixture.CreateAsync(fixture);
         using var scope = seed.Open(fixture);
@@ -71,7 +130,8 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var first = await seed.StartAsync(service);
         seed.CardId = Guid.NewGuid();
         var other = (await service.ClaimAsync(seed.Instance with { AgentInstanceId = Guid.NewGuid() }, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
-        var sink = new BoardSink(first.AgentRunId, other.AgentRunId, new InvalidOperationException("offline"));
+        Exception failure = timeout ? new TaskCanceledException("sink timeout") : new InvalidOperationException("offline");
+        var sink = new BoardSink(first.AgentRunId, other.AgentRunId, _ => throw failure);
         using var delivery = fixture.BeginScope(builder => builder.RegisterInstance(sink).As<IBoardExecutionEventSink>());
         var jobs = delivery.Resolve<AgentDispatchOutboxService>();
         (await jobs.DeliverPendingBoardEventsAsync()).ShouldBe(2);
@@ -80,6 +140,59 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var events = scope.Resolve<CodeSpaceDbContext>().AgentRunDispatchEvent;
         (await events.CountAsync(item => item.AgentRunId == other.AgentRunId && item.DeliveredAt != null)).ShouldBe(1);
         (await events.CountAsync(item => item.AgentRunId == first.AgentRunId && item.DeliveredAt != null)).ShouldBe(1);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Board_sink_database_failure_neither_leaks_changes_nor_aborts_the_prefix(bool sqlError)
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var runId = (await seed.StartAsync(scope.Resolve<IAgentDispatchService>())).AgentRunId;
+        using var delivery = fixture.BeginScope(builder => builder.Register<IBoardExecutionEventSink>(context =>
+        {
+            var sinkDb = context.Resolve<CodeSpaceDbContext>();
+            return new BoardSink(runId, onSecond: async token =>
+            {
+                var run = await sinkDb.AgentRun.SingleAsync(row => row.Id == runId, token);
+                run.Error = "uncommitted sink change";
+                if (sqlError) await sinkDb.Database.ExecuteSqlRawAsync("SELECT 1 / 0", token);
+                throw new InvalidOperationException("sink failed");
+            });
+        }).InstancePerLifetimeScope());
+
+        (await delivery.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync()).ShouldBe(1);
+
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        (await db.AgentRun.SingleAsync(row => row.Id == runId)).Error.ShouldBeNull();
+        (await db.AgentRunDispatchEvent.Where(item => item.AgentRunId == runId && item.DeliveredAt != null)
+            .Select(item => item.EventSeq).SingleAsync()).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Board_delivery_continues_other_runs_after_an_internal_save_timeout()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var service = scope.Resolve<IAgentDispatchService>();
+        var first = (await service.ClaimAsync(seed.Instance, seed.Claim)).Lease!;
+        seed.CardId = Guid.NewGuid();
+        var other = (await service.ClaimAsync(seed.Instance with { AgentInstanceId = Guid.NewGuid() }, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
+        using var delivery = fixture.BeginScope(builder =>
+        {
+            builder.RegisterInstance(new BoardSink(first.AgentRunId, other.AgentRunId)).As<IBoardExecutionEventSink>();
+            builder.RegisterType<CodeSpaceDbContext>().InstancePerLifetimeScope().OnActivated(args => args.Instance.SavingChanges += (_, _) =>
+            {
+                if (args.Instance.ChangeTracker.Entries<AgentRunDispatchEvent>().Any(entry => entry.Entity.AgentRunId == first.AgentRunId))
+                    throw new TaskCanceledException("save timeout");
+            });
+        });
+
+        (await delivery.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync()).ShouldBe(1);
+        var events = scope.Resolve<CodeSpaceDbContext>().AgentRunDispatchEvent;
+        (await events.SingleAsync(item => item.AgentRunId == first.AgentRunId)).DeliveredAt.ShouldBeNull();
+        (await events.SingleAsync(item => item.AgentRunId == other.AgentRunId)).DeliveredAt.ShouldNotBeNull();
     }
 
     [Fact]
@@ -107,10 +220,51 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var seed = await DispatchFixture.CreateAsync(fixture);
         using var scope = seed.Open(fixture);
         var runId = (await seed.StartAsync(scope.Resolve<IAgentDispatchService>())).AgentRunId;
-        var sink = new BoardSink(runId, failure: new OperationCanceledException());
+        using var cancellation = new CancellationTokenSource();
+        var sink = new BoardSink(runId, onSecond: token =>
+        {
+            cancellation.Cancel();
+            return Task.FromCanceled(token);
+        });
         using var delivery = fixture.BeginScope(builder => builder.RegisterInstance(sink).As<IBoardExecutionEventSink>());
-        await Should.ThrowAsync<OperationCanceledException>(() => delivery.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync());
+        var error = await Should.ThrowAsync<TaskCanceledException>(() => delivery.Resolve<AgentDispatchOutboxService>()
+            .DeliverPendingBoardEventsAsync(cancellation.Token));
+        error.CancellationToken.ShouldBe(cancellation.Token);
+        sink.Attempts.Where(item => item.AgentRunId == runId).Select(item => item.EventSeq).ShouldBe(new long[] { 1, 2 });
         (await scope.Resolve<CodeSpaceDbContext>().AgentRunDispatchEvent.AnyAsync(item => item.AgentRunId == runId && item.DeliveredAt != null)).ShouldBeFalse();
+    }
+
+    private sealed class AcceptBoardSink(Guid boardId) : IBoardExecutionEventSink
+    {
+        public Task<BoardEventDeliveryResult> DeliverAsync(BoardExecutionEventEnvelope envelope, CancellationToken cancellationToken) =>
+            Task.FromResult(new BoardEventDeliveryResult(envelope.BoardId == boardId));
+    }
+
+    [Fact]
+    public async Task Board_delivery_limits_each_batch_to_100_oldest_pending_runs_breaking_ties_by_run_id()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var service = scope.Resolve<IAgentDispatchService>();
+        var runIds = new List<Guid>();
+        for (var index = 0; index < 101; index++)
+        {
+            seed.CardId = Guid.NewGuid();
+            var lease = (await service.ClaimAsync(seed.Instance, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease.ShouldNotBeNull();
+            (await service.RequestCancelAsync(seed.Instance.TeamId, lease.AgentRunId)).Error.ShouldBeNull();
+            runIds.Add(lease.AgentRunId);
+        }
+        runIds.Sort();
+        var events = scope.Resolve<CodeSpaceDbContext>().AgentRunDispatchEvent.Where(item => runIds.Contains(item.AgentRunId));
+        var oldest = runIds[^1];
+        await events.ExecuteUpdateAsync(update => update.SetProperty(item => item.CreatedAt,
+            item => item.AgentRunId == oldest && item.EventSeq == 1 ? DateTimeOffset.UnixEpoch : DateTimeOffset.UnixEpoch.AddDays(1)));
+        using var delivery = fixture.BeginScope(builder => builder.RegisterInstance(new AcceptBoardSink(seed.BoardId)).As<IBoardExecutionEventSink>());
+        var jobs = delivery.Resolve<AgentDispatchOutboxService>();
+
+        (await jobs.DeliverPendingBoardEventsAsync()).ShouldBe(200);
+        (await events.Where(item => item.DeliveredAt == null).Select(item => item.AgentRunId).Distinct().SingleAsync()).ShouldBe(runIds[^2]);
+        (await jobs.DeliverPendingBoardEventsAsync()).ShouldBe(2);
     }
 
     [Fact]
@@ -193,6 +347,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var row = await db.AgentRunDispatch.SingleAsync(item => item.AgentRunId == lease.AgentRunId);
         row.CancelRequestedAt.ShouldNotBeNull();
         row.DispatchState.ShouldBe(granted ? "StartGranted" : "Settled");
+        if (!granted) (await service.CompleteAsync(seed.Instance, DispatchFixture.Completion(lease))).Error.ShouldBe("Stale");
         (await db.AgentRun.SingleAsync(run => run.Id == lease.AgentRunId)).Status.ShouldBe(granted ? AgentRunStatus.Queued : AgentRunStatus.Cancelled);
     }
 
@@ -246,18 +401,52 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
     }
 
     [Fact]
-    public async Task Builtin_run_and_dispatch_are_committed_even_if_enqueue_throws()
+    public async Task Builtin_unique_conflict_replays_and_requeues_the_winning_run()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var parent = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
+        var jobs = parent.Resolve<InMemoryBackgroundJobClient>();
+        using var manual = jobs.ManualExecution();
+        var command = new SubmitBuiltInDispatchCommand(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment);
+        var competing = new SubmitDuringAdmission(parent.Resolve<IAgentDispatchService>(), command);
+        using var scope = parent.BeginLifetimeScope(builder => builder.RegisterInstance(competing).As<IAdmissionController>());
+
+        var replay = await scope.Resolve<IAgentDispatchService>().SubmitBuiltInDispatchAsync(command);
+
+        replay.AgentRunId.ShouldNotBeNull();
+        replay.ShouldBe(competing.Winner);
+        jobs.Calls.Count(call => call.RunId == replay.AgentRunId).ShouldBe(2);
+        (await parent.Resolve<CodeSpaceDbContext>().AgentRun.CountAsync(run => run.TeamId == seed.Instance.TeamId)).ShouldBe(1);
+    }
+
+    private sealed class SubmitDuringAdmission(IAgentDispatchService service, SubmitBuiltInDispatchCommand command) : IAdmissionController
+    {
+        public SubmitBuiltInDispatchResult? Winner { get; private set; }
+
+        public async Task EnsureAgentRunAdmittedAsync(Guid teamId, CancellationToken cancellationToken) =>
+            Winner = await service.SubmitBuiltInDispatchAsync(command, cancellationToken);
+    }
+
+    [Fact]
+    public async Task Builtin_retry_after_enqueue_failure_requeues_the_committed_run()
     {
         var seed = await DispatchFixture.CreateAsync(fixture);
         using var scope = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
         var jobs = scope.Resolve<InMemoryBackgroundJobClient>();
         using var manual = jobs.ManualExecution();
         var command = new SubmitBuiltInDispatchCommand(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment);
+        var service = scope.Resolve<IAgentDispatchService>();
         jobs.ThrowOnEnqueue = new InvalidOperationException("queue unavailable");
-        await Should.ThrowAsync<InvalidOperationException>(() => scope.Resolve<IAgentDispatchService>().SubmitBuiltInDispatchAsync(command));
+        await Should.ThrowAsync<InvalidOperationException>(() => service.SubmitBuiltInDispatchAsync(command));
         var db = scope.Resolve<CodeSpaceDbContext>();
         var dispatch = await db.AgentRunDispatch.SingleAsync(row => row.ExecutionRequestId == command.ExecutionRequestId);
         (await db.AgentRun.SingleAsync(run => run.Id == dispatch.AgentRunId)).Status.ShouldBe(AgentRunStatus.Queued);
+        var changed = command with { Assignment = command.Assignment with { AssignmentRevision = 3 } };
+        (await service.SubmitBuiltInDispatchAsync(changed)).Error.ShouldBe("Conflict");
+        jobs.Calls.ShouldNotContain(call => call.RunId == dispatch.AgentRunId);
+        (await service.SubmitBuiltInDispatchAsync(command)).ShouldBe(new SubmitBuiltInDispatchResult(null, dispatch.AgentRunId));
+        jobs.Calls.Single(call => call.RunId == dispatch.AgentRunId).Queue.ShouldBe(HangfireConstants.AgentQueue);
+        (await db.AgentRun.CountAsync(run => run.TeamId == seed.Instance.TeamId)).ShouldBe(1);
     }
 
     [Theory]
@@ -315,7 +504,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
     }
 
     [Fact]
-    public async Task Builtin_enqueues_once_and_mirrors_running_and_terminal_states_without_a_lease()
+    public async Task Builtin_requeues_only_while_queued_and_mirrors_running_and_terminal_states_without_a_lease()
     {
         var seed = await DispatchFixture.CreateAsync(fixture);
         using var scope = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
@@ -326,10 +515,10 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var submitted = await service.SubmitBuiltInDispatchAsync(command);
         var runId = submitted.AgentRunId!.Value;
         (await service.SubmitBuiltInDispatchAsync(command)).ShouldBe(submitted);
-        var call = jobs.Calls.Single(item => item.RunId == runId);
-        call.ServiceType.ShouldBe(typeof(IAgentRunExecutor));
-        call.MethodName.ShouldBe(nameof(IAgentRunExecutor.ExecuteAsync));
-        call.Queue.ShouldBe(HangfireConstants.AgentQueue);
+        var calls = jobs.Calls.Where(item => item.RunId == runId).ToList();
+        calls.Count.ShouldBe(2);
+        calls.ShouldAllBe(call => call.ServiceType == typeof(IAgentRunExecutor)
+            && call.MethodName == nameof(IAgentRunExecutor.ExecuteAsync) && call.Queue == HangfireConstants.AgentQueue);
         var db = scope.Resolve<CodeSpaceDbContext>();
         var dispatch = db.AgentRunDispatch.AsNoTracking().Where(row => row.AgentRunId == runId);
         var queued = await dispatch.SingleAsync();
@@ -340,12 +529,15 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         run.AgentHostType.ShouldBe("builtin");
         run.AgentInstanceId.ShouldBeNull();
         await runs.ExecuteUpdateAsync(update => update.SetProperty(item => item.Status, AgentRunStatus.Running));
+        (await service.SubmitBuiltInDispatchAsync(command)).ShouldBe(submitted);
         await new AgentDispatchReconcilerRecurringJob(scope.Resolve<IMediator>()).Execute();
         (await dispatch.SingleAsync()).DispatchState.ShouldBe("Started");
         await runs.ExecuteUpdateAsync(update => update.SetProperty(item => item.Status, AgentRunStatus.Succeeded));
         await service.SyncBuiltInDispatchesAsync();
         await service.SyncBuiltInDispatchesAsync();
         (await dispatch.SingleAsync()).DispatchState.ShouldBe("Settled");
+        (await service.SubmitBuiltInDispatchAsync(command)).ShouldBe(submitted);
+        jobs.Calls.Count(item => item.RunId == runId).ShouldBe(2);
         (await db.AgentRunDispatchEvent.CountAsync(row => row.AgentRunId == runId && row.EventKind == "Delivered")).ShouldBe(1);
     }
 }

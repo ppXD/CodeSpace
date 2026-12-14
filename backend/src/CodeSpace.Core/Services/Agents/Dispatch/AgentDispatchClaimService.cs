@@ -21,7 +21,7 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
 {
     public async Task<ClaimDispatchResult> ClaimAsync(AuthenticatedAgentInstance instance, ClaimDispatchCommand command, CancellationToken cancellationToken)
     {
-        if (instance.LifecycleStatus != "Active" || instance.AgentHostType is not (AgentHostTypes.Client or AgentHostTypes.Cloud)
+        if (!instance.CanClaim || instance.AgentHostType is not (AgentHostTypes.Client or AgentHostTypes.Cloud)
             || command.Mode is not (AgentClaimModes.Auto or AgentClaimModes.Manual)
             || command.Mode == AgentClaimModes.Auto && !instance.AutoAcceptEnabled
             || command.ClaimRequestId == Guid.Empty || command.ExecutionRequestId == Guid.Empty)
@@ -179,7 +179,7 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
     private sealed record LockedRun(ILifetimeScope Scope, CodeSpaceDbContext Db, AgentRunDispatch Dispatch, AgentRun Run, DateTimeOffset Now)
     {
         public bool Matches(AuthenticatedAgentInstance instance, LeaseReference lease) =>
-            instance.LifecycleStatus == "Active" && Dispatch.AgentInstanceId == instance.AgentInstanceId
+            instance.CanMaintainLease && Dispatch.AgentInstanceId == instance.AgentInstanceId
             && Dispatch.LeaseId == lease.LeaseId && Dispatch.LeaseGeneration == lease.LeaseGeneration;
 
         public bool Valid(AuthenticatedAgentInstance instance, LeaseReference lease) =>
@@ -208,6 +208,7 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
             Db.AgentRunDispatchEvent.Add(new()
             {
                 AgentRunId = Run.Id, EventSeq = seq, EventKind = kind, CreatedAt = Now, ReportId = reportId,
+                RequiresDelivery = Dispatch.SourceKind == AgentDispatchSourceKinds.BoardCard,
                 PayloadJson = JsonSerializer.Serialize(snapshot, AgentJson.Options)
             });
             return seq;

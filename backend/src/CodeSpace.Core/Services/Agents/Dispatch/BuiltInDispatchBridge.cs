@@ -5,6 +5,7 @@ using CodeSpace.Core.Services.Jobs;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Enums;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using States = CodeSpace.Messages.Agents.AgentDispatchStates;
 using Events = CodeSpace.Messages.Agents.AgentDispatchEventKinds;
@@ -21,17 +22,30 @@ public sealed partial class AgentDispatchService
         await using var scope = owner.BeginLifetimeScope();
         var db = scope.Resolve<CodeSpaceDbContext>();
         var fingerprint = Fingerprint(command);
+        void Enqueue(Guid runId) => scope.Resolve<ICodeSpaceBackgroundJobClient>().Enqueue<IAgentRunExecutor>(executor =>
+            executor.ExecuteAsync(runId, CancellationToken.None), HangfireConstants.AgentQueue);
+
         async Task<SubmitBuiltInDispatchResult?> ReplayAsync()
         {
-            var existing = await db.AgentRunDispatch.AsNoTracking().SingleOrDefaultAsync(row => row.TeamId == command.TeamId
-                && row.SourceKind == assignment.SourceKind && row.SourceId == assignment.SourceId
-                && row.ExecutionRequestId == command.ExecutionRequestId, cancellationToken);
+            var existing = await (from row in db.AgentRunDispatch
+                join run in db.AgentRun on row.AgentRunId equals run.Id
+                where row.TeamId == command.TeamId && row.SourceKind == assignment.SourceKind && row.SourceId == assignment.SourceId
+                    && row.ExecutionRequestId == command.ExecutionRequestId
+                select new { row.AgentRunId, row.RequestFingerprint, row.AgentHostType, row.DispatchState, row.DispatchDeadlineAt, run.Status })
+                .SingleOrDefaultAsync(cancellationToken);
             if (existing == null) return null;
-            return existing.RequestFingerprint.SequenceEqual(fingerprint) ? new(null, existing.AgentRunId) : new("Conflict");
+            if (!existing.RequestFingerprint.SequenceEqual(fingerprint)) return new("Conflict");
+            if (existing.AgentHostType == AgentHostTypes.BuiltIn && existing.DispatchState != States.Settled
+                && existing.Status == AgentRunStatus.Queued)
+            {
+                if (existing.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
+                Enqueue(existing.AgentRunId);
+            }
+            return new(null, existing.AgentRunId);
         }
 
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (await ReplayAsync() is { } replay) return replay;
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         if (assignment.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
         var task = assignment.Task with { AgentHostType = AgentHostTypes.BuiltIn };
         var (run, rejection) = await CreateRunAsync(scope, task, command.TeamId, cancellationToken);
@@ -48,43 +62,53 @@ public sealed partial class AgentDispatchService
             return await ReplayAsync() ?? new("AlreadyClaimed");
         }
         await transaction.CommitAsync(cancellationToken);
-        var runId = run.Id;
-        scope.Resolve<ICodeSpaceBackgroundJobClient>().Enqueue<IAgentRunExecutor>(executor =>
-            executor.ExecuteAsync(runId, CancellationToken.None), HangfireConstants.AgentQueue);
-        return new(null, runId);
+        Enqueue(run.Id);
+        return new(null, run.Id);
     }
 
     public async Task<int> SyncBuiltInDispatchesAsync(CancellationToken cancellationToken)
     {
         await using var scope = owner.BeginLifetimeScope();
         var db = scope.Resolve<CodeSpaceDbContext>();
+        var logger = scope.Resolve<ILogger<AgentDispatchService>>();
         var candidates = await (from dispatch in db.AgentRunDispatch
             join run in db.AgentRun on dispatch.AgentRunId equals run.Id
             where dispatch.AgentHostType == AgentHostTypes.BuiltIn && dispatch.DispatchState != States.Settled
                 && run.Status != AgentRunStatus.Queued && (run.Status != AgentRunStatus.Running || dispatch.DispatchState != States.Started)
-            select new { dispatch.TeamId, run.Id }).ToListAsync(cancellationToken);
+            orderby dispatch.CreatedAt, dispatch.AgentRunId
+            select new { dispatch.TeamId, run.Id }).Take(100).ToListAsync(cancellationToken);
         var updated = 0;
         foreach (var candidate in candidates)
         {
-            updated += await WithLockAsync(candidate.TeamId, candidate.Id, 0, async locked =>
+            try
             {
-                var row = locked.Dispatch;
-                if (row.DispatchState == States.Settled) return 0;
-                if (AgentRunStateMachine.IsTerminal(locked.Run.Status))
-                {
-                    await SettleBuiltInAsync(locked, cancellationToken);
-                }
-                else if (locked.Run.Status == AgentRunStatus.Running && row.DispatchState == States.Queued)
-                {
-                    row.DispatchState = States.Started;
-                    await locked.AppendAsync(Events.RunStarted, cancellationToken);
-                }
-                else return 0;
-                return 1;
-            }, cancellationToken);
+                updated += await SyncBuiltInDispatchAsync(candidate.TeamId, candidate.Id, cancellationToken);
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                logger.LogError(error, "Built-in dispatch sync failed for run {AgentRunId}", candidate.Id);
+            }
         }
         return updated;
     }
+
+    private Task<int> SyncBuiltInDispatchAsync(Guid teamId, Guid runId, CancellationToken cancellationToken) =>
+        WithLockAsync(teamId, runId, 0, async locked =>
+        {
+            var row = locked.Dispatch;
+            if (row.DispatchState == States.Settled) return 0;
+            if (AgentRunStateMachine.IsTerminal(locked.Run.Status))
+            {
+                await SettleBuiltInAsync(locked, cancellationToken);
+            }
+            else if (locked.Run.Status == AgentRunStatus.Running && row.DispatchState == States.Queued)
+            {
+                row.DispatchState = States.Started;
+                await locked.AppendAsync(Events.RunStarted, cancellationToken);
+            }
+            else return 0;
+            return 1;
+        }, cancellationToken);
 
     private static Task<long> SettleBuiltInAsync(LockedRun locked, CancellationToken cancellationToken)
     {

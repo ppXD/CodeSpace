@@ -55,6 +55,9 @@ public sealed partial class AgentDispatchService
             return Task.FromResult(new RenewLeaseResult(null, locked.Dispatch.LeaseExpiresAt));
         }, cancellationToken);
 
+    private static readonly string[] TerminalEventKinds =
+        [Events.Delivered, Events.Failed, Events.Cancelled, Events.ReleasedBeforeStart, Events.ForceReleased];
+
     private static string TerminalKind(AgentRunStatus status) => status switch
     {
         AgentRunStatus.Succeeded => Events.Delivered,
@@ -71,9 +74,11 @@ public sealed partial class AgentDispatchService
             var kind = TerminalKind(command.Status);
             if (locked.Dispatch.DispatchState == States.Settled)
             {
+                if (locked.Dispatch.StartGrantedAt == null) return new("Stale");
                 var previous = await locked.Db.AgentRunDispatchEvent.SingleOrDefaultAsync(row => row.AgentRunId == command.AgentRunId
-                    && row.EventKind == kind, cancellationToken);
-                if (previous == null || locked.Dispatch.StartGrantedAt == null) return new("Stale");
+                    && TerminalEventKinds.Contains(row.EventKind), cancellationToken);
+                if (previous == null || previous.EventKind is Events.ReleasedBeforeStart or Events.ForceReleased) return new("Stale");
+                if (previous.EventKind != kind) return new("Conflict");
                 var snapshot = JsonSerializer.Deserialize<EventSnapshot>(previous.PayloadJson, AgentJson.Options)!;
                 return snapshot.Result is { } result && JsonElement.DeepEquals(result, command.Result)
                     ? new() : new("Conflict");

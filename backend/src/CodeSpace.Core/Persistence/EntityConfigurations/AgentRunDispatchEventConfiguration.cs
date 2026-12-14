@@ -16,6 +16,7 @@ public sealed class AgentRunDispatchEventConfiguration : IEntityTypeConfiguratio
         builder.Property(row => row.ReportId).HasColumnName("report_id");
         builder.Property(row => row.PayloadJson).HasColumnName("payload_jsonb").HasColumnType("jsonb");
         builder.Property(row => row.CreatedAt).HasColumnName("created_at").HasDefaultValueSql("NOW()");
+        builder.Property(row => row.RequiresDelivery).HasColumnName("requires_delivery");
         builder.Property(row => row.DeliveredAt).HasColumnName("delivered_at");
         builder.HasOne<AgentRunDispatch>().WithMany().HasForeignKey(row => row.AgentRunId).OnDelete(DeleteBehavior.Restrict);
     }
