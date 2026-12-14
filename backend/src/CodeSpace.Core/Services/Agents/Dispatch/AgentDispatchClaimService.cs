@@ -41,19 +41,8 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         if (assignment.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
 
         var task = assignment.Task with { Harness = instance.Harness, AgentHostType = instance.AgentHostType };
-        AgentRun run;
-        try
-        {
-            run = await scope.Resolve<IAgentRunService>().CreateAsync(task, instance.TeamId, null, null, cancellationToken: cancellationToken);
-        }
-        catch (AgentAuthorityDeniedException)
-        {
-            return new("Ineligible");
-        }
-        catch (AgentRunAdmissionException)
-        {
-            return new("CapacityExceeded");
-        }
+        var (run, rejection) = await CreateRunAsync(scope, task, instance.TeamId, cancellationToken);
+        if (run == null) return new(rejection);
         run.AgentInstanceId = instance.AgentInstanceId;
         var now = await NowAsync(db, cancellationToken);
         var dispatch = CreateDispatch(run, command.ExecutionRequestId, assignment, Fingerprint(command));
@@ -62,7 +51,7 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         dispatch.LeaseGeneration = 1;
         dispatch.LeaseExpiresAt = now + AgentRunLiveness.LeaseDuration;
         db.AgentRunDispatch.Add(dispatch);
-        await new LockedRun(db, dispatch, run, now).AppendAsync(Events.Claimed, cancellationToken);
+        await new LockedRun(scope, db, dispatch, run, now).AppendAsync(Events.Claimed, cancellationToken);
         try
         {
             await db.SaveChangesAsync(cancellationToken);
@@ -116,6 +105,24 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         return Claimed(dispatch, run);
     }
 
+    private static async Task<(AgentRun? Run, string? Error)> CreateRunAsync(ILifetimeScope scope, AgentTask task,
+        Guid teamId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var run = await scope.Resolve<IAgentRunService>().CreateAsync(task, teamId, null, null, cancellationToken: cancellationToken);
+            return (run, null);
+        }
+        catch (AgentAuthorityDeniedException)
+        {
+            return (null, "Ineligible");
+        }
+        catch (AgentRunAdmissionException)
+        {
+            return (null, "CapacityExceeded");
+        }
+    }
+
     private static DispatchLease Lease(AgentRunDispatch dispatch) =>
         new(dispatch.AgentRunId, dispatch.LeaseId!.Value, dispatch.LeaseGeneration, dispatch.LeaseExpiresAt!.Value);
 
@@ -126,8 +133,9 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         WithLockAsync(instance.TeamId, command.AgentRunId, new GrantStartResult("Stale"), async locked =>
         {
             var row = locked.Dispatch;
-            if (!locked.Valid(instance, command) || row.CancelRequestedAt != null) return new("Stale");
+            if (!locked.Valid(instance, command)) return new("Stale");
             if (row.DispatchState == States.StartGranted) return new(null, row.StartGrantedAt);
+            if (row.CancelRequestedAt != null) return new("Stale");
             if (row.DispatchState != States.Leased) return new("Conflict");
             row.DispatchState = States.StartGranted;
             row.StartGrantedAt = locked.Now;
@@ -156,8 +164,11 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         var dispatch = await db.AgentRunDispatch.FromSql($"SELECT * FROM agent_run_dispatch WHERE team_id = {teamId} AND agent_run_id = {runId} FOR UPDATE")
             .SingleOrDefaultAsync(cancellationToken);
         if (dispatch == null) return missing;
-        var run = await db.AgentRun.SingleAsync(row => row.Id == runId, cancellationToken);
-        var result = await action(new(db, dispatch, run, await NowAsync(db, cancellationToken)));
+        var run = dispatch.AgentHostType == AgentHostTypes.BuiltIn
+            ? await db.AgentRun.FromSql($"SELECT agent_run.*, xmin FROM agent_run WHERE team_id = {teamId} AND id = {runId} FOR UPDATE")
+                .SingleAsync(cancellationToken)
+            : await db.AgentRun.SingleAsync(row => row.Id == runId, cancellationToken);
+        var result = await action(new(scope, db, dispatch, run, await NowAsync(db, cancellationToken)));
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return result;
@@ -165,7 +176,7 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
 
     internal sealed record EventSnapshot(string DispatchState, AgentRunStatus RunStatus, BoardProgress? Progress, JsonElement? Result);
 
-    private sealed record LockedRun(CodeSpaceDbContext Db, AgentRunDispatch Dispatch, AgentRun Run, DateTimeOffset Now)
+    private sealed record LockedRun(ILifetimeScope Scope, CodeSpaceDbContext Db, AgentRunDispatch Dispatch, AgentRun Run, DateTimeOffset Now)
     {
         public bool Matches(AuthenticatedAgentInstance instance, LeaseReference lease) =>
             instance.LifecycleStatus == "Active" && Dispatch.AgentInstanceId == instance.AgentInstanceId

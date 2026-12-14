@@ -58,20 +58,69 @@ public sealed class AgentInstanceWsMiddleware
         using var socket = await context.WebSockets.AcceptWebSocketAsync();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
         var stopped = lifetime.Token;
-        var gate = new SemaphoreSlim(1, 1);
+        using var gate = new SemaphoreSlim(1, 1);
+        var writers = new Lock();
+        var activeSends = 0;
+        TaskCompletionSource? draining = null;
+
         async Task SendAsync(WsEnvelope frame, CancellationToken cancellationToken)
         {
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(stopped, cancellationToken);
-            await gate.WaitAsync(linked.Token);
+            lock (writers)
+            {
+                if (draining != null) throw new OperationCanceledException();
+                activeSends++;
+            }
             try
             {
-                var bytes = JsonSerializer.SerializeToUtf8Bytes(frame, JsonSerializerOptions.Web);
-                await socket.SendAsync(bytes, WebSocketMessageType.Text, true, linked.Token);
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(stopped, cancellationToken);
+                await gate.WaitAsync(linked.Token);
+                try
+                {
+                    lock (writers)
+                        if (draining != null) throw new OperationCanceledException();
+                    var bytes = JsonSerializer.SerializeToUtf8Bytes(frame, JsonSerializerOptions.Web);
+                    await socket.SendAsync(bytes, WebSocketMessageType.Text, true, linked.Token);
+                }
+                finally { gate.Release(); }
             }
-            finally { gate.Release(); }
+            finally
+            {
+                lock (writers)
+                    if (--activeSends == 0) draining?.TrySetResult();
+            }
         }
 
-        using var registration = _registry.Register(instance.AgentInstanceId, SendAsync, socket.Abort);
+        void Disconnect()
+        {
+            lock (writers)
+                if (draining == null) socket.Abort();
+        }
+
+        var registration = _registry.Register(instance.AgentInstanceId, SendAsync, Disconnect);
+
+        async Task CloseOutputSafeAsync(WebSocketCloseStatus? status)
+        {
+            lock (writers)
+            {
+                draining = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (activeSends == 0) draining.SetResult();
+            }
+            registration.Dispose();
+            if (status == null) await lifetime.CancelAsync();
+            await draining.Task;
+            if (status == null) return;
+
+            try
+            {
+                await gate.WaitAsync(stopped);
+                try { await socket.CloseOutputAsync(status.Value, null, stopped); }
+                finally { gate.Release(); }
+            }
+            catch (OperationCanceledException) when (stopped.IsCancellationRequested || socket.State == WebSocketState.Aborted) { }
+            catch (WebSocketException) { }
+        }
+
+        WebSocketCloseStatus? closeStatus = null;
         try
         {
             await using (var scope = _scopes.CreateAsyncScope())
@@ -95,18 +144,18 @@ public sealed class AgentInstanceWsMiddleware
                     part = await socket.ReceiveAsync(buffer.AsMemory(count), stopped);
                     if (part.MessageType == WebSocketMessageType.Close)
                     {
-                        await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, stopped);
+                        closeStatus = WebSocketCloseStatus.NormalClosure;
                         return;
                     }
                     if (part.MessageType != WebSocketMessageType.Text)
                     {
-                        await socket.CloseOutputAsync(WebSocketCloseStatus.InvalidMessageType, null, stopped);
+                        closeStatus = WebSocketCloseStatus.InvalidMessageType;
                         return;
                     }
                     count += part.Count;
                     if (count == buffer.Length && !part.EndOfMessage)
                     {
-                        await socket.CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, null, stopped);
+                        closeStatus = WebSocketCloseStatus.MessageTooBig;
                         return;
                     }
                 } while (!part.EndOfMessage);
@@ -120,7 +169,7 @@ public sealed class AgentInstanceWsMiddleware
                 if (active is not { LifecycleStatus: "Active" } || active.AgentInstanceId != instance.AgentInstanceId
                     || active.TeamId != instance.TeamId || active.OwnerUserId != instance.OwnerUserId)
                 {
-                    await socket.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, null, stopped);
+                    closeStatus = WebSocketCloseStatus.PolicyViolation;
                     return;
                 }
                 var response = await DispatchAsync(services, active, frame, stopped);
@@ -129,11 +178,11 @@ public sealed class AgentInstanceWsMiddleware
         }
         catch (JsonException) when (socket.State == WebSocketState.Open)
         {
-            await socket.CloseOutputAsync(WebSocketCloseStatus.InvalidPayloadData, null, stopped);
+            closeStatus = WebSocketCloseStatus.InvalidPayloadData;
         }
         catch (OperationCanceledException) when (stopped.IsCancellationRequested || socket.State == WebSocketState.Aborted) { }
         catch (WebSocketException) { }
-        finally { await lifetime.CancelAsync(); }
+        finally { await CloseOutputSafeAsync(closeStatus); }
     }
 
     private static async Task<WsEnvelope> DispatchAsync(IServiceProvider services, AuthenticatedAgentInstance instance,

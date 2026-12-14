@@ -1,6 +1,5 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Messages.Enums;
 using static System.Text.Json.Serialization.JsonNumberHandling;
 
@@ -22,7 +21,7 @@ public interface IBoardExecutionEventSink
     Task<BoardEventDeliveryResult> DeliverAsync(BoardExecutionEventEnvelope envelope, CancellationToken cancellationToken);
 }
 
-internal sealed class UnavailableBoardSink : IScopedDependency, IBoardExecutionEventSink
+internal sealed class UnavailableBoardSink : IBoardExecutionEventSink
 {
     public Task<BoardEventDeliveryResult> DeliverAsync(BoardExecutionEventEnvelope envelope, CancellationToken cancellationToken) =>
         Task.FromResult(new BoardEventDeliveryResult(false));

@@ -1,4 +1,3 @@
-using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Messages.Agents;
 
 namespace CodeSpace.Core.Services.Agents.Instances;
@@ -28,7 +27,7 @@ public interface IAgentInstancePresenceRecorder
     Task RecordHeartbeatAsync(AgentInstanceHeartbeatRecord record, CancellationToken cancellationToken);
 }
 
-internal sealed class UnavailableInstancePorts : IScopedDependency, IAgentInstanceAuthVerifier,
+internal sealed class UnavailableInstancePorts : IAgentInstanceAuthVerifier,
     IAgentInstanceEligibilityReader, IAgentInstancePresenceRecorder
 {
     public Task<AuthenticatedAgentInstance?> VerifyTokenAsync(string rawToken, CancellationToken cancellationToken) =>

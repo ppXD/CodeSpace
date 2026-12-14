@@ -2,9 +2,11 @@ using System.Text.Json;
 using Autofac;
 using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Agents.Dispatch.Ports;
 using CodeSpace.Messages.Agents;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using States = CodeSpace.Messages.Agents.AgentDispatchStates;
 using Events = CodeSpace.Messages.Agents.AgentDispatchEventKinds;
 
@@ -12,7 +14,8 @@ namespace CodeSpace.Core.Services.Agents.Dispatch;
 
 public sealed record DispatchSweepSummary(int Released, int Uncertain);
 
-public sealed class AgentDispatchOutboxService(ILifetimeScope owner, AgentDispatchService dispatch) : IScopedDependency
+public sealed class AgentDispatchOutboxService(ILifetimeScope owner, AgentDispatchService dispatch,
+    ILogger<AgentDispatchOutboxService> logger) : IScopedDependency
 {
     public async Task<DispatchSweepSummary> SweepExpiredLeasesAsync(CancellationToken cancellationToken = default)
     {
@@ -36,33 +39,60 @@ public sealed class AgentDispatchOutboxService(ILifetimeScope owner, AgentDispat
     {
         await using var scope = owner.BeginLifetimeScope();
         var db = scope.Resolve<CodeSpaceDbContext>();
-        var pending = await db.AgentRunDispatch.AsNoTracking().Where(row => row.SourceKind == AgentDispatchSourceKinds.BoardCard
-                && db.AgentRunDispatchEvent.Any(item => item.AgentRunId == row.AgentRunId && item.DeliveredAt == null))
-            .OrderBy(row => row.AgentRunId).ToListAsync(cancellationToken);
+        var heads = db.AgentRunDispatchEvent.Where(item => item.DeliveredAt == null)
+            .GroupBy(item => item.AgentRunId).Select(group => new { RunId = group.Key, FirstSeq = group.Min(item => item.EventSeq) });
+        var pending = await (from row in db.AgentRunDispatch.AsNoTracking()
+            join head in heads on row.AgentRunId equals head.RunId
+            where row.SourceKind == AgentDispatchSourceKinds.BoardCard
+            orderby row.AgentRunId
+            select new { Dispatch = row, head.FirstSeq }).ToListAsync(cancellationToken);
         var delivered = 0;
         foreach (var row in pending)
         {
-            await using var deliveryScope = owner.BeginLifetimeScope();
-            var store = deliveryScope.Resolve<CodeSpaceDbContext>();
-            var sink = deliveryScope.Resolve<IBoardExecutionEventSink>();
-            await using var transaction = await store.Database.BeginTransactionAsync(cancellationToken);
-            var events = await store.AgentRunDispatchEvent.FromSql($"""
-                SELECT * FROM agent_run_dispatch_event WHERE agent_run_id = {row.AgentRunId} AND delivered_at IS NULL
-                ORDER BY event_seq FOR UPDATE
-                """).ToListAsync(cancellationToken);
-            foreach (var item in events)
+            try
+            {
+                delivered += await DeliverRunAsync(row.Dispatch, row.FirstSeq, cancellationToken);
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                logger.LogError(error, "Board outbox processing failed for run {AgentRunId}", row.Dispatch.AgentRunId);
+            }
+        }
+        return delivered;
+    }
+
+    private async Task<int> DeliverRunAsync(AgentRunDispatch row, long firstSeq, CancellationToken cancellationToken)
+    {
+        await using var deliveryScope = owner.BeginLifetimeScope();
+        var store = deliveryScope.Resolve<CodeSpaceDbContext>();
+        var sink = deliveryScope.Resolve<IBoardExecutionEventSink>();
+        await using var transaction = await store.Database.BeginTransactionAsync(cancellationToken);
+        var events = await store.AgentRunDispatchEvent.FromSql($"""
+            SELECT * FROM agent_run_dispatch_event WHERE agent_run_id = {row.AgentRunId} AND delivered_at IS NULL
+            ORDER BY event_seq FOR UPDATE SKIP LOCKED
+            """).ToListAsync(cancellationToken);
+        var delivered = 0;
+        foreach (var item in events)
+        {
+            if (item.EventSeq != firstSeq + delivered) break;
+            try
             {
                 var snapshot = JsonSerializer.Deserialize<AgentDispatchService.EventSnapshot>(item.PayloadJson, AgentJson.Options)!;
                 var envelope = new BoardExecutionEventEnvelope(row.ExecutionRequestId, row.BoardId!.Value, row.SourceId,
                     row.AssignmentRevision!.Value, row.AgentRunId, row.AgentHostType, row.AgentInstanceId, item.EventSeq,
                     item.EventKind, item.CreatedAt, snapshot.DispatchState, snapshot.RunStatus, snapshot.Progress, snapshot.Result);
                 if (!(await sink.DeliverAsync(envelope, cancellationToken)).Delivered) break;
-                item.DeliveredAt = DateTimeOffset.UtcNow;
-                delivered++;
             }
-            await store.SaveChangesAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                logger.LogWarning(error, "Board event delivery failed for run {AgentRunId} at sequence {EventSeq}", row.AgentRunId, item.EventSeq);
+                break;
+            }
+            item.DeliveredAt = DateTimeOffset.UtcNow;
+            delivered++;
         }
+        await store.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
         return delivered;
     }
 }

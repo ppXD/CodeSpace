@@ -34,7 +34,8 @@ public sealed partial class AgentDispatchService
         if (await ReplayAsync() is { } replay) return replay;
         if (assignment.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
         var task = assignment.Task with { AgentHostType = AgentHostTypes.BuiltIn };
-        var run = await scope.Resolve<IAgentRunService>().CreateAsync(task, command.TeamId, null, null, cancellationToken: cancellationToken);
+        var (run, rejection) = await CreateRunAsync(scope, task, command.TeamId, cancellationToken);
+        if (run == null) return new(rejection);
         db.AgentRunDispatch.Add(CreateDispatch(run, command.ExecutionRequestId, assignment, fingerprint));
         try
         {
@@ -46,10 +47,10 @@ public sealed partial class AgentDispatchService
             await transaction.RollbackAsync(cancellationToken);
             return await ReplayAsync() ?? new("AlreadyClaimed");
         }
+        await transaction.CommitAsync(cancellationToken);
         var runId = run.Id;
         scope.Resolve<ICodeSpaceBackgroundJobClient>().Enqueue<IAgentRunExecutor>(executor =>
             executor.ExecuteAsync(runId, CancellationToken.None), HangfireConstants.AgentQueue);
-        await transaction.CommitAsync(cancellationToken);
         return new(null, runId);
     }
 
@@ -71,8 +72,7 @@ public sealed partial class AgentDispatchService
                 if (row.DispatchState == States.Settled) return 0;
                 if (AgentRunStateMachine.IsTerminal(locked.Run.Status))
                 {
-                    row.DispatchState = States.Settled;
-                    await locked.AppendAsync(TerminalKind(locked.Run.Status), cancellationToken);
+                    await SettleBuiltInAsync(locked, cancellationToken);
                 }
                 else if (locked.Run.Status == AgentRunStatus.Running && row.DispatchState == States.Queued)
                 {
@@ -84,5 +84,11 @@ public sealed partial class AgentDispatchService
             }, cancellationToken);
         }
         return updated;
+    }
+
+    private static Task<long> SettleBuiltInAsync(LockedRun locked, CancellationToken cancellationToken)
+    {
+        locked.Dispatch.DispatchState = States.Settled;
+        return locked.AppendAsync(TerminalKind(locked.Run.Status), cancellationToken);
     }
 }

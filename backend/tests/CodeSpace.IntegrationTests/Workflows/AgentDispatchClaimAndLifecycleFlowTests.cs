@@ -76,6 +76,46 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
     }
 
     [Fact]
+    public async Task Builtin_admission_limit_rejects_without_creating_a_run()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var parent = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
+        using var scope = parent.BeginLifetimeScope(builder => builder.RegisterInstance(new AtCapacity()).As<IAdmissionController>());
+        var result = await scope.Resolve<IAgentDispatchService>().SubmitBuiltInDispatchAsync(new(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment));
+        result.Error.ShouldBe("CapacityExceeded");
+        result.AgentRunId.ShouldBeNull();
+        (await scope.Resolve<CodeSpaceDbContext>().AgentRun.AnyAsync(run => run.TeamId == seed.Instance.TeamId)).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Builtin_authority_denial_rejects_without_creating_a_run()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = fixture.BeginScopeAs(null, seed.Instance.TeamId);
+        var result = await scope.Resolve<IAgentDispatchService>().SubmitBuiltInDispatchAsync(new(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment));
+        result.Error.ShouldBe("Ineligible");
+        result.AgentRunId.ShouldBeNull();
+        (await scope.Resolve<CodeSpaceDbContext>().AgentRun.AnyAsync(run => run.TeamId == seed.Instance.TeamId)).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Grant_replay_after_cancel_returns_original_permission_only_to_the_valid_lease()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var service = scope.Resolve<IAgentDispatchService>();
+        var lease = (await service.ClaimAsync(seed.Instance, seed.Claim)).Lease.ShouldNotBeNull();
+        var command = new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration);
+        var granted = await service.GrantStartAsync(seed.Instance, command);
+        granted.StartGrantedAt.ShouldNotBeNull();
+        (await service.RequestCancelAsync(seed.Instance.TeamId, lease.AgentRunId)).Error.ShouldBeNull();
+
+        (await service.GrantStartAsync(seed.Instance, command)).ShouldBe(granted);
+        (await service.GrantStartAsync(seed.Instance, command with { LeaseId = Guid.NewGuid() })).Error.ShouldBe("Stale");
+        (await scope.Resolve<CodeSpaceDbContext>().AgentRunDispatchEvent.CountAsync(row => row.AgentRunId == lease.AgentRunId)).ShouldBe(2);
+    }
+
+    [Fact]
     public async Task Running_dispatch_renews_serializes_concurrent_progress_and_settles_once()
     {
         var seed = await DispatchFixture.CreateAsync(fixture);

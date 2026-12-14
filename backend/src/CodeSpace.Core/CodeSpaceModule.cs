@@ -3,6 +3,8 @@ using Autofac;
 using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Mediation;
 using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Services.Agents.Dispatch.Ports;
+using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Core.Services.Identity;
 using CodeSpace.Core.Services.Providers.Modules;
 using CodeSpace.Core.Services.Workflows.Artifacts.Providers;
@@ -55,6 +57,10 @@ public class CodeSpaceModule : Autofac.Module
         RegisterLLMProviderModules(builder);
         RegisterFirstPartyAgentTools(builder);
         RegisterDependency(builder);
+        builder.RegisterType<UnavailableInstancePorts>().AsImplementedInterfaces()
+            .InstancePerLifetimeScope().PreserveExistingDefaults();
+        builder.RegisterType<UnavailableBoardSink>().As<IBoardExecutionEventSink>()
+            .InstancePerLifetimeScope().PreserveExistingDefaults();
         RegisterDecorators(builder);
         RegisterCurrentUser(builder);
         RegisterAmbient(builder);

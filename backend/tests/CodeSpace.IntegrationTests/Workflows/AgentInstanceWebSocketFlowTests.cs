@@ -10,6 +10,8 @@ using CodeSpace.IntegrationTests.Infrastructure;
 using CodeSpace.Messages.Agents;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
@@ -24,6 +26,7 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
     private DispatchFixture _seed = null!;
     private Uri _uri = null!;
     private AgentInstanceHeartbeatRecord? _heartbeat;
+    private bool _revoked;
     private readonly CancellationTokenSource _timeout = new(TimeSpan.FromSeconds(30));
 
     public async Task InitializeAsync()
@@ -51,7 +54,7 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
     }
 
     Task<AuthenticatedAgentInstance?> IAgentInstanceAuthVerifier.VerifyTokenAsync(string rawToken, CancellationToken cancellationToken) =>
-        Task.FromResult(rawToken == "valid" ? _seed.Instance : null);
+        Task.FromResult(rawToken == "valid" && !_revoked ? _seed.Instance : null);
 
     Task IAgentInstancePresenceRecorder.RecordHeartbeatAsync(AgentInstanceHeartbeatRecord record, CancellationToken cancellationToken)
     {
@@ -115,6 +118,114 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         await client.SendAsync(fragment, WebSocketMessageType.Text, false, _timeout.Token);
         var close = await client.ReceiveAsync(new ArraySegment<byte>(fragment), _timeout.Token);
         close.CloseStatus.ShouldBe(WebSocketCloseStatus.MessageTooBig);
+    }
+
+    [Theory]
+    [InlineData(WebSocketCloseStatus.NormalClosure)]
+    [InlineData(WebSocketCloseStatus.InvalidMessageType)]
+    [InlineData(WebSocketCloseStatus.MessageTooBig)]
+    [InlineData(WebSocketCloseStatus.InvalidPayloadData)]
+    [InlineData(WebSocketCloseStatus.PolicyViolation)]
+    [InlineData(null)]
+    public async Task Shutdown_unregisters_and_drains_a_push_before_close_or_dispose(WebSocketCloseStatus? expected)
+    {
+        var registry = new CapturingRegistry();
+        var middleware = new AgentInstanceWsMiddleware(_ => Task.CompletedTask,
+            _app.Services.GetRequiredService<IServiceScopeFactory>(), registry);
+        var context = new DefaultHttpContext { RequestAborted = _timeout.Token };
+        context.Request.Headers.Authorization = "Bearer valid";
+        var socket = new BlockingSocket(expected);
+        context.Features.Set<IHttpWebSocketFeature>(socket);
+        var connection = middleware.InvokeAsync(context);
+        await socket.Receiving.Task.WaitAsync(_timeout.Token);
+        var frame = WsEnvelope.Create("WorkAvailable", "push", new { });
+        var push = registry.Send(frame, _timeout.Token);
+        await socket.Sending.Task.WaitAsync(_timeout.Token);
+        var queuedPush = registry.Send(frame, _timeout.Token);
+        _revoked = expected == WebSocketCloseStatus.PolicyViolation;
+        socket.ReceiveFrame.SetResult();
+        await registry.Unregistered.Task.WaitAsync(_timeout.Token);
+        var closedEarly = socket.CloseStatus != null || socket.Disposed;
+        var latePush = registry.Send(frame, _timeout.Token);
+        socket.FinishSend.SetResult();
+        await connection.WaitAsync(_timeout.Token);
+        await push.WaitAsync(_timeout.Token);
+        closedEarly.ShouldBeFalse();
+        socket.CloseStatus.ShouldBe(expected);
+        socket.Disposed.ShouldBeTrue();
+        await Should.ThrowAsync<OperationCanceledException>(() => queuedPush.WaitAsync(_timeout.Token));
+        await Should.ThrowAsync<OperationCanceledException>(() => latePush.WaitAsync(_timeout.Token));
+        await Should.ThrowAsync<OperationCanceledException>(() => registry.Send(frame, _timeout.Token));
+        socket.SendCount.ShouldBe(1);
+    }
+
+    private sealed class CapturingRegistry : IAgentInstanceConnectionRegistry, IDisposable
+    {
+        public TaskCompletionSource Unregistered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Func<WsEnvelope, CancellationToken, Task> Send { get; private set; } = null!;
+
+        public IDisposable Register(Guid agentInstanceId, Func<WsEnvelope, CancellationToken, Task> send, Action disconnect)
+        {
+            Send = send;
+            return this;
+        }
+
+        public void Dispose() => Unregistered.SetResult();
+        public Task<bool> TryPushAsync(Guid agentInstanceId, WsEnvelope envelope, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class BlockingSocket(WebSocketCloseStatus? expected) : WebSocket, IHttpWebSocketFeature
+    {
+        public TaskCompletionSource Receiving { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ReceiveFrame { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Sending { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource FinishSend { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int SendCount { get; private set; }
+        public bool Disposed { get; private set; }
+        public bool IsWebSocketRequest => true;
+        public Task<WebSocket> AcceptAsync(WebSocketAcceptContext context) => Task.FromResult<WebSocket>(this);
+        public override WebSocketState State => WebSocketState.Open;
+        private WebSocketCloseStatus? _status;
+        public override WebSocketCloseStatus? CloseStatus => _status;
+        public override string? CloseStatusDescription => null;
+        public override string? SubProtocol => null;
+        public override void Abort() => throw new NotSupportedException();
+        public override void Dispose() => Disposed = true;
+        public override Task CloseAsync(WebSocketCloseStatus status, string? description, CancellationToken token) =>
+            throw new NotSupportedException();
+
+        public override Task CloseOutputAsync(WebSocketCloseStatus status, string? description, CancellationToken token)
+        {
+            _status = status;
+            return Task.CompletedTask;
+        }
+
+        public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool end, CancellationToken token)
+        {
+            SendCount++;
+            Sending.TrySetResult();
+            return FinishSend.Task;
+        }
+
+        public override async Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken token)
+        {
+            Receiving.SetResult();
+            await ReceiveFrame.Task.WaitAsync(token);
+            switch (expected)
+            {
+                case WebSocketCloseStatus.NormalClosure: return new(0, WebSocketMessageType.Close, true);
+                case WebSocketCloseStatus.InvalidMessageType: return new(0, WebSocketMessageType.Binary, true);
+                case WebSocketCloseStatus.MessageTooBig: return new(buffer.Count, WebSocketMessageType.Text, false);
+                case WebSocketCloseStatus.InvalidPayloadData: return new(0, WebSocketMessageType.Text, true);
+                case WebSocketCloseStatus.PolicyViolation:
+                    var heartbeat = WsEnvelope.Create("Heartbeat", "heartbeat", new { });
+                    var bytes = JsonSerializer.SerializeToUtf8Bytes(heartbeat, JsonSerializerOptions.Web);
+                    bytes.CopyTo(buffer.AsSpan());
+                    return new(bytes.Length, WebSocketMessageType.Text, true);
+                default: throw new WebSocketException();
+            }
+        }
     }
 
     [Fact]
