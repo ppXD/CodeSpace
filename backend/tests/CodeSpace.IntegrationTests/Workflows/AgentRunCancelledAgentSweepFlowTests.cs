@@ -57,14 +57,15 @@ public sealed class AgentRunCancelledAgentSweepFlowTests : IDisposable
     [InlineData(AgentRunStatus.Cancelled, RecordedHandle.LaunchedElsewhere, false)]  // another host's launch → never judged here
     [InlineData(AgentRunStatus.Cancelled, RecordedHandle.PidOnly, false)]            // never a kill by pid alone, however alive that pid is
     [InlineData(AgentRunStatus.Running, RecordedHandle.LaunchedHere, false)]         // a live, leased run belongs to its owner — only a cancel orphans the agent
-    public async Task The_sweep_stops_a_cancelled_runs_agent_only_on_the_host_that_launched_it(AgentRunStatus status, RecordedHandle recordedAs, bool expectStopped)
+    [InlineData(AgentRunStatus.Cancelled, RecordedHandle.LaunchedHere, false, AgentHostTypes.Client)]
+    public async Task The_sweep_stops_a_cancelled_runs_agent_only_on_the_host_that_launched_it(AgentRunStatus status, RecordedHandle recordedAs, bool expectStopped, string hostType = AgentHostTypes.BuiltIn)
     {
         if (OperatingSystem.IsWindows()) return;
 
         var handle = await LaunchSleeperAsync();
         var agent = handle.NativeLaunch.ShouldNotBeNull("a durable launch carries its native execution identity").Execution.ShouldNotBeNull();
 
-        await SeedRunAsync(await SeedTeamAsync(), status, Recorded(handle, recordedAs));
+        await SeedRunsAsync(await SeedTeamAsync(), status, Recorded(handle, recordedAs), InsideTheWindow, count: 1, hostType);
 
         NativeProcess.IsAlive(agent).ShouldBeTrue($"precondition: the agent is running before the sweep — {ProcessLiveness.Describe(handle)}");
 
@@ -198,7 +199,7 @@ public sealed class AgentRunCancelledAgentSweepFlowTests : IDisposable
     /// <summary>A run as its last writer left it: Cancelled by the API pod <paramref name="cancelledAgo"/> (default <see cref="InsideTheWindow"/>), or Running under a fresh lease its live owner keeps renewing.</summary>
     private Task SeedRunAsync(Guid teamId, AgentRunStatus status, SandboxHandle? handle, TimeSpan? cancelledAgo = null) => SeedRunsAsync(teamId, status, handle, cancelledAgo ?? InsideTheWindow, count: 1);
 
-    private async Task SeedRunsAsync(Guid teamId, AgentRunStatus status, SandboxHandle? handle, TimeSpan cancelledAgo, int count)
+    private async Task SeedRunsAsync(Guid teamId, AgentRunStatus status, SandboxHandle? handle, TimeSpan cancelledAgo, int count, string hostType = AgentHostTypes.BuiltIn)
     {
         var now = DateTimeOffset.UtcNow;
 
@@ -213,6 +214,7 @@ public sealed class AgentRunCancelledAgentSweepFlowTests : IDisposable
             db.AgentRun.Add(new AgentRun
             {
                 Id = runId, TeamId = teamId, Harness = "codex-cli", Status = status, FenceEpoch = 2, OwnerId = Guid.NewGuid(),
+                AgentHostType = hostType,
                 StartedAt = (status == AgentRunStatus.Running ? now : now - cancelledAgo) - TimeSpan.FromMinutes(1), HeartbeatAt = now, LeaseExpiresAt = now + AgentRunLiveness.LeaseDuration,
                 CompletedAt = status == AgentRunStatus.Running ? null : now - cancelledAgo, Error = status == AgentRunStatus.Cancelled ? "operator cancel" : null,
                 RunnerHandleJson = handle is null ? null : JsonSerializer.Serialize(handle, AgentJson.Options),

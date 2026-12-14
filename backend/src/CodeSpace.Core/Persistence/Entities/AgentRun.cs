@@ -1,3 +1,4 @@
+using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Enums;
 
 namespace CodeSpace.Core.Persistence.Entities;
@@ -24,6 +25,10 @@ public class AgentRun : IEntity<Guid>, IAuditable
     public Guid Id { get; set; }
 
     public Guid TeamId { get; set; }
+
+    public string AgentHostType { get; set; } = AgentHostTypes.BuiltIn;
+
+    public Guid? AgentInstanceId { get; set; }
 
     /// <summary>The workflow run whose agent.run node spawned this. NULL for a standalone agent run. Soft link (no FK).</summary>
     public Guid? WorkflowRunId { get; set; }

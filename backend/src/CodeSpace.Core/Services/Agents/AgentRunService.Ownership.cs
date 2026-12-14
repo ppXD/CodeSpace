@@ -14,12 +14,12 @@ public sealed partial class AgentRunService
     {
         EnsureIndependentOwnershipTransaction();
         var run = await GetAsync(runId, cancellationToken).ConfigureAwait(false);
-        if (run.Status != AgentRunStatus.Queued) return null;
+        if (run.Status != AgentRunStatus.Queued || !AgentHostTypes.IsBuiltIn(run.AgentHostType)) return null;
         await _authority.EnsureAgentActionAsync(runId, run.TeamId, cancellationToken).ConfigureAwait(false);
         var ownerId = Guid.NewGuid();
         var duration = AgentRunLiveness.LeaseDuration;
-        const string sql = "WITH locked AS MATERIALIZED (SELECT id FROM agent_run WHERE id = {0} FOR UPDATE) UPDATE agent_run AS target SET status = 'Running', owner_id = {1}, reattach_reservation_id = NULL, fence_epoch = target.fence_epoch + 1, started_at = clock_timestamp(), heartbeat_at = clock_timestamp(), lease_expires_at = clock_timestamp() + {2} FROM locked WHERE target.id = locked.id AND target.status = 'Queued' RETURNING target.fence_epoch AS \"Value\"";
-        var epoch = await WriteOwnershipAsync(new(runId, ownerId, null), sql, [runId, ownerId, duration], cancellationToken).ConfigureAwait(false);
+        const string sql = "WITH locked AS MATERIALIZED (SELECT id FROM agent_run WHERE id = {0} FOR UPDATE) UPDATE agent_run AS target SET status = 'Running', owner_id = {1}, reattach_reservation_id = NULL, fence_epoch = target.fence_epoch + 1, started_at = clock_timestamp(), heartbeat_at = clock_timestamp(), lease_expires_at = clock_timestamp() + {2} FROM locked WHERE target.id = locked.id AND target.status = 'Queued' AND target.agent_host_type = {3} RETURNING target.fence_epoch AS \"Value\"";
+        var epoch = await WriteOwnershipAsync(new(runId, ownerId, null), sql, [runId, ownerId, duration, AgentHostTypes.BuiltIn], cancellationToken).ConfigureAwait(false);
         return epoch is { } value ? new(runId, ownerId, value) : null;
     }
 
@@ -32,8 +32,8 @@ public sealed partial class AgentRunService
         EnsureIndependentOwnershipTransaction();
         var reservationId = Guid.NewGuid();
         var duration = AgentRunLiveness.LeaseDuration;
-        const string sql = "WITH locked AS MATERIALIZED (SELECT id FROM agent_run WHERE id = {0} FOR UPDATE) UPDATE agent_run AS target SET owner_id = NULL, reattach_reservation_id = {1}, fence_epoch = target.fence_epoch + 1, reattach_attempts = target.reattach_attempts + 1, heartbeat_at = clock_timestamp(), lease_expires_at = clock_timestamp() + {2} FROM locked WHERE target.id = locked.id AND target.status = 'Running' AND (NOT {3} OR (target.owner_id IS NULL AND target.reattach_reservation_id IS NULL)) AND (NOT {4} OR (target.owner_id IS NOT DISTINCT FROM {5}::uuid AND target.reattach_reservation_id IS NOT DISTINCT FROM {6}::uuid AND target.fence_epoch = {7} AND target.runner_handle IS NOT DISTINCT FROM CAST({8} AS jsonb) AND target.reattach_attempts = {9})) AND (target.lease_expires_at <= clock_timestamp() OR (target.lease_expires_at IS NULL AND COALESCE(target.heartbeat_at, target.started_at, target.created_date) <= clock_timestamp() - {2})) RETURNING target.fence_epoch AS \"Value\"";
-        var epoch = await WriteOwnershipAsync(new(runId, null, reservationId), sql, [runId, reservationId, duration, legacyOnly, candidate != null, (object?)candidate?.OwnerId ?? DBNull.Value, (object?)candidate?.ReservationId ?? DBNull.Value, candidate?.Epoch ?? 0, (object?)candidate?.RunnerHandleJson ?? DBNull.Value, candidate?.ReattachAttempts ?? 0], cancellationToken).ConfigureAwait(false);
+        const string sql = "WITH locked AS MATERIALIZED (SELECT id FROM agent_run WHERE id = {0} FOR UPDATE) UPDATE agent_run AS target SET owner_id = NULL, reattach_reservation_id = {1}, fence_epoch = target.fence_epoch + 1, reattach_attempts = target.reattach_attempts + 1, heartbeat_at = clock_timestamp(), lease_expires_at = clock_timestamp() + {2} FROM locked WHERE target.id = locked.id AND target.status = 'Running' AND target.agent_host_type = {10} AND (NOT {3} OR (target.owner_id IS NULL AND target.reattach_reservation_id IS NULL)) AND (NOT {4} OR (target.owner_id IS NOT DISTINCT FROM {5}::uuid AND target.reattach_reservation_id IS NOT DISTINCT FROM {6}::uuid AND target.fence_epoch = {7} AND target.runner_handle IS NOT DISTINCT FROM CAST({8} AS jsonb) AND target.reattach_attempts = {9})) AND (target.lease_expires_at <= clock_timestamp() OR (target.lease_expires_at IS NULL AND COALESCE(target.heartbeat_at, target.started_at, target.created_date) <= clock_timestamp() - {2})) RETURNING target.fence_epoch AS \"Value\"";
+        var epoch = await WriteOwnershipAsync(new(runId, null, reservationId), sql, [runId, reservationId, duration, legacyOnly, candidate != null, (object?)candidate?.OwnerId ?? DBNull.Value, (object?)candidate?.ReservationId ?? DBNull.Value, candidate?.Epoch ?? 0, (object?)candidate?.RunnerHandleJson ?? DBNull.Value, candidate?.ReattachAttempts ?? 0, AgentHostTypes.BuiltIn], cancellationToken).ConfigureAwait(false);
         return epoch is { } value ? new(runId, reservationId, value) : null;
     }
 

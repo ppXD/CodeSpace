@@ -181,6 +181,7 @@ public sealed class AgentRunReconcilerService : IAgentRunReconcilerService, ISco
     {
         var candidates = await _db.AgentRun.AsNoTracking()
             .Where(r => r.Status == AgentRunStatus.Running
+                        && r.AgentHostType == AgentHostTypes.BuiltIn
                         && r.WorkflowRunId != null
                         && _db.WorkflowRun.Any(p => p.Id == r.WorkflowRunId
                             && (p.Status == WorkflowRunStatus.Cancelled || p.Status == WorkflowRunStatus.Failure || p.Status == WorkflowRunStatus.Success)))
@@ -278,6 +279,7 @@ public sealed class AgentRunReconcilerService : IAgentRunReconcilerService, ISco
         return await _db.AgentRun.FromSqlInterpolated($"""
             SELECT agent_run.*, xmin FROM agent_run
             WHERE runner_handle IS NOT NULL AND status NOT IN ('Queued', 'Running')
+              AND agent_host_type = {AgentHostTypes.BuiltIn}
               AND status = 'Cancelled' AND completed_at > statement_timestamp() - {window}
               AND lower(runner_handle ->> 'launchHost') = lower({host}) AND jsonb_typeof(runner_handle -> 'nativeLaunch') = 'object'
               AND (runner_handle ->> 'deadline')::timestamptz > statement_timestamp()
@@ -341,6 +343,7 @@ public sealed class AgentRunReconcilerService : IAgentRunReconcilerService, ISco
     {
         var candidates = await _db.AgentRun.AsNoTracking()
             .Where(r => r.Status == AgentRunStatus.Queued
+                        && r.AgentHostType == AgentHostTypes.BuiltIn
                         && r.WorkflowRunId != null
                         && _db.WorkflowRun.Any(p => p.Id == r.WorkflowRunId
                             && (p.Status == WorkflowRunStatus.Cancelled || p.Status == WorkflowRunStatus.Failure || p.Status == WorkflowRunStatus.Success)))
@@ -381,7 +384,8 @@ public sealed class AgentRunReconcilerService : IAgentRunReconcilerService, ISco
         var staleThreshold = DateTimeOffset.UtcNow - AgentRunLiveness.Window;
 
         var candidates = await _db.AgentRun.AsNoTracking()
-            .Where(r => r.Status == AgentRunStatus.Queued && r.WorkflowRunId == null && r.CreatedDate < staleThreshold)
+            .Where(r => r.Status == AgentRunStatus.Queued && r.AgentHostType == AgentHostTypes.BuiltIn
+                        && r.WorkflowRunId == null && r.CreatedDate < staleThreshold)
             .OrderBy(r => r.CreatedDate)
             .Take(BatchSize)
             .Select(r => r.Id)
@@ -435,6 +439,7 @@ public sealed class AgentRunReconcilerService : IAgentRunReconcilerService, ISco
 
         var candidates = await _db.AgentRun.AsNoTracking()
             .Where(r => r.Status == AgentRunStatus.Running
+                        && r.AgentHostType == AgentHostTypes.BuiltIn
                         && (r.LeaseExpiresAt == null || r.LeaseExpiresAt < now)
                         && !_db.AgentRunEvent.Any(e => e.AgentRunId == r.Id && e.OccurredAt >= eventThreshold))
             .OrderBy(r => r.LeaseExpiresAt)
@@ -1258,7 +1263,7 @@ public sealed class AgentRunReconcilerService : IAgentRunReconcilerService, ISco
 
         var runs = await _db.AgentRun.AsNoTracking()
             .Where(r => waitingIds.Contains(r.Id))
-            .Select(r => new { r.Id, r.Status, r.CreatedDate, r.WorkflowRunId })
+            .Select(r => new { r.Id, r.Status, r.CreatedDate, r.WorkflowRunId, r.AgentHostType })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
@@ -1269,7 +1274,7 @@ public sealed class AgentRunReconcilerService : IAgentRunReconcilerService, ISco
             resumed += await TryResumeParentAsync(run.Id, run.Status, cancellationToken).ConfigureAwait(false);
 
         var reDispatched = 0;
-        foreach (var run in runs.Where(r => r.Status == AgentRunStatus.Queued))
+        foreach (var run in runs.Where(r => r.Status == AgentRunStatus.Queued && AgentHostTypes.IsBuiltIn(r.AgentHostType)))
         {
             // A Queued branch run whose PARENT workflow run is already terminal must NEVER launch — cancel it
             // (no sandbox/executor for a dead workflow). A still-live parent (Suspended/Pending/Running) keeps
@@ -1373,7 +1378,7 @@ public sealed class AgentRunReconcilerService : IAgentRunReconcilerService, ISco
                 JOIN workflow_run p ON p.id = w.run_id AND p.team_id = a.team_id
                 WHERE w.wait_kind = {WorkflowWaitKinds.AgentRun} AND w.status = {WorkflowWaitStatuses.Pending}
                   AND (w.last_agent_recovery_attempt_at IS NULL OR w.last_agent_recovery_attempt_at < clock_timestamp() - interval '5 seconds')
-                  AND (a.status = ANY({terminalStatuses}) OR (a.status = 'Queued' AND
+                  AND (a.status = ANY({terminalStatuses}) OR (a.status = 'Queued' AND a.agent_host_type = {AgentHostTypes.BuiltIn} AND
                        (a.created_date < clock_timestamp() - {window} OR p.status IN ('Cancelled', 'Failure', 'Success'))))
                 ORDER BY w.last_agent_recovery_attempt_at ASC NULLS FIRST, w.created_at, w.id
                 LIMIT {BatchSize} FOR UPDATE OF w SKIP LOCKED

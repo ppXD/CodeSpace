@@ -35,6 +35,27 @@ public class AgentRunOrphanSweepFlowTests
     public AgentRunOrphanSweepFlowTests(PostgresFixture fixture) { _fixture = fixture; }
 
     [Theory]
+    [InlineData(AgentRunStatus.Running, false)]
+    [InlineData(AgentRunStatus.Queued, false)]
+    [InlineData(AgentRunStatus.Queued, true)]
+    public async Task Host_isolation_leaves_remote_children_of_terminal_parents_untouched(AgentRunStatus status, bool pendingWait)
+    {
+        var (teamId, _) = await WorkflowsTestSeed.SeedTeamAsync(_fixture);
+        var parentId = await SeedWorkflowRunAsync(teamId, WorkflowRunStatus.Cancelled);
+        var runId = await SeedQueuedAgentRunAsync(teamId, parentId);
+        if (pendingWait) await SeedPendingAgentRunWaitAsync(parentId, runId);
+        using var scope = _fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        await db.AgentRun.Where(run => run.Id == runId).ExecuteUpdateAsync(update => update
+            .SetProperty(run => run.AgentHostType, AgentHostTypes.Cloud)
+            .SetProperty(run => run.Status, status));
+
+        await scope.Resolve<IAgentRunReconcilerService>().ReconcileAsync(CancellationToken.None);
+
+        (await db.AgentRun.AsNoTracking().SingleAsync(run => run.Id == runId)).Status.ShouldBe(status);
+    }
+
+    [Theory]
     [InlineData(WorkflowRunStatus.Failure)]
     [InlineData(WorkflowRunStatus.Cancelled)]
     [InlineData(WorkflowRunStatus.Success)]

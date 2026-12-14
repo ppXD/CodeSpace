@@ -1412,9 +1412,20 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
+        var ids = new List<Guid>(tokens.Count);
         foreach (var token in tokens)
-            if (Guid.TryParse(token, out var agentRunId))
-                _backgroundJobClient.Enqueue<IAgentRunExecutor>(e => e.ExecuteAsync(agentRunId, CancellationToken.None), HangfireConstants.AgentQueue);
+            if (Guid.TryParse(token, out var id)) ids.Add(id);
+
+        if (ids.Count == 0) return;
+
+        var builtInIds = await _db.AgentRun.AsNoTracking()
+            .Where(run => ids.Contains(run.Id) && run.AgentHostType == AgentHostTypes.BuiltIn)
+            .Select(run => run.Id)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        foreach (var agentRunId in builtInIds)
+            _backgroundJobClient.Enqueue<IAgentRunExecutor>(e => e.ExecuteAsync(agentRunId, CancellationToken.None), HangfireConstants.AgentQueue);
     }
 
     /// <summary>
