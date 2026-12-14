@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using CodeSpace.Api.Extensions;
+using CodeSpace.Api.Http;
 using CodeSpace.Messages.Failures;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Services.Workflows.Llm;
@@ -138,6 +139,7 @@ public class Startup
         // and without this the CORS middleware can't write the Access-Control-Allow-* headers
         // before auth rejects the request.
         app.UseCors(CorsPolicyExtension.PolicyName);
+        app.UseAgentInstanceWebSockets();
         app.UseAuthentication();
         app.UseAuthorization();
 

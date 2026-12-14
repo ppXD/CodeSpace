@@ -1,6 +1,7 @@
 using Autofac;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Core.Services.Identity;
+using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Enums;
 using States = CodeSpace.Messages.Agents.AgentDispatchStates;
@@ -25,8 +26,9 @@ public sealed partial class AgentDispatchService
             return Task.FromResult(new ReconcileReconnectResult(null, Lease(row)));
         }, cancellationToken);
 
-    public Task<CancelDispatchResult> RequestCancelAsync(Guid teamId, Guid agentRunId, CancellationToken cancellationToken) =>
-        WithLockAsync(teamId, agentRunId, new CancelDispatchResult("NotFound"), async locked =>
+    public async Task<CancelDispatchResult> RequestCancelAsync(Guid teamId, Guid agentRunId, CancellationToken cancellationToken)
+    {
+        var result = await WithLockAsync(teamId, agentRunId, new CancelDispatchResult("NotFound"), async locked =>
         {
             var row = locked.Dispatch;
             if (row.DispatchState == States.Settled) return new();
@@ -38,6 +40,11 @@ public sealed partial class AgentDispatchService
             }
             return new(null, row.AgentInstanceId);
         }, cancellationToken);
+        if (result.NotifyInstanceId is { } instanceId)
+            await owner.Resolve<IAgentInstanceConnectionRegistry>().TryPushAsync(instanceId,
+                WsEnvelope.Create("CancelRequested", Guid.NewGuid().ToString(), new CancelRequestedNotice(agentRunId)), cancellationToken);
+        return result;
+    }
 
     public Task<ForceReleaseResult> ForceReleaseAsync(Guid teamId, Guid agentRunId, string reason, CancellationToken cancellationToken)
     {
