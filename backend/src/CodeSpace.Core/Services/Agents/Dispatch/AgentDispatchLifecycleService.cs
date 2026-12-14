@@ -1,5 +1,6 @@
 using System.Text.Json;
 using CodeSpace.Core.Services.Agents.Instances;
+using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Enums;
 using Microsoft.EntityFrameworkCore;
 using States = CodeSpace.Messages.Agents.AgentDispatchStates;
@@ -70,9 +71,11 @@ public sealed partial class AgentDispatchService
             var kind = TerminalKind(command.Status);
             if (locked.Dispatch.DispatchState == States.Settled)
             {
-                if (!await locked.Db.AgentRunDispatchEvent.AnyAsync(row => row.AgentRunId == command.AgentRunId
-                    && row.EventKind == kind, cancellationToken)) return new("Stale");
-                return locked.Run.ResultJson != null && JsonElement.DeepEquals(JsonSerializer.Deserialize<JsonElement>(locked.Run.ResultJson), command.Result)
+                var previous = await locked.Db.AgentRunDispatchEvent.SingleOrDefaultAsync(row => row.AgentRunId == command.AgentRunId
+                    && row.EventKind == kind, cancellationToken);
+                if (previous == null || locked.Dispatch.StartGrantedAt == null) return new("Stale");
+                var snapshot = JsonSerializer.Deserialize<EventSnapshot>(previous.PayloadJson, AgentJson.Options)!;
+                return snapshot.Result is { } result && JsonElement.DeepEquals(result, command.Result)
                     ? new() : new("Conflict");
             }
             if (!locked.Valid(instance, command) || locked.Dispatch.DispatchState is not (States.StartGranted or States.Started)) return new("Stale");
@@ -80,8 +83,13 @@ public sealed partial class AgentDispatchService
             locked.Dispatch.DispatchState = States.Settled;
             locked.Run.Status = command.Status;
             locked.Run.CompletedAt = locked.Now;
-            locked.Run.ResultJson = command.Result.GetRawText();
-            await locked.AppendAsync(kind, cancellationToken);
+            locked.Run.ResultJson = JsonSerializer.Serialize(new AgentRunResult
+            {
+                Status = command.Status, ExitReason = kind,
+                Summary = command.Result.TryGetProperty("summary", out var summary) && summary.ValueKind == JsonValueKind.String
+                    ? summary.GetString() : null
+            }, AgentJson.Options);
+            await locked.AppendAsync(kind, cancellationToken, result: command.Result);
             return new();
         }, cancellationToken);
 }

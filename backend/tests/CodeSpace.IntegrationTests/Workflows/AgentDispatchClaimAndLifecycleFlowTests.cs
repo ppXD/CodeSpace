@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Autofac;
 using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.IntegrationTests.Infrastructure;
@@ -56,6 +57,24 @@ internal sealed class DispatchFixture : IAgentInstanceEligibilityReader
 [Trait("Category", "Integration")]
 public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixture)
 {
+    private sealed class AtCapacity : IAdmissionController
+    {
+        public Task EnsureAgentRunAdmittedAsync(Guid teamId, CancellationToken cancellationToken) =>
+            throw new AgentRunAdmissionException("At capacity");
+    }
+
+    [Fact]
+    public async Task Admission_limit_returns_a_structured_rejection_without_creating_a_run()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var parent = seed.Open(fixture);
+        using var scope = parent.BeginLifetimeScope(builder => builder.RegisterInstance(new AtCapacity()).As<IAdmissionController>());
+        var result = await scope.Resolve<IAgentDispatchService>().ClaimAsync(seed.Instance, seed.Claim);
+        result.Error.ShouldBe("CapacityExceeded");
+        result.Lease.ShouldBeNull();
+        (await scope.Resolve<CodeSpaceDbContext>().AgentRun.AnyAsync(run => run.TeamId == seed.Instance.TeamId)).ShouldBeFalse();
+    }
+
     [Fact]
     public async Task Running_dispatch_renews_serializes_concurrent_progress_and_settles_once()
     {
@@ -75,7 +94,12 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
         var done = DispatchFixture.Completion(lease);
         (await service.CompleteAsync(seed.Instance, done)).Error.ShouldBeNull();
         (await service.CompleteAsync(seed.Instance, done)).Error.ShouldBeNull();
-        (await db.AgentRun.SingleAsync(run => run.Id == runId)).Status.ShouldBe(AgentRunStatus.Succeeded);
+        var settled = await db.AgentRun.SingleAsync(run => run.Id == runId);
+        settled.Status.ShouldBe(AgentRunStatus.Succeeded);
+        var normalized = JsonSerializer.Deserialize<AgentRunResult>(settled.ResultJson!, AgentJson.Options)!;
+        normalized.Status.ShouldBe(settled.Status);
+        normalized.Summary.ShouldBe("done");
+        normalized.ExitReason.ShouldNotBeNullOrWhiteSpace();
         (await db.AgentRunDispatch.SingleAsync(row => row.AgentRunId == runId)).DispatchState.ShouldBe("Settled");
         (await db.AgentRunDispatchEvent.CountAsync(row => row.AgentRunId == runId)).ShouldBe(8);
         (await service.ClaimAsync(seed.Instance, new(Guid.NewGuid(), Guid.NewGuid(), "Auto"))).Lease.ShouldNotBeNull();
@@ -195,7 +219,9 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
         (await service.GrantStartAsync(instance, command)).ShouldBe(grant);
         (await service.ReleaseBeforeStartAsync(instance, new(next.AgentRunId, next.LeaseId, 1, "late"))).Error.ShouldNotBeNull();
         var db = scope.Resolve<CodeSpaceDbContext>();
-        (await db.AgentRun.SingleAsync(run => run.Id == first.AgentRunId)).Status.ShouldBe(AgentRunStatus.Cancelled);
+        var cancelled = await db.AgentRun.SingleAsync(run => run.Id == first.AgentRunId);
+        cancelled.Status.ShouldBe(AgentRunStatus.Cancelled);
+        JsonSerializer.Deserialize<AgentRunResult>(cancelled.ResultJson!, AgentJson.Options)!.Status.ShouldBe(AgentRunStatus.Cancelled);
         (await db.AgentRunDispatchEvent.CountAsync(row => row.AgentRunId == next.AgentRunId)).ShouldBe(2);
     }
 }

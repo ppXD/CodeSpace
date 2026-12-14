@@ -132,6 +132,8 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var service = scope.Resolve<IAgentDispatchService>();
         var old = await seed.StartAsync(service);
         var db = scope.Resolve<CodeSpaceDbContext>();
+        var report = new ReportProgressCommand(old.AgentRunId, old.LeaseId, 1, Guid.NewGuid(), "prior receipt");
+        (await service.ReportProgressAsync(seed.Instance, report)).EventSeq.ShouldBe(4);
         await MarkUncertainAsync(db, old.AgentRunId);
         using var user = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
         (await user.Resolve<IAgentDispatchService>().ForceReleaseAsync(seed.Instance.TeamId, old.AgentRunId, "offline")).Error.ShouldBe("Forbidden");
@@ -140,7 +142,35 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         (await service.ClaimAsync(seed.Instance, new(Guid.NewGuid(), Guid.NewGuid(), "Auto"))).Lease.ShouldNotBeNull();
         (await service.CompleteAsync(seed.Instance, DispatchFixture.Completion(old))).Error.ShouldBe("Stale");
         (await db.AgentRun.SingleAsync(run => run.Id == old.AgentRunId)).Status.ShouldBe(AgentRunStatus.Cancelled);
-        (await db.AgentRunDispatchEvent.SingleAsync(row => row.AgentRunId == old.AgentRunId && row.EventSeq == 4)).EventKind.ShouldBe("ForceReleased");
+        (await db.AgentRunDispatchEvent.SingleAsync(row => row.AgentRunId == old.AgentRunId && row.EventSeq == 5)).EventKind.ShouldBe("ForceReleased");
+        (await service.ReportProgressAsync(seed.Instance, report)).Error.ShouldBe("Stale");
+    }
+
+    [Theory]
+    [InlineData(false, AgentRunStatus.Queued)]
+    [InlineData(true, AgentRunStatus.Cancelled)]
+    public async Task Orphan_sweep_preserves_stale_queued_builtin_dispatch_until_its_deadline(bool expired, AgentRunStatus expected)
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
+        using var manual = scope.Resolve<InMemoryBackgroundJobClient>().ManualExecution();
+        var service = scope.Resolve<IAgentDispatchService>();
+        var submitted = await service.SubmitBuiltInDispatchAsync(new(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment));
+        submitted.Error.ShouldBeNull();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var runs = db.AgentRun.Where(run => run.Id == submitted.AgentRunId);
+        var stale = DateTimeOffset.UtcNow - AgentRunLiveness.Window - TimeSpan.FromMinutes(1);
+        await runs.ExecuteUpdateAsync(update => update.SetProperty(run => run.CreatedDate, stale));
+        if (expired)
+        {
+            var deadline = DateTimeOffset.UtcNow.AddMinutes(-1);
+            await db.AgentRunDispatch.Where(row => row.AgentRunId == submitted.AgentRunId)
+                .ExecuteUpdateAsync(update => update.SetProperty(row => row.DispatchDeadlineAt, deadline));
+        }
+
+        await scope.Resolve<IAgentRunReconcilerService>().ReconcileAsync(CancellationToken.None);
+
+        (await runs.AsNoTracking().SingleAsync()).Status.ShouldBe(expected);
     }
 
     [Fact]

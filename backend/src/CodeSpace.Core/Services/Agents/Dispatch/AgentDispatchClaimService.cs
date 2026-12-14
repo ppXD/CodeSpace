@@ -50,6 +50,10 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         {
             return new("Ineligible");
         }
+        catch (AgentRunAdmissionException)
+        {
+            return new("CapacityExceeded");
+        }
         run.AgentInstanceId = instance.AgentInstanceId;
         var now = await NowAsync(db, cancellationToken);
         var dispatch = CreateDispatch(run, command.ExecutionRequestId, assignment, Fingerprint(command));
@@ -175,16 +179,21 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
             Dispatch.DispatchState = States.Settled;
             Run.Status = AgentRunStatus.Cancelled;
             Run.CompletedAt = Now;
-            Run.ResultJson = JsonSerializer.Serialize(new { reason });
-            return AppendAsync(kind, cancellationToken);
+            Run.ResultJson = JsonSerializer.Serialize(new AgentRunResult
+            {
+                Status = Run.Status, ExitReason = kind, Summary = reason
+            }, AgentJson.Options);
+            return AppendAsync(kind, cancellationToken, result: JsonSerializer.SerializeToElement(new { reason }));
         }
 
-        public async Task<long> AppendAsync(string kind, CancellationToken cancellationToken, Guid? reportId = null, BoardProgress? progress = null)
+        public async Task<long> AppendAsync(string kind, CancellationToken cancellationToken, Guid? reportId = null,
+            BoardProgress? progress = null, JsonElement? result = null)
         {
             var seq = (await Db.AgentRunDispatchEvent.Where(row => row.AgentRunId == Run.Id)
                 .MaxAsync(row => (long?)row.EventSeq, cancellationToken) ?? 0) + 1;
-            var snapshot = new EventSnapshot(Dispatch.DispatchState, Run.Status, progress,
-                Dispatch.DispatchState == States.Settled && Run.ResultJson != null ? JsonSerializer.Deserialize<JsonElement>(Run.ResultJson) : null);
+            if (result == null && Dispatch.DispatchState == States.Settled && Run.ResultJson != null)
+                result = JsonSerializer.Deserialize<JsonElement>(Run.ResultJson);
+            var snapshot = new EventSnapshot(Dispatch.DispatchState, Run.Status, progress, result);
             Db.AgentRunDispatchEvent.Add(new()
             {
                 AgentRunId = Run.Id, EventSeq = seq, EventKind = kind, CreatedAt = Now, ReportId = reportId,

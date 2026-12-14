@@ -385,7 +385,10 @@ public sealed class AgentRunReconcilerService : IAgentRunReconcilerService, ISco
 
         var candidates = await _db.AgentRun.AsNoTracking()
             .Where(r => r.Status == AgentRunStatus.Queued && r.AgentHostType == AgentHostTypes.BuiltIn
-                        && r.WorkflowRunId == null && r.CreatedDate < staleThreshold)
+                        && r.WorkflowRunId == null && r.CreatedDate < staleThreshold
+                        && !_db.AgentRunDispatch.Any(dispatch => dispatch.AgentRunId == r.Id
+                            && dispatch.DispatchState != AgentDispatchStates.Settled
+                            && dispatch.DispatchDeadlineAt > DateTimeOffset.UtcNow))
             .OrderBy(r => r.CreatedDate)
             .Take(BatchSize)
             .Select(r => r.Id)

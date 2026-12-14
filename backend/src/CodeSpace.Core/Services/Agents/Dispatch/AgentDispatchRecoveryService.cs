@@ -52,6 +52,8 @@ public sealed partial class AgentDispatchService
         return WithLockAsync(teamId, agentRunId, new ForceReleaseResult("NotFound"), async locked =>
         {
             if (locked.Dispatch.DispatchState != States.Uncertain || string.IsNullOrWhiteSpace(reason)) return new("Conflict");
+            locked.Dispatch.LeaseId = null;
+            locked.Dispatch.LeaseExpiresAt = null;
             await locked.CancelAsync(Events.ForceReleased, reason, cancellationToken);
             return new();
         }, cancellationToken);
