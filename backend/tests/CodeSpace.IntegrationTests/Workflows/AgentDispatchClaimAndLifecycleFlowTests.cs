@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Autofac;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Services.Agents.Dispatch;
@@ -36,12 +37,85 @@ internal sealed class DispatchFixture : IAgentInstanceEligibilityReader
     public static Task ExpireAsync(CodeSpaceDbContext db, Guid runId) => db.AgentRunDispatch
         .Where(row => row.AgentRunId == runId).ExecuteUpdateAsync(update => update
             .SetProperty(row => row.LeaseExpiresAt, DateTimeOffset.UtcNow.AddMinutes(-1)));
+
+    public async Task<DispatchLease> StartAsync(IAgentDispatchService service)
+    {
+        var lease = (await service.ClaimAsync(Instance, Claim)).Lease.ShouldNotBeNull();
+        (await service.GrantStartAsync(Instance, new(lease.AgentRunId, lease.LeaseId, 1))).Error.ShouldBeNull();
+        var start = new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, 1, "session");
+        (await service.MarkStartedAsync(Instance, start)).Error.ShouldBeNull();
+        (await service.MarkStartedAsync(Instance, start)).Error.ShouldBeNull();
+        return lease;
+    }
+
+    public static CompleteRunCommand Completion(DispatchLease lease) => new(lease.AgentRunId, lease.LeaseId,
+        lease.LeaseGeneration, AgentRunStatus.Succeeded, JsonSerializer.SerializeToElement(new { summary = "done" }));
 }
 
 [Collection(PostgresCollection.Name)]
 [Trait("Category", "Integration")]
 public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixture)
 {
+    [Fact]
+    public async Task Running_dispatch_renews_serializes_concurrent_progress_and_settles_once()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var service = scope.Resolve<IAgentDispatchService>();
+        var lease = await seed.StartAsync(service);
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var runId = lease.AgentRunId;
+        (await db.AgentRun.AsNoTracking().SingleAsync(run => run.Id == runId)).Status.ShouldBe(AgentRunStatus.Running);
+        (await db.AgentRunDispatch.AsNoTracking().SingleAsync(row => row.AgentRunId == runId)).ExternalSessionRef.ShouldBe("session");
+        var renewal = await service.RenewLeaseAsync(seed.Instance, new(runId, lease.LeaseId, 1));
+        renewal.LeaseExpiresAt!.Value.ShouldBeGreaterThan(lease.LeaseExpiresAt);
+        var reports = await Task.WhenAll(Enumerable.Range(0, 4).Select(index => service.ReportProgressAsync(seed.Instance,
+            new(runId, lease.LeaseId, 1, Guid.NewGuid(), $"step {index}"))));
+        reports.Select(report => report.EventSeq!.Value).Order().ShouldBe(new long[] { 4, 5, 6, 7 });
+        var done = DispatchFixture.Completion(lease);
+        (await service.CompleteAsync(seed.Instance, done)).Error.ShouldBeNull();
+        (await service.CompleteAsync(seed.Instance, done)).Error.ShouldBeNull();
+        (await db.AgentRun.SingleAsync(run => run.Id == runId)).Status.ShouldBe(AgentRunStatus.Succeeded);
+        (await db.AgentRunDispatch.SingleAsync(row => row.AgentRunId == runId)).DispatchState.ShouldBe("Settled");
+        (await db.AgentRunDispatchEvent.CountAsync(row => row.AgentRunId == runId)).ShouldBe(8);
+        (await service.ClaimAsync(seed.Instance, new(Guid.NewGuid(), Guid.NewGuid(), "Auto"))).Lease.ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task Progress_replays_original_receipt_after_settlement_and_detects_changed_messages()
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var service = scope.Resolve<IAgentDispatchService>();
+        var lease = await seed.StartAsync(service);
+        var command = new ReportProgressCommand(lease.AgentRunId, lease.LeaseId, 1, Guid.NewGuid(), "progress");
+        var receipt = await service.ReportProgressAsync(seed.Instance, command);
+        receipt.EventSeq.ShouldBe(4);
+        (await service.ReportProgressAsync(seed.Instance, command)).ShouldBe(receipt);
+        (await service.CompleteAsync(seed.Instance, DispatchFixture.Completion(lease))).Error.ShouldBeNull();
+        (await service.ReportProgressAsync(seed.Instance, command)).ShouldBe(receipt);
+        (await service.ReportProgressAsync(seed.Instance, command with { Message = "changed" })).Error.ShouldBe("Conflict");
+        (await service.ReportProgressAsync(seed.Instance, command with { ReportId = Guid.NewGuid() })).Error.ShouldBe("Stale");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Stale_lease_cannot_report_renew_or_settle(bool wrongId)
+    {
+        var seed = await DispatchFixture.CreateAsync(fixture);
+        using var scope = seed.Open(fixture);
+        var service = scope.Resolve<IAgentDispatchService>();
+        var lease = await seed.StartAsync(service);
+        var stale = wrongId ? lease with { LeaseId = Guid.NewGuid() } : lease with { LeaseGeneration = 2 };
+        (await service.ReportProgressAsync(seed.Instance, new(stale.AgentRunId, stale.LeaseId, stale.LeaseGeneration, Guid.NewGuid(), "late"))).Error.ShouldBe("Stale");
+        (await service.RenewLeaseAsync(seed.Instance, new(stale.AgentRunId, stale.LeaseId, stale.LeaseGeneration))).Error.ShouldBe("Stale");
+        (await service.CompleteAsync(seed.Instance, DispatchFixture.Completion(stale))).Error.ShouldBe("Stale");
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        (await db.AgentRunDispatchEvent.CountAsync(row => row.AgentRunId == lease.AgentRunId)).ShouldBe(3);
+        (await db.AgentRun.SingleAsync(run => run.Id == lease.AgentRunId)).Status.ShouldBe(AgentRunStatus.Running);
+    }
+
     [Fact]
     public async Task Claim_creates_agent_run_dispatch_and_claimed_event_atomically()
     {

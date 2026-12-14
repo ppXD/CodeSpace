@@ -1,0 +1,87 @@
+using System.Text.Json;
+using CodeSpace.Core.Services.Agents.Instances;
+using CodeSpace.Messages.Enums;
+using Microsoft.EntityFrameworkCore;
+using States = CodeSpace.Messages.Agents.AgentDispatchStates;
+using Events = CodeSpace.Messages.Agents.AgentDispatchEventKinds;
+
+namespace CodeSpace.Core.Services.Agents.Dispatch;
+
+public sealed partial class AgentDispatchService
+{
+    public Task<DispatchActionResult> MarkStartedAsync(AuthenticatedAgentInstance instance, MarkRunStartedCommand command, CancellationToken cancellationToken) =>
+        WithLockAsync(instance.TeamId, command.AgentRunId, new DispatchActionResult("Stale"), async locked =>
+        {
+            if (!locked.Valid(instance, command)) return new("Stale");
+            var row = locked.Dispatch;
+            if (string.IsNullOrWhiteSpace(command.ExternalSessionRef)) return new("Invalid");
+            if (row.DispatchState == States.Started)
+                return row.ExternalSessionRef == command.ExternalSessionRef ? new() : new("Conflict");
+            if (row.DispatchState != States.StartGranted) return new("Conflict");
+            row.DispatchState = States.Started;
+            row.ExternalSessionRef = command.ExternalSessionRef;
+            locked.Run.Status = AgentRunStatus.Running;
+            locked.Run.StartedAt = locked.Now;
+            await locked.AppendAsync(Events.RunStarted, cancellationToken);
+            return new();
+        }, cancellationToken);
+
+    public Task<ReportProgressResult> ReportProgressAsync(AuthenticatedAgentInstance instance, ReportProgressCommand command, CancellationToken cancellationToken) =>
+        WithLockAsync(instance.TeamId, command.AgentRunId, new ReportProgressResult("Stale", command.ReportId), async locked =>
+        {
+            if (!locked.Matches(instance, command)) return new("Stale", command.ReportId);
+            if (command.ReportId == Guid.Empty || string.IsNullOrWhiteSpace(command.Message)) return new("Invalid", command.ReportId);
+            var previous = await locked.Db.AgentRunDispatchEvent.SingleOrDefaultAsync(row => row.AgentRunId == command.AgentRunId
+                && row.ReportId == command.ReportId, cancellationToken);
+            if (previous != null)
+            {
+                var snapshot = JsonSerializer.Deserialize<EventSnapshot>(previous.PayloadJson, AgentJson.Options)!;
+                return snapshot.Progress?.Message == command.Message
+                    ? new(null, command.ReportId, previous.EventSeq) : new("Conflict", command.ReportId);
+            }
+            if (!locked.Valid(instance, command) || locked.Dispatch.DispatchState != States.Started || locked.Run.Status != AgentRunStatus.Running)
+                return new("Stale", command.ReportId);
+            var seq = await locked.AppendAsync(Events.ProgressReported, cancellationToken, command.ReportId, new(command.Message));
+            return new(null, command.ReportId, seq);
+        }, cancellationToken);
+
+    public Task<RenewLeaseResult> RenewLeaseAsync(AuthenticatedAgentInstance instance, RenewLeaseCommand command, CancellationToken cancellationToken) =>
+        WithLockAsync(instance.TeamId, command.AgentRunId, new RenewLeaseResult("Stale"), locked =>
+        {
+            if (!locked.Valid(instance, command) || locked.Dispatch.DispatchState is not (States.Leased or States.StartGranted or States.Started))
+                return Task.FromResult(new RenewLeaseResult("Stale"));
+            locked.Dispatch.LeaseExpiresAt = locked.Now + AgentRunLiveness.LeaseDuration;
+            return Task.FromResult(new RenewLeaseResult(null, locked.Dispatch.LeaseExpiresAt));
+        }, cancellationToken);
+
+    private static string TerminalKind(AgentRunStatus status) => status switch
+    {
+        AgentRunStatus.Succeeded => Events.Delivered,
+        AgentRunStatus.Cancelled => Events.Cancelled,
+        _ => Events.Failed
+    };
+
+    public Task<CompleteRunResult> CompleteAsync(AuthenticatedAgentInstance instance, CompleteRunCommand command, CancellationToken cancellationToken) =>
+        WithLockAsync(instance.TeamId, command.AgentRunId, new CompleteRunResult("Stale"), async locked =>
+        {
+            if (!locked.Matches(instance, command)) return new("Stale");
+            if (command.Status is not (AgentRunStatus.Succeeded or AgentRunStatus.Failed or AgentRunStatus.Cancelled)
+                || command.Result.ValueKind != JsonValueKind.Object) return new("Invalid");
+            var kind = TerminalKind(command.Status);
+            if (locked.Dispatch.DispatchState == States.Settled)
+            {
+                if (!await locked.Db.AgentRunDispatchEvent.AnyAsync(row => row.AgentRunId == command.AgentRunId
+                    && row.EventKind == kind, cancellationToken)) return new("Stale");
+                return locked.Run.ResultJson != null && JsonElement.DeepEquals(JsonSerializer.Deserialize<JsonElement>(locked.Run.ResultJson), command.Result)
+                    ? new() : new("Conflict");
+            }
+            if (!locked.Valid(instance, command) || locked.Dispatch.DispatchState is not (States.StartGranted or States.Started)) return new("Stale");
+            if (locked.Dispatch.DispatchState == States.StartGranted && command.Status == AgentRunStatus.Succeeded) return new("Conflict");
+            locked.Dispatch.DispatchState = States.Settled;
+            locked.Run.Status = command.Status;
+            locked.Run.CompletedAt = locked.Now;
+            locked.Run.ResultJson = command.Result.GetRawText();
+            await locked.AppendAsync(kind, cancellationToken);
+            return new();
+        }, cancellationToken);
+}

@@ -1,5 +1,7 @@
+using System.Text.Json;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Messages.Agents;
+using CodeSpace.Messages.Enums;
 
 namespace CodeSpace.Core.Services.Agents.Dispatch;
 
@@ -14,9 +16,25 @@ public sealed record GrantStartResult(string? Error, DateTimeOffset? StartGrante
 public sealed record ReleaseBeforeStartCommand(Guid AgentRunId, Guid LeaseId, long LeaseGeneration, string Reason)
     : ReleaseBeforeStartRequest(AgentRunId, LeaseId, LeaseGeneration, Reason);
 public sealed record ReleaseBeforeStartResult(string? Error);
+public sealed record MarkRunStartedCommand(Guid AgentRunId, Guid LeaseId, long LeaseGeneration, string ExternalSessionRef)
+    : RunStartedNotice(AgentRunId, LeaseId, LeaseGeneration, ExternalSessionRef);
+public sealed record DispatchActionResult(string? Error = null);
+public sealed record ReportProgressCommand(Guid AgentRunId, Guid LeaseId, long LeaseGeneration, Guid ReportId, string Message)
+    : RunProgressNotice(AgentRunId, LeaseId, LeaseGeneration, ReportId, Message);
+public sealed record ReportProgressResult(string? Error, Guid ReportId, long? EventSeq = null) : RunProgressAck(Error, ReportId, EventSeq);
+public sealed record RenewLeaseCommand(Guid AgentRunId, Guid LeaseId, long LeaseGeneration)
+    : LeaseReference(AgentRunId, LeaseId, LeaseGeneration);
+public sealed record RenewLeaseResult(string? Error, DateTimeOffset? LeaseExpiresAt = null);
+public sealed record CompleteRunCommand(Guid AgentRunId, Guid LeaseId, long LeaseGeneration, AgentRunStatus Status, JsonElement Result)
+    : RunCompletedNotice(AgentRunId, LeaseId, LeaseGeneration, Status, Result);
+public sealed record CompleteRunResult(string? Error = null) : RunCompletedAck(Error);
 
 public interface IAgentDispatchService
 {
+    Task<DispatchActionResult> MarkStartedAsync(AuthenticatedAgentInstance instance, MarkRunStartedCommand command, CancellationToken cancellationToken = default);
+    Task<ReportProgressResult> ReportProgressAsync(AuthenticatedAgentInstance instance, ReportProgressCommand command, CancellationToken cancellationToken = default);
+    Task<RenewLeaseResult> RenewLeaseAsync(AuthenticatedAgentInstance instance, RenewLeaseCommand command, CancellationToken cancellationToken = default);
+    Task<CompleteRunResult> CompleteAsync(AuthenticatedAgentInstance instance, CompleteRunCommand command, CancellationToken cancellationToken = default);
     Task<ClaimDispatchResult> ClaimAsync(AuthenticatedAgentInstance instance, ClaimDispatchCommand command, CancellationToken cancellationToken = default);
     Task<GrantStartResult> GrantStartAsync(AuthenticatedAgentInstance instance, GrantStartCommand command, CancellationToken cancellationToken = default);
     Task<ReleaseBeforeStartResult> ReleaseBeforeStartAsync(AuthenticatedAgentInstance instance, ReleaseBeforeStartCommand command, CancellationToken cancellationToken = default);
