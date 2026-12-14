@@ -1,5 +1,6 @@
 using Autofac;
 using CodeSpace.Core.Constants;
+using CodeSpace.Core.Jobs.RecurringJobs;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.Dispatch;
@@ -8,6 +9,7 @@ using CodeSpace.IntegrationTests.Infrastructure;
 using CodeSpace.IntegrationTests.Infrastructure.Jobs;
 using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Enums;
+using MediatR;
 using Microsoft.EntityFrameworkCore;
 using Shouldly;
 
@@ -30,9 +32,9 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         if (state == "StartGranted") (await service.GrantStartAsync(seed.Instance, new(lease.AgentRunId, lease.LeaseId, 1))).Error.ShouldBeNull();
         var db = scope.Resolve<CodeSpaceDbContext>();
         await DispatchFixture.ExpireAsync(db, lease.AgentRunId);
-        var jobs = scope.Resolve<AgentDispatchOutboxService>();
-        await jobs.SweepExpiredLeasesAsync();
-        await jobs.SweepExpiredLeasesAsync();
+        var reconciler = new AgentDispatchReconcilerRecurringJob(scope.Resolve<IMediator>());
+        await reconciler.Execute();
+        await reconciler.Execute();
         var released = state == "Leased";
         var dispatch = await db.AgentRunDispatch.SingleAsync(row => row.AgentRunId == lease.AgentRunId);
         dispatch.DispatchState.ShouldBe(released ? "Settled" : "Uncertain");
@@ -142,7 +144,8 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var sink = new BoardSink(runId);
         using var delivery = fixture.BeginScope(builder => builder.RegisterInstance(sink).As<IBoardExecutionEventSink>());
         var jobs = delivery.Resolve<AgentDispatchOutboxService>();
-        (await jobs.DeliverPendingBoardEventsAsync()).ShouldBe(1);
+        await new AgentDispatchOutboxRecurringJob(delivery.Resolve<IMediator>()).Execute();
+        (await scope.Resolve<CodeSpaceDbContext>().AgentRunDispatchEvent.CountAsync(row => row.AgentRunId == runId && row.DeliveredAt != null)).ShouldBe(1);
         (await jobs.DeliverPendingBoardEventsAsync()).ShouldBe(4);
         (await jobs.DeliverPendingBoardEventsAsync()).ShouldBe(0);
         sink.Attempts.Any(item => item.AgentRunId == trial.AgentRunId).ShouldBeFalse();
@@ -337,7 +340,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         run.AgentHostType.ShouldBe("builtin");
         run.AgentInstanceId.ShouldBeNull();
         await runs.ExecuteUpdateAsync(update => update.SetProperty(item => item.Status, AgentRunStatus.Running));
-        await service.SyncBuiltInDispatchesAsync();
+        await new AgentDispatchReconcilerRecurringJob(scope.Resolve<IMediator>()).Execute();
         (await dispatch.SingleAsync()).DispatchState.ShouldBe("Started");
         await runs.ExecuteUpdateAsync(update => update.SetProperty(item => item.Status, AgentRunStatus.Succeeded));
         await service.SyncBuiltInDispatchesAsync();

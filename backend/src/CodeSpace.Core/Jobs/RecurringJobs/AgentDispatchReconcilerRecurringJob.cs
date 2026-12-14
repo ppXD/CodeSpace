@@ -1,16 +1,13 @@
-using CodeSpace.Core.Services.Agents.Dispatch;
+using CodeSpace.Messages.Commands.Agents;
 using Hangfire;
+using MediatR;
 
 namespace CodeSpace.Core.Jobs.RecurringJobs;
 
-public sealed class AgentDispatchReconcilerRecurringJob(IAgentDispatchService dispatch, AgentDispatchOutboxService outbox) : IRecurringJob
+public sealed class AgentDispatchReconcilerRecurringJob(IMediator mediator) : IRecurringJob
 {
     public string JobId => nameof(AgentDispatchReconcilerRecurringJob);
     public string CronExpression => Cron.Minutely();
 
-    public async Task Execute()
-    {
-        await outbox.SweepExpiredLeasesAsync();
-        await dispatch.SyncBuiltInDispatchesAsync();
-    }
+    public Task Execute() => mediator.Send(new ReconcileAgentDispatchesCommand());
 }
