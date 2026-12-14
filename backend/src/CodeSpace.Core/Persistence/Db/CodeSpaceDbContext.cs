@@ -101,6 +101,8 @@ public class CodeSpaceDbContext : DbContext, IUnitOfWork, IDataProtectionKeyCont
     public DbSet<MessageReference> MessageReference => Set<MessageReference>();
     public DbSet<UserProviderIdentity> UserProviderIdentity => Set<UserProviderIdentity>();
     public DbSet<AgentRun> AgentRun => Set<AgentRun>();
+    public DbSet<AgentRunDispatch> AgentRunDispatch => Set<AgentRunDispatch>();
+    public DbSet<AgentRunDispatchEvent> AgentRunDispatchEvent => Set<AgentRunDispatchEvent>();
     public DbSet<AgentRunEvent> AgentRunEvent => Set<AgentRunEvent>();
     public DbSet<AgentRunCleanupReceiptRecord> AgentRunCleanupReceipt => Set<AgentRunCleanupReceiptRecord>();
     public DbSet<AgentDefinition> AgentDefinition => Set<AgentDefinition>();
