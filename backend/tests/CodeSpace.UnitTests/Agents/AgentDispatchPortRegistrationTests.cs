@@ -37,12 +37,13 @@ public sealed class AgentDispatchPortRegistrationTests
     }
 
     [Fact]
-    public void Fallbacks_are_shared_only_within_their_scope()
+    public void Production_ports_are_shared_only_within_their_scope()
     {
         using var container = Build();
         using var first = container.BeginLifetimeScope();
         using var second = container.BeginLifetimeScope();
         var ports = first.Resolve<IAgentInstanceAuthVerifier>();
+        ports.ShouldBeOfType<AgentInstancePorts>();
         first.Resolve<IAgentInstanceEligibilityReader>().ShouldBeSameAs(ports);
         first.Resolve<IAgentInstancePresenceRecorder>().ShouldBeSameAs(ports);
         second.Resolve<IAgentInstanceAuthVerifier>().ShouldNotBeSameAs(ports);

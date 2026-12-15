@@ -105,6 +105,38 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         return result.Payload;
     }
 
+    [Fact]
+    public async Task Real_binding_rechecks_paused_and_revoked_credentials_on_existing_socket()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var binding = await t.Send(t.Binding());
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        using var root = fixture.BeginScope();
+        builder.Services.AddSingleton(root.Resolve<IAgentInstanceConnectionRegistry>());
+        builder.Services.AddScoped(_ => fixture.BeginScope());
+        builder.Services.AddScoped(p => p.GetRequiredService<ILifetimeScope>().Resolve<IAgentInstanceAuthVerifier>());
+        builder.Services.AddScoped(p => p.GetRequiredService<ILifetimeScope>().Resolve<IAgentInstancePresenceRecorder>());
+        builder.Services.AddScoped(p => p.GetRequiredService<ILifetimeScope>().Resolve<IAgentDispatchService>());
+        builder.Services.AddScoped(p => p.GetRequiredService<ILifetimeScope>().Resolve<CodeSpaceDbContext>());
+        await using var host = builder.Build();
+        host.UseAgentInstanceWebSockets();
+        await host.StartAsync(_timeout.Token);
+        var uri = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = "/ws/agent-instances" }.Uri;
+        using var client = Client();
+        await AuthenticateAsync(client, uri, binding.RawToken);
+        await ExchangeAsync(client, "Heartbeat", new { });
+        await t.Send(new CodeSpace.Messages.Commands.Agents.ChangeAgentInstanceStateCommand(binding.InstanceId, 1, "pause"));
+        await ExchangeAsync(client, "Heartbeat", new { });
+        await t.Send(new CodeSpace.Messages.Commands.Agents.ChangeAgentInstanceStateCommand(binding.InstanceId, 2, "revoke"));
+        var frame = WsEnvelope.Create("Heartbeat", "after-revoke", new { });
+        await client.SendAsync(JsonSerializer.SerializeToUtf8Bytes(frame, JsonSerializerOptions.Web), WebSocketMessageType.Text, true, _timeout.Token);
+        var closed = await client.ReceiveAsync(new ArraySegment<byte>(new byte[1024]), _timeout.Token);
+        closed.CloseStatus.ShouldBe(WebSocketCloseStatus.PolicyViolation);
+        using var replacement = Client();
+        await ExpectRejectionAsync(replacement, uri, binding.RawToken);
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("invalid")]

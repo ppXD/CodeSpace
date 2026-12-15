@@ -20,6 +20,9 @@ public static class FailureCodes
 {
     public const string AgentRunOwnershipLost = "agent-run-ownership-lost";
     public const string AgentRunEnded = "agent-run-ended";
+    public const string AgentInstanceVersionConflict = "agent_instance_version_conflict";
+    public const string AgentInstanceIdempotencyConflict = "agent_instance_idempotency_conflict";
+    public const string AgentInstanceStateConflict = "agent_instance_state_conflict";
     public const string AgentRunLaunchAcknowledgementLost = "agent-run-launch-acknowledgement-lost";
     public const string AgentAuthorityDenied = "agent.authority_denied";
     // ── Identity and access ────────────────────────────────────────────────────────

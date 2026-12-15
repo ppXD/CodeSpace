@@ -30,6 +30,9 @@ public class AgentRun : IEntity<Guid>, IAuditable
 
     public Guid? AgentInstanceId { get; set; }
 
+    /// <summary>创建外部运行时冻结的执行端信息。内置运行不保存快照。</summary>
+    public string? AgentInstanceSnapshotJson { get; init; }
+
     /// <summary>The workflow run whose agent.run node spawned this. NULL for a standalone agent run. Soft link (no FK).</summary>
     public Guid? WorkflowRunId { get; set; }
 

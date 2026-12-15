@@ -43,7 +43,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var events = await db.AgentRunDispatchEvent.Where(row => row.AgentRunId == lease.AgentRunId)
             .OrderBy(row => row.EventSeq).Select(row => row.EventKind).ToListAsync();
         events.Single(kind => kind is "ReleasedBeforeStart" or "MarkedUncertain").ShouldBe(released ? "ReleasedBeforeStart" : "MarkedUncertain");
-        var other = seed.Instance with { AgentInstanceId = Guid.NewGuid() };
+        var other = await seed.AnotherClientAsync(fixture);
         var retry = await service.ClaimAsync(other, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"));
         retry.Error.ShouldBe(released ? null : "AlreadyClaimed");
         seed.CardId = Guid.NewGuid();
@@ -72,7 +72,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
                 await db.AgentRun.Where(run => run.Id == runId).ExecuteUpdateAsync(update => update.SetProperty(run => run.Status, AgentRunStatus.Succeeded));
                 return runId;
             }
-            var instance = seed.Instance with { AgentInstanceId = Guid.NewGuid() };
+            var instance = await seed.AnotherClientAsync(fixture);
             var lease = (await service.ClaimAsync(instance, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
             await DispatchFixture.ExpireAsync(db, lease.AgentRunId);
             return lease.AgentRunId;
@@ -129,7 +129,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var service = scope.Resolve<IAgentDispatchService>();
         var first = await seed.StartAsync(service);
         seed.CardId = Guid.NewGuid();
-        var other = (await service.ClaimAsync(seed.Instance with { AgentInstanceId = Guid.NewGuid() }, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
+        var other = (await service.ClaimAsync(await seed.AnotherClientAsync(fixture), new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
         Exception failure = timeout ? new TaskCanceledException("sink timeout") : new InvalidOperationException("offline");
         var sink = new BoardSink(first.AgentRunId, other.AgentRunId, _ => throw failure);
         using var delivery = fixture.BeginScope(builder => builder.RegisterInstance(sink).As<IBoardExecutionEventSink>());
@@ -178,7 +178,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var service = scope.Resolve<IAgentDispatchService>();
         var first = (await service.ClaimAsync(seed.Instance, seed.Claim)).Lease!;
         seed.CardId = Guid.NewGuid();
-        var other = (await service.ClaimAsync(seed.Instance with { AgentInstanceId = Guid.NewGuid() }, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
+        var other = (await service.ClaimAsync(await seed.AnotherClientAsync(fixture), new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
         using var delivery = fixture.BeginScope(builder =>
         {
             builder.RegisterInstance(new BoardSink(first.AgentRunId, other.AgentRunId)).As<IBoardExecutionEventSink>();
@@ -203,7 +203,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var service = scope.Resolve<IAgentDispatchService>();
         var first = (await service.ClaimAsync(seed.Instance, seed.Claim)).Lease!;
         seed.CardId = Guid.NewGuid();
-        var other = (await service.ClaimAsync(seed.Instance with { AgentInstanceId = Guid.NewGuid() }, new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
+        var other = (await service.ClaimAsync(await seed.AnotherClientAsync(fixture), new(Guid.NewGuid(), Guid.NewGuid(), "Manual"))).Lease!;
         var sink = new BoardSink(first.AgentRunId, other.AgentRunId);
         var attempts = 0;
         using var delivery = fixture.BeginScope(builder => builder.Register<IBoardExecutionEventSink>(_ =>

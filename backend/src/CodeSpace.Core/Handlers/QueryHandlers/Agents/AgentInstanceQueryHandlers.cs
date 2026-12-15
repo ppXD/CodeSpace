@@ -1,0 +1,76 @@
+using System.Text.Json;
+using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Services.Agents;
+using CodeSpace.Core.Services.Agents.Instances;
+using CodeSpace.Messages.Agents;
+using CodeSpace.Messages.Dtos.AgentInstances;
+using CodeSpace.Messages.Enums;
+using CodeSpace.Messages.Queries.Agents;
+using MediatR;
+using Microsoft.EntityFrameworkCore;
+
+namespace CodeSpace.Core.Handlers.QueryHandlers.Agents;
+
+public sealed class AgentInstanceQueryHandlers(AgentInstanceProjection projection, AgentInstanceAccess access, CodeSpaceDbContext db)
+    : IRequestHandler<GetAgentInstanceQuery, AgentInstanceDto>,
+      IRequestHandler<ListAgentInstancesQuery, AgentInstancePage<AgentInstanceDto>>,
+      IRequestHandler<ListAgentInstanceRunsQuery, AgentInstancePage<AgentInstanceRunDto>>
+{
+    public Task<AgentInstanceDto> Handle(GetAgentInstanceQuery request, CancellationToken ct) => projection.GetAsync(request.Id, ct);
+    public Task<AgentInstancePage<AgentInstanceDto>> Handle(ListAgentInstancesQuery request, CancellationToken ct) =>
+        projection.PageAsync(request, null, ct);
+
+    private sealed record NameSnapshot(string DisplayName);
+
+    public async Task<AgentInstancePage<AgentInstanceRunDto>> Handle(ListAgentInstanceRunsQuery request, CancellationToken ct)
+    {
+        var team = access.TeamId;
+        var role = await access.RoleAsync(ct);
+        var instance = await db.AgentInstance.AsNoTracking().SingleOrDefaultAsync(i => i.Id == request.Id && i.TeamId == team, ct)
+            ?? throw AgentInstanceException.Missing();
+        if (instance.OwnerUserId != access.UserId && role is not (TeamRole.Owner or TeamRole.Admin)) throw AgentInstanceException.Denied();
+        var runs = db.AgentRun.AsNoTracking().Where(r => r.TeamId == team && r.AgentInstanceId == request.Id);
+        if (request.Cursor != null)
+        {
+            var (when, key) = InstanceCursor.Parse(request.Cursor);
+            runs = runs.Where(r => r.CreatedDate < when || r.CreatedDate == when && r.Id.CompareTo(key) > 0);
+        }
+        var query = from r in runs join d in db.AgentRunDispatch on r.Id equals d.AgentRunId
+            where d.TeamId == team && d.AgentInstanceId == request.Id
+            orderby r.CreatedDate descending, r.Id
+            select new { r.Id, r.CreatedDate, r.AgentInstanceSnapshotJson, r.AgentHostType, r.Harness, r.Status, r.TaskJson,
+                d.DispatchState, d.SourceKind };
+        var result = new List<AgentInstanceRunDto>();
+        string? next = null;
+        // 按批次验证运行时仓库仍属于当前团队。不可见记录不占页数。
+        var batch = await query.Take(InstanceCursor.Size + 1).ToListAsync(ct);
+        while (batch.Count > 0)
+        {
+            var mapped = batch.Select(r => new { Row = r, Repo = JsonSerializer.Deserialize<AgentTask>(r.TaskJson, AgentJson.Options)?.RepositoryId }).ToArray();
+            var repositories = mapped.Where(x => x.Repo.HasValue).Select(x => x.Repo!.Value).Distinct().ToArray();
+            var allowed = await db.Repository.Where(r => r.TeamId == team && r.DeletedDate == null && repositories.Contains(r.Id))
+                .Select(r => r.Id).ToListAsync(ct);
+            foreach (var entry in mapped)
+            {
+                if (entry.Repo is not Guid repo || !allowed.Contains(repo)) continue;
+                if (result.Count == InstanceCursor.Size)
+                {
+                    next = InstanceCursor.Format(result[^1].CreatedAt, result[^1].AgentRunId);
+                    break;
+                }
+                var r = entry.Row;
+                var snapshot = JsonSerializer.Deserialize<NameSnapshot>(r.AgentInstanceSnapshotJson!, AgentJson.Options);
+                result.Add(new(r.Id, r.CreatedDate, snapshot!.DisplayName, r.AgentHostType, r.Harness, r.Status, r.DispatchState, r.SourceKind, []));
+            }
+            if (next != null || batch.Count <= InstanceCursor.Size) break;
+            var last = batch[^1];
+            batch = await query.Where(r => r.CreatedDate < last.CreatedDate || r.CreatedDate == last.CreatedDate && r.Id.CompareTo(last.Id) > 0)
+                .Take(InstanceCursor.Size + 1).ToListAsync(ct);
+        }
+        var ids = result.Select(r => r.AgentRunId).ToArray();
+        var events = (await db.AgentRunDispatchEvent.Where(e => ids.Contains(e.AgentRunId)).OrderBy(e => e.EventSeq)
+            .Select(e => new { e.AgentRunId, e.EventSeq, e.EventKind, e.CreatedAt }).ToListAsync(ct))
+            .ToLookup(e => e.AgentRunId, e => new AgentInstanceRunEventDto(e.EventSeq, e.EventKind, e.CreatedAt));
+        return new(result.Select(r => r with { Events = events[r.AgentRunId].ToArray() }).ToArray(), next);
+    }
+}

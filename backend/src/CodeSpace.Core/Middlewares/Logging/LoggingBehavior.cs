@@ -36,6 +36,11 @@ public sealed class LoggingBehavior<TRequest, TResponse> : IPipelineBehavior<TRe
             _logger.LogInformation("Mediator end {RequestName} ok in {ElapsedMs}ms", requestName, stopwatch.ElapsedMilliseconds);
             return response;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug("Mediator end {RequestName} cancelled in {ElapsedMs}ms", requestName, stopwatch.ElapsedMilliseconds);
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Mediator end {RequestName} failed in {ElapsedMs}ms", requestName, stopwatch.ElapsedMilliseconds);
