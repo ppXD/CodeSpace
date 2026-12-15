@@ -64,7 +64,8 @@ public sealed class AgentInstanceTrialTests(PostgresFixture fixture)
         var results = await Task.WhenAll(t.Send(cmd), t.Send(cmd));
         results[0].AgentRunId.ShouldBe(results[1].AgentRunId);
         results[0].Notified.ShouldBeFalse();
-        (await Should.ThrowAsync<AgentInstanceException>(() => t.Send(cmd with { RepositoryId = Guid.NewGuid() })))
+        var anotherRepository = await AgentInstanceSeed.CreateRepositoryAsync(fixture, t.Id);
+        (await Should.ThrowAsync<AgentInstanceException>(() => t.Send(cmd with { RepositoryId = anotherRepository })))
             .Code.ShouldBe(AgentInstanceErrorCodes.IdempotencyConflict);
         using var scope = fixture.BeginScope();
         var db = scope.Resolve<CodeSpaceDbContext>();
