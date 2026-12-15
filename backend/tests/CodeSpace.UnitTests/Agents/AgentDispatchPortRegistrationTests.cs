@@ -44,12 +44,28 @@ public sealed class AgentDispatchPortRegistrationTests
         using var second = container.BeginLifetimeScope();
         var ports = first.Resolve<IAgentInstanceAuthVerifier>();
         ports.ShouldBeOfType<AgentInstancePorts>();
-        first.Resolve<IAgentInstanceEligibilityReader>().ShouldBeSameAs(ports);
         first.Resolve<IAgentInstancePresenceRecorder>().ShouldBeSameAs(ports);
         second.Resolve<IAgentInstanceAuthVerifier>().ShouldNotBeSameAs(ports);
         var sink = first.Resolve<IBoardExecutionEventSink>();
         first.Resolve<IBoardExecutionEventSink>().ShouldBeSameAs(sink);
         second.Resolve<IBoardExecutionEventSink>().ShouldNotBeSameAs(sink);
+    }
+
+    [Fact]
+    public async Task Default_eligibility_is_scoped_and_denies_claims_without_an_assignment_source()
+    {
+        using var container = Build();
+        using var first = container.BeginLifetimeScope();
+        using var second = container.BeginLifetimeScope();
+        var reader = first.Resolve<IAgentInstanceEligibilityReader>();
+        first.Resolve<IAgentInstanceEligibilityReader>().ShouldBeSameAs(reader);
+        second.Resolve<IAgentInstanceEligibilityReader>().ShouldNotBeSameAs(reader);
+
+        var instance = new AuthenticatedAgentInstance(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            "client", "codex-cli", "codex", "linux", null, "Active", true);
+        var result = await reader.CheckAsync(new(instance, Guid.NewGuid(), "Manual"), CancellationToken.None);
+        result.Assignment.ShouldBeNull();
+        result.Error.ShouldBe("Ineligible");
     }
 
     private sealed class HostPorts : IAgentInstanceAuthVerifier, IAgentInstanceEligibilityReader,
