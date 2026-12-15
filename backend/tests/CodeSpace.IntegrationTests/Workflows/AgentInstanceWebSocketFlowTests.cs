@@ -1,4 +1,3 @@
-using System.Net;
 using System.Net.WebSockets;
 using System.Text.Json;
 using Autofac;
@@ -62,12 +61,23 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         return Task.CompletedTask;
     }
 
-    private static ClientWebSocket Client(string? token = "valid")
+    private static ClientWebSocket Client() => new();
+
+    private async Task AuthenticateAsync(ClientWebSocket client, Uri uri, string? token = "valid")
     {
-        var client = new ClientWebSocket();
-        client.Options.CollectHttpResponseDetails = true;
-        if (token != null) client.Options.SetRequestHeader("Authorization", $"Bearer {token}");
-        return client;
+        await client.ConnectAsync(uri, _timeout.Token);
+        await ExchangeAsync(client, "Authenticate", new { token });
+    }
+
+    private async Task ExpectRejectionAsync(ClientWebSocket client, Uri uri, string? token)
+    {
+        await client.ConnectAsync(uri, _timeout.Token);
+        var frame = token == null ? WsEnvelope.Create("Heartbeat", "early", new { })
+            : WsEnvelope.Create("Authenticate", "auth", new { token });
+        await client.SendAsync(JsonSerializer.SerializeToUtf8Bytes(frame, WsEnvelope.JsonOptions),
+            WebSocketMessageType.Text, true, _timeout.Token);
+        var response = await client.ReceiveAsync(new ArraySegment<byte>(new byte[1024]), _timeout.Token);
+        response.CloseStatus.ShouldBe(WebSocketCloseStatus.PolicyViolation);
     }
 
     private async Task<WsEnvelope> ReceiveAsync(ClientWebSocket client)
@@ -99,13 +109,60 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
     [InlineData(null)]
     [InlineData("invalid")]
     [InlineData("revoked")]
-    public async Task Rejects_unauthenticated_handshakes_before_registration(string? token)
+    public async Task Rejects_invalid_first_message_before_registration(string? token)
     {
-        using var client = Client(token);
-        await Should.ThrowAsync<WebSocketException>(() => client.ConnectAsync(_uri, _timeout.Token));
-        client.HttpStatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        using var client = Client();
+        if (token == null) client.Options.SetRequestHeader("Authorization", "Bearer valid");
+        await ExpectRejectionAsync(client, _uri, token);
         var registry = _app.Services.GetRequiredService<IAgentInstanceConnectionRegistry>();
         (await registry.TryPushAsync(_seed.Instance.AgentInstanceId, WsEnvelope.Create("WorkAvailable", "push", new { }), _timeout.Token)).ShouldBeFalse();
+    }
+
+    [Theory]
+    [InlineData("{", WebSocketMessageType.Text)]
+    [InlineData("{}", WebSocketMessageType.Binary)]
+    [InlineData("oversized", WebSocketMessageType.Text)]
+    public async Task Rejects_malformed_authentication(string content, WebSocketMessageType type)
+    {
+        using var client = Client();
+        await client.ConnectAsync(_uri, _timeout.Token);
+        var data = content == "oversized" ? new byte[4097] : System.Text.Encoding.UTF8.GetBytes(content);
+        await client.SendAsync(data, type, true, _timeout.Token);
+        var close = await client.ReceiveAsync(new ArraySegment<byte>(new byte[1024]), _timeout.Token);
+        close.CloseStatus.ShouldBe(WebSocketCloseStatus.PolicyViolation);
+    }
+
+    [Fact]
+    public async Task Idle_client_times_out_without_registering()
+    {
+        using var client = Client();
+        await client.ConnectAsync(_uri, _timeout.Token);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        try
+        {
+            var result = await client.ReceiveAsync(new ArraySegment<byte>(new byte[1024]), deadline.Token);
+            result.CloseStatus.ShouldBe(WebSocketCloseStatus.PolicyViolation);
+        }
+        catch (WebSocketException ex) when (ex.WebSocketErrorCode == WebSocketError.ConnectionClosedPrematurely)
+        {
+            // 取消正在等待的 ReceiveAsync 时，底层连接可能直接断开。
+        }
+        var registry = _app.Services.GetRequiredService<IAgentInstanceConnectionRegistry>();
+        (await registry.TryPushAsync(_seed.Instance.AgentInstanceId, WsEnvelope.Create("WorkAvailable", "push", new { }), _timeout.Token)).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Accepts_fragmented_authentication_before_first_heartbeat()
+    {
+        using var client = Client();
+        await client.ConnectAsync(_uri, _timeout.Token);
+        var frame = WsEnvelope.Create("Authenticate", "fragmented", new { token = "valid" });
+        var data = JsonSerializer.SerializeToUtf8Bytes(frame, WsEnvelope.JsonOptions);
+        await client.SendAsync(data.AsMemory(0, 8), WebSocketMessageType.Text, false, _timeout.Token);
+        await client.SendAsync(data.AsMemory(8), WebSocketMessageType.Text, true, _timeout.Token);
+        var response = await client.ReceiveAsync(new ArraySegment<byte>(new byte[1024]), _timeout.Token);
+        response.MessageType.ShouldBe(WebSocketMessageType.Text);
+        await ExchangeAsync(client, "Heartbeat", new { });
     }
 
     [Fact]
@@ -114,14 +171,14 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         using var scope = _seed.Open(fixture);
         var lease = await _seed.StartAsync(scope.Resolve<IAgentDispatchService>());
         using var client = Client();
-        await client.ConnectAsync(_uri, _timeout.Token);
+        await AuthenticateAsync(client, _uri);
         _lifecycle = "Paused";
         await ExchangeAsync(client, "Heartbeat", lease);
         await ExchangeAsync(client, "RunProgress", new RunProgressNotice(lease.AgentRunId, lease.LeaseId, 1, Guid.NewGuid(), "working"));
         await client.CloseAsync(WebSocketCloseStatus.NormalClosure, null, _timeout.Token);
 
         using var replacement = Client();
-        await replacement.ConnectAsync(_uri, _timeout.Token);
+        await AuthenticateAsync(replacement, _uri);
         var ack = await ExchangeAsync(replacement, "Reconcile", new ReconcileRequest(lease.AgentRunId, "session"));
         var renewed = ack.GetProperty("lease").Deserialize<DispatchLease>(WsEnvelope.JsonOptions)!;
         renewed.LeaseGeneration.ShouldBe(2);
@@ -136,15 +193,14 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
     {
         _lifecycle = lifecycle;
         using var client = Client();
-        await Should.ThrowAsync<WebSocketException>(() => client.ConnectAsync(_uri, _timeout.Token));
-        client.HttpStatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        await ExpectRejectionAsync(client, _uri, "valid");
     }
 
     [Fact]
     public async Task Oversized_fragmented_message_closes_the_connection()
     {
         using var client = Client();
-        await client.ConnectAsync(_uri, _timeout.Token);
+        await AuthenticateAsync(client, _uri);
         var fragment = new byte[32768];
         await client.SendAsync(fragment, WebSocketMessageType.Text, false, _timeout.Token);
         await client.SendAsync(fragment, WebSocketMessageType.Text, false, _timeout.Token);
@@ -157,7 +213,6 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         var middleware = new AgentInstanceWsMiddleware(_ => Task.CompletedTask,
             _app.Services.GetRequiredService<IServiceScopeFactory>(), registry);
         var context = new DefaultHttpContext { RequestAborted = _timeout.Token };
-        context.Request.Headers.Authorization = "Bearer valid";
         context.Features.Set<IHttpWebSocketFeature>(socket);
         return middleware.InvokeAsync(context);
     }
@@ -278,6 +333,8 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         public bool IsWebSocketRequest => true;
         public Task<WebSocket> AcceptAsync(WebSocketAcceptContext context) => Task.FromResult<WebSocket>(this);
         public CancellationToken SendToken { get; private set; }
+        private bool _sentAuthentication;
+        private bool _receivedAck;
         private WebSocketState _state = WebSocketState.Open;
         public override WebSocketState State => _state;
         private WebSocketCloseStatus? _status;
@@ -297,6 +354,12 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
 
         public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool end, CancellationToken token)
         {
+            if (!_receivedAck)
+            {
+                _receivedAck = true;
+                JsonSerializer.Deserialize<WsEnvelope>(buffer.AsSpan(), WsEnvelope.JsonOptions)!.Type.ShouldBe("AuthenticateAck");
+                return Task.CompletedTask;
+            }
             SendCount++;
             SendToken = token;
             Sending.TrySetResult();
@@ -305,6 +368,14 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
 
         public override async Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken token)
         {
+            if (!_sentAuthentication)
+            {
+                _sentAuthentication = true;
+                var auth = WsEnvelope.Create("Authenticate", "test", new { token = "valid" });
+                var data = JsonSerializer.SerializeToUtf8Bytes(auth, WsEnvelope.JsonOptions);
+                data.CopyTo(buffer.AsSpan());
+                return new(data.Length, WebSocketMessageType.Text, true);
+            }
             Receiving.SetResult();
             await ReceiveFrame.Task.WaitAsync(token);
             switch (expected)
@@ -327,7 +398,7 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
     public async Task Work_available_targets_only_the_live_connection()
     {
         using var client = Client();
-        await client.ConnectAsync(_uri, _timeout.Token);
+        await AuthenticateAsync(client, _uri);
         await ExchangeAsync(client, "Heartbeat", new { });
         var registry = _app.Services.GetRequiredService<IAgentInstanceConnectionRegistry>();
         var frame = WsEnvelope.Create("WorkAvailable", "push", new WorkAvailableNotice(_seed.Claim.ExecutionRequestId));
@@ -341,7 +412,7 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
     public async Task Heartbeat_records_presence_and_returns_server_time()
     {
         using var client = Client();
-        await client.ConnectAsync(_uri, _timeout.Token);
+        await AuthenticateAsync(client, _uri);
         var ack = await ExchangeAsync(client, "Heartbeat", new { });
         ack.GetProperty("serverTime").GetDateTimeOffset().ShouldBe(_heartbeat!.ReceivedAt);
         _heartbeat.AgentInstanceId.ShouldBe(_seed.Instance.AgentInstanceId);
@@ -351,7 +422,7 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
     public async Task Socket_drives_claim_grant_start_progress_and_completion()
     {
         using var client = Client();
-        await client.ConnectAsync(_uri, _timeout.Token);
+        await AuthenticateAsync(client, _uri);
         var claim = await ExchangeAsync(client, "Claim", _seed.Claim);
         var lease = claim.GetProperty("lease");
         lease.GetProperty("leaseGeneration").GetString().ShouldBe("1");
@@ -372,12 +443,12 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         var service = scope.Resolve<IAgentDispatchService>();
         var lease = await _seed.StartAsync(service);
         using var first = Client();
-        await first.ConnectAsync(_uri, _timeout.Token);
+        await AuthenticateAsync(first, _uri);
         await ExchangeAsync(first, "Heartbeat", new { });
         await service.RequestCancelAsync(_seed.Instance.TeamId, lease.AgentRunId);
         (await ReceiveAsync(first)).Type.ShouldBe("CancelRequested");
         using var replacement = Client();
-        await replacement.ConnectAsync(_uri, _timeout.Token);
+        await AuthenticateAsync(replacement, _uri);
         var push = await ReceiveAsync(replacement);
         push.Type.ShouldBe("CancelRequested");
         push.Payload.GetProperty("agentRunId").GetGuid().ShouldBe(lease.AgentRunId);
