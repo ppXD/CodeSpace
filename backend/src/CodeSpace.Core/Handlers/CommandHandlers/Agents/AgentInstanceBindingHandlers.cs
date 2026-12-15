@@ -1,0 +1,73 @@
+using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Core.Services.Agents.Instances;
+using CodeSpace.Messages.Agents;
+using CodeSpace.Messages.Commands.Agents;
+using CodeSpace.Messages.Dtos.AgentInstances;
+using MediatR;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+
+namespace CodeSpace.Core.Handlers.CommandHandlers.Agents;
+
+public sealed class RegisterAgentInstanceCommandHandler(CodeSpaceDbContext db, AgentInstanceAccess access,
+    AgentInstanceCredentials credentials, AgentInstanceGrants grants) : IRequestHandler<RegisterAgentInstanceCommand, AgentInstanceBindingResult>
+{
+    public async Task<AgentInstanceBindingResult> Handle(RegisterAgentInstanceCommand r, CancellationToken ct)
+    {
+        await access.RequireWriterAsync(ct);
+        if (string.IsNullOrWhiteSpace(r.HostAppId) || r.HostAppId.Length > 128 || string.IsNullOrWhiteSpace(r.HostAppName)
+            || r.HostAppName.Length > 128 || string.IsNullOrWhiteSpace(r.BindingKey) || r.BindingKey.Length > 512
+            || r.Model?.Length > 128 || r.Os is not ("linux" or "macos" or "windows")) throw AgentInstanceException.Invalid();
+        var driver = r.Harness switch
+        {
+            "codex-cli" => "codex",
+            "claude-code" => "claude-code",
+            _ => throw AgentInstanceException.Invalid()
+        };
+        var team = access.TeamId;
+        var owner = access.UserId;
+        var host = r.HostAppId.Trim();
+        var key = r.BindingKey.Trim();
+        Task<AgentInstance?> Existing() => db.AgentInstance.AsNoTracking().SingleOrDefaultAsync(i => i.TeamId == team
+            && i.OwnerUserId == owner && i.AgentHostType == AgentHostTypes.Client && i.HostAppId == host
+            && i.BindingKey == key && i.LifecycleStatus != "Revoked", ct);
+        if (await Existing() is { } existing) return AgentInstanceBindingResult.Existing(existing.Id, existing.LifecycleStatus);
+        var item = new AgentInstance
+        {
+            Id = Guid.NewGuid(), TeamId = team, OwnerUserId = owner, HostAppId = host, HostAppName = r.HostAppName.Trim(),
+            AgentHostType = AgentHostTypes.Client, BindingKey = key, Os = r.Os, Harness = r.Harness, DriverKey = driver,
+            Model = r.Model, AutoAcceptEnabled = r.AutoAcceptEnabled
+        };
+        db.AgentInstance.Add(item);
+        try
+        {
+            // 先争用绑定唯一键。EF 在当前命令事务中为 SaveChanges 自动创建保存点。
+            await db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateException e) when (e.InnerException is PostgresException
+            { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "ux_agent_instance_client_binding" })
+        {
+            db.Entry(item).State = EntityState.Detached;
+            var winner = await Existing() ?? throw AgentInstanceException.Conflict();
+            return AgentInstanceBindingResult.Existing(winner.Id, winner.LifecycleStatus);
+        }
+        await grants.ReplaceGrantsAsync(item, r.RepositoryIds, ct);
+        return AgentInstanceBindingResult.Issued(item.Id, item.LifecycleStatus, await credentials.IssueAsync(item, ct));
+    }
+}
+
+public sealed class RotateAgentInstanceCredentialCommandHandler(CodeSpaceDbContext db, AgentInstanceAccess access,
+    AgentInstanceCredentials credentials) : IRequestHandler<RotateAgentInstanceCredentialCommand, AgentInstanceBindingResult>
+{
+    public async Task<AgentInstanceBindingResult> Handle(RotateAgentInstanceCredentialCommand r, CancellationToken ct)
+    {
+        var item = await access.RequireOwnedAsync(r.Id, ct);
+        AgentInstanceAccess.EnsureMutable(item, r.Version);
+        if (await db.AgentRunDispatch.AnyAsync(d => d.TeamId == item.TeamId && d.AgentInstanceId == item.Id
+            && d.DispatchState != AgentDispatchStates.Settled, ct)) throw AgentInstanceException.Conflict("请等待在途任务结束后再轮换凭据。");
+        await credentials.RevokeAsync(item, ct);
+        item.Version++;
+        return AgentInstanceBindingResult.Rotated(item.Id, item.LifecycleStatus, await credentials.IssueAsync(item, ct));
+    }
+}

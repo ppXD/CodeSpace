@@ -4,7 +4,7 @@ using MediatR;
 
 namespace CodeSpace.Core.Handlers.CommandHandlers.Agents;
 
-public sealed class ReconcileAgentDispatchesCommandHandler(AgentDispatchOutboxService outbox, IAgentDispatchService dispatch)
+public sealed class ReconcileAgentDispatchesCommandHandler(AgentDispatchOutboxService outbox, AgentDispatchService dispatch)
     : IRequestHandler<ReconcileAgentDispatchesCommand, int>
 {
     public async Task<int> Handle(ReconcileAgentDispatchesCommand request, CancellationToken cancellationToken)

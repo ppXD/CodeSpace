@@ -1,0 +1,52 @@
+using CodeSpace.Core.DependencyInjection;
+using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Messages.Agents;
+using CodeSpace.Messages.Enums;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+
+namespace CodeSpace.Core.Services.Agents.Instances;
+
+public sealed class AgentInstancePresencePolicy(IConfiguration configuration) : IScopedDependency
+{
+    public TimeSpan Threshold { get; } = configuration.GetValue("AgentInstances:OfflineThreshold", AgentRunLiveness.LeaseDuration);
+
+    public static string ConnectionStatus(DateTimeOffset? lastSeenAt, DateTimeOffset now, TimeSpan threshold) =>
+        lastSeenAt == null ? "NeverConnected" : now - lastSeenAt.Value > threshold ? "Offline" : "Online";
+}
+
+public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock)
+    : IScopedDependency, IAgentInstanceAuthVerifier, IAgentInstancePresenceRecorder
+{
+    private IQueryable<TeamMembership> Writers => db.TeamMembership.Where(m => m.Team.DeletedDate == null
+        && (m.Role == TeamRole.Member || m.Role == TeamRole.Admin || m.Role == TeamRole.Owner)
+        && m.User.DeactivatedAt == null && m.User.DeletedDate == null && !m.User.IsBot);
+
+    public async Task<AuthenticatedAgentInstance?> VerifyTokenAsync(string rawToken, CancellationToken cancellationToken)
+    {
+        if (rawToken is not { Length: 67 } || !rawToken.StartsWith("ai_", StringComparison.Ordinal)) return null;
+        var digest = AgentInstanceCredentials.Digest(rawToken);
+        var now = clock.GetUtcNow();
+        return await (from c in db.AgentInstanceCredential.AsNoTracking()
+            join i in db.AgentInstance on new { c.TeamId, Id = c.AgentInstanceId } equals new { i.TeamId, i.Id }
+            join m in Writers on new { i.TeamId, i.OwnerUserId } equals new { m.TeamId, OwnerUserId = (Guid?)m.UserId }
+            where c.TokenDigest == digest && c.RevokedAt == null && c.IssuedAt <= now && c.ExpiresAt > now
+                && i.AgentHostType == AgentHostTypes.Client && i.LifecycleStatus != "Revoked"
+            select new AuthenticatedAgentInstance(i.Id, i.TeamId, m.UserId, i.AgentHostType, i.Harness, i.DriverKey,
+                i.Os!, i.Model, i.LifecycleStatus, i.AutoAcceptEnabled)).SingleOrDefaultAsync(cancellationToken);
+    }
+
+    public Task RecordHeartbeatAsync(AgentInstanceHeartbeatRecord record, CancellationToken cancellationToken) =>
+        db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO agent_instance_presence (team_id, agent_instance_id, last_seen_at)
+            SELECT team_id, id, {record.ReceivedAt.ToUniversalTime()} FROM agent_instance
+            WHERE team_id = {record.TeamId} AND id = {record.AgentInstanceId} AND lifecycle_status <> 'Revoked'
+              AND EXISTS (SELECT 1 FROM team WHERE id = {record.TeamId} AND deleted_date IS NULL)
+            FOR SHARE
+            ON CONFLICT (agent_instance_id) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
+            WHERE agent_instance_presence.team_id = EXCLUDED.team_id
+              AND agent_instance_presence.last_seen_at < EXCLUDED.last_seen_at
+            """, cancellationToken);
+
+}

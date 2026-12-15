@@ -55,10 +55,12 @@ public class AgentNodeFlowTests
         using var scope = _fixture.BeginScope();
         var db = scope.Resolve<CodeSpaceDbContext>();
         var remoteId = Guid.NewGuid();
+        var cloud = await AgentInstanceSeed.CreateAsync(_fixture, teamId, userId, AgentHostTypes.Cloud);
         db.AgentRun.Add(new AgentRun
         {
             Id = remoteId, TeamId = teamId, WorkflowRunId = runId, NodeId = "remote", Harness = "codex-cli",
-            Status = AgentRunStatus.Queued, AgentHostType = AgentHostTypes.Cloud, AgentInstanceId = Guid.NewGuid(),
+            Status = AgentRunStatus.Queued, AgentHostType = AgentHostTypes.Cloud, AgentInstanceId = cloud.Id,
+            AgentInstanceSnapshotJson = """{"schemaVersion":1,"agentHostType":"cloud","harness":"codex-cli"}""",
         });
         db.WorkflowRunWait.Add(new WorkflowRunWait
         {
@@ -90,9 +92,11 @@ public class AgentNodeFlowTests
         var agentRunId = await GetAgentRunIdAsync(runId);
         using var scope = _fixture.BeginScope();
         var db = scope.Resolve<CodeSpaceDbContext>();
+        var client = await AgentInstanceSeed.CreateAsync(_fixture, teamId, userId);
         await db.AgentRun.Where(run => run.Id == agentRunId).ExecuteUpdateAsync(update => update
             .SetProperty(run => run.AgentHostType, AgentHostTypes.Client)
-            .SetProperty(run => run.AgentInstanceId, Guid.NewGuid())
+            .SetProperty(run => run.AgentInstanceId, client.Id)
+            .SetProperty(run => run.AgentInstanceSnapshotJson, """{"schemaVersion":1,"agentHostType":"client","harness":"codex-cli"}""")
             .SetProperty(run => run.Status, status));
         await BackdateColumnAsync(agentRunId, "created_date", AgentRunLiveness.Window + TimeSpan.FromMinutes(1));
         jobs.Clear();
@@ -1501,30 +1505,7 @@ public class AgentNodeFlowTests
         return definition with { Nodes = nodes };
     }
 
-    private async Task<Guid> SeedRepositoryAsync(Guid teamId)
-    {
-        using var scope = _fixture.BeginScope();
-        var db = scope.Resolve<CodeSpaceDbContext>();
-        var suffix = Guid.NewGuid().ToString("N")[..8];
-
-        var instance = new ProviderInstance
-        {
-            Id = Guid.NewGuid(), TeamId = teamId, Provider = ProviderKind.GitLab, DisplayName = "instance",
-            BaseUrl = $"https://git-{suffix}.local", OauthClientId = "client", OauthClientSecretEnc = "enc",
-        };
-        var repo = new Repository
-        {
-            Id = Guid.NewGuid(), TeamId = teamId, ProviderInstanceId = instance.Id,
-            ExternalId = $"ext-{suffix}", NamespacePath = "acme", Name = $"repo-{suffix}", FullPath = $"acme/repo-{suffix}",
-            DefaultBranch = "main", Visibility = RepositoryVisibility.Private, WebUrl = $"https://git.local/acme/repo-{suffix}", Status = RepositoryStatus.Active,
-        };
-
-        db.ProviderInstance.Add(instance);
-        db.Repository.Add(repo);
-        await db.SaveChangesAsync();
-
-        return repo.Id;
-    }
+    private Task<Guid> SeedRepositoryAsync(Guid teamId) => AgentInstanceSeed.CreateRepositoryAsync(_fixture, teamId);
 
     // manual → agent.run(Retry{maxAttempts, 0s}) → terminal — the respawn tests' definition (0s backoff so tests never sleep).
     private static WorkflowDefinition RetryingAgentNodeDefinition(int maxAttempts)

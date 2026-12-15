@@ -1,4 +1,6 @@
 import { Outlet, createFileRoute } from "@tanstack/react-router";
+import { AgentTabMemory } from "@/components/agents/instances/AgentSectionTabs";
+import "@/components/agents/instances/instances.css";
 
 /**
  * Pass-through layout for `/teams/{slug}/agents/*` — the Agents library (reusable personas).
@@ -6,5 +8,8 @@ import { Outlet, createFileRoute } from "@tanstack/react-router";
  * child, so the index (and later detail) children need an Outlet here to render.
  */
 export const Route = createFileRoute("/_app/teams/$teamSlug/agents")({
-  component: () => <Outlet />,
+  component: function AgentLayout() {
+    const { teamSlug } = Route.useParams();
+    return <AgentTabMemory key={teamSlug}><Outlet /></AgentTabMemory>;
+  },
 });

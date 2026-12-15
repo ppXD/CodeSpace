@@ -310,7 +310,9 @@ public class CodeSpaceModule : Autofac.Module
         foreach (var type in typeof(IDependency).Assembly.GetTypes()
                      .Where(t => t.IsClass && !t.IsAbstract && typeof(IDependency).IsAssignableFrom(t)))
         {
-            if (typeof(IScopedDependency).IsAssignableFrom(type))
+            if (type == typeof(AgentInstancePorts))
+                builder.RegisterType(type).AsSelf().AsImplementedInterfaces().InstancePerLifetimeScope().PreserveExistingDefaults();
+            else if (typeof(IScopedDependency).IsAssignableFrom(type))
                 builder.RegisterType(type).AsSelf().AsImplementedInterfaces().InstancePerLifetimeScope();
             else if (typeof(ISingletonDependency).IsAssignableFrom(type))
                 builder.RegisterType(type).AsSelf().AsImplementedInterfaces().SingleInstance();

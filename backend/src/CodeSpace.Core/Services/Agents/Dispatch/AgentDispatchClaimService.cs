@@ -37,20 +37,21 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         var eligibility = await scope.Resolve<IAgentInstanceEligibilityReader>().CheckAsync(
             new(instance, command.ExecutionRequestId, command.Mode), cancellationToken);
         if (eligibility.Error != null || eligibility.Assignment is not { } assignment)
-            return new(eligibility.Error ?? "Ineligible");
+            return await ReplayAsync(db, instance, command, cancellationToken) ?? new(eligibility.Error ?? "Ineligible");
         if (assignment.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
 
         var task = assignment.Task with { Harness = instance.Harness, AgentHostType = instance.AgentHostType };
-        var (run, rejection) = await CreateRunAsync(scope, task, instance.TeamId, cancellationToken);
+        var target = new AgentRunInstanceTarget(instance.AgentInstanceId, instance.OwnerUserId);
+        var (run, rejection) = await CreateRunAsync(scope, task, instance.TeamId, cancellationToken, target);
         if (run == null) return new(rejection);
-        run.AgentInstanceId = instance.AgentInstanceId;
-        var now = await NowAsync(db, cancellationToken);
         var dispatch = CreateDispatch(run, command.ExecutionRequestId, assignment, Fingerprint(command));
+        db.AgentRunDispatch.Add(dispatch);
+        var now = await NowAsync(db, cancellationToken);
+        if (dispatch.DispatchDeadlineAt <= now) return new("Stale");
         dispatch.ClaimRequestId = command.ClaimRequestId;
         dispatch.LeaseId = Guid.NewGuid();
         dispatch.LeaseGeneration = 1;
         dispatch.LeaseExpiresAt = now + AgentRunLiveness.LeaseDuration;
-        db.AgentRunDispatch.Add(dispatch);
         await new LockedRun(scope, db, dispatch, run, now).AppendAsync(Events.Claimed, cancellationToken);
         try
         {
@@ -106,14 +107,16 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
     }
 
     private static async Task<(AgentRun? Run, string? Error)> CreateRunAsync(ILifetimeScope scope, AgentTask task,
-        Guid teamId, CancellationToken cancellationToken)
+        Guid teamId, CancellationToken cancellationToken, AgentRunInstanceTarget? target = null)
     {
         try
         {
-            var run = await scope.Resolve<IAgentRunService>().CreateAsync(task, teamId, null, null, cancellationToken: cancellationToken);
+            var run = target == null
+                ? await scope.Resolve<IAgentRunService>().CreateAsync(task, teamId, null, null, cancellationToken: cancellationToken)
+                : await scope.Resolve<IExternalAgentRunService>().CreateExternalAsync(task, teamId, target, cancellationToken);
             return (run, null);
         }
-        catch (AgentAuthorityDeniedException)
+        catch (Exception error) when (error is AgentAuthorityDeniedException or AgentInstanceUnavailableException)
         {
             return (null, "Ineligible");
         }

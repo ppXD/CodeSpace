@@ -31,6 +31,14 @@ public sealed class GlobalExceptionFilter : IExceptionFilter
 
     public void OnException(ExceptionContext context)
     {
+        // 仅在请求已断开时将取消记为 499，内部超时仍走原有错误分类。
+        if (context.Exception is OperationCanceledException && context.HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            context.Result = new StatusCodeResult(StatusCodes.Status499ClientClosedRequest);
+            context.ExceptionHandled = true;
+            return;
+        }
+
         var failure = FailureClassifier.Classify(context.Exception);
 
         LogIfNobodyElseDid(context, failure);

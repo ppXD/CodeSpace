@@ -1,4 +1,3 @@
-using System.Net.Http.Headers;
 using System.Net.WebSockets;
 using System.Text.Json;
 using CodeSpace.Core.Persistence.Db;
@@ -39,16 +38,41 @@ public sealed class AgentInstanceWsMiddleware
         return await verifier.VerifyTokenAsync(token, cancellationToken);
     }
 
+    // 连接升级不代表认证成功。仅允许一条有大小和时间上限的认证消息。
+    private async Task<(AuthenticatedAgentInstance Instance, string Token, string RequestId)?> AuthenticateAsync(
+        WebSocket socket, CancellationToken aborted)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(aborted);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        var ct = timeout.Token;
+        var buffer = new byte[4096];
+        try
+        {
+            var count = 0;
+            while (true)
+            {
+                var part = await socket.ReceiveAsync(buffer.AsMemory(count), ct);
+                if (part.MessageType != WebSocketMessageType.Text) return null;
+                count += part.Count;
+                if (part.EndOfMessage) break;
+                if (count == buffer.Length) return null;
+            }
+            var frame = JsonSerializer.Deserialize<WsEnvelope>(buffer.AsSpan(0, count), WsEnvelope.JsonOptions);
+            if (frame is not { Type: "Authenticate", ProtocolVersion: 1, Payload.ValueKind: JsonValueKind.Object }
+                || string.IsNullOrWhiteSpace(frame.RequestId) || frame.RequestId.Length > 128
+                || !frame.Payload.TryGetProperty("token", out var value) || value.ValueKind != JsonValueKind.String
+                || value.GetString() is not { Length: > 0 } token || string.IsNullOrWhiteSpace(token)
+                || await VerifyAsync(token, ct) is not { CanMaintainLease: true } instance) return null;
+            return (instance, token, frame.RequestId);
+        }
+        catch (JsonException) { return null; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
+        catch (WebSocketException) { return null; }
+        finally { Array.Clear(buffer); }
+    }
+
     public async Task InvokeAsync(HttpContext context)
     {
-        if (!AuthenticationHeaderValue.TryParse(context.Request.Headers.Authorization, out var header)
-            || !string.Equals(header.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase)
-            || string.IsNullOrWhiteSpace(header.Parameter)
-            || await VerifyAsync(header.Parameter, context.RequestAborted) is not { CanMaintainLease: true } instance)
-        {
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            return;
-        }
         if (!context.WebSockets.IsWebSocketRequest)
         {
             context.Response.StatusCode = StatusCodes.Status400BadRequest;
@@ -56,6 +80,19 @@ public sealed class AgentInstanceWsMiddleware
         }
 
         using var socket = await context.WebSockets.AcceptWebSocketAsync();
+        var authenticated = await AuthenticateAsync(socket, context.RequestAborted);
+        if (authenticated == null)
+        {
+            if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                using var close = new CancellationTokenSource(DrainTimeout);
+                try { await socket.CloseOutputAsync(WebSocketCloseStatus.PolicyViolation, "Authentication required", close.Token); }
+                catch (OperationCanceledException) when (close.IsCancellationRequested) { socket.Abort(); }
+                catch (WebSocketException) { }
+            }
+            return;
+        }
+        var (instance, token, requestId) = authenticated.Value;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
         var stopped = lifetime.Token;
         var gate = new SemaphoreSlim(1, 1);
@@ -106,6 +143,8 @@ public sealed class AgentInstanceWsMiddleware
                 if (draining == null) socket.Abort();
         }
 
+        var ack = WsEnvelope.Create("AuthenticateAck", requestId, new { error = (string?)null });
+        var acknowledging = SendAsync(ack, stopped);
         var registration = _registry.Register(instance.AgentInstanceId, SendAsync, Disconnect);
 
         async Task CloseOutputSafeAsync(WebSocketCloseStatus? status)
@@ -145,6 +184,7 @@ public sealed class AgentInstanceWsMiddleware
         WebSocketCloseStatus? closeStatus = null;
         try
         {
+            await acknowledging;
             await using (var scope = _scopes.CreateAsyncScope())
             {
                 var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
@@ -189,7 +229,7 @@ public sealed class AgentInstanceWsMiddleware
                     || string.IsNullOrWhiteSpace(frame.RequestId) || string.IsNullOrWhiteSpace(frame.Type)) throw new JsonException();
                 await using var message = _scopes.CreateAsyncScope();
                 var services = message.ServiceProvider;
-                var verified = await services.GetRequiredService<IAgentInstanceAuthVerifier>().VerifyTokenAsync(header.Parameter, stopped);
+                var verified = await services.GetRequiredService<IAgentInstanceAuthVerifier>().VerifyTokenAsync(token, stopped);
                 if (verified is not { CanMaintainLease: true } || verified.AgentInstanceId != instance.AgentInstanceId
                     || verified.TeamId != instance.TeamId || verified.OwnerUserId != instance.OwnerUserId)
                 {

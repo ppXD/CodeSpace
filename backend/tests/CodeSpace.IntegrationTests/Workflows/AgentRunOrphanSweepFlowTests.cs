@@ -40,14 +40,17 @@ public class AgentRunOrphanSweepFlowTests
     [InlineData(AgentRunStatus.Queued, true)]
     public async Task Host_isolation_leaves_remote_children_of_terminal_parents_untouched(AgentRunStatus status, bool pendingWait)
     {
-        var (teamId, _) = await WorkflowsTestSeed.SeedTeamAsync(_fixture);
+        var (teamId, userId) = await WorkflowsTestSeed.SeedTeamAsync(_fixture);
         var parentId = await SeedWorkflowRunAsync(teamId, WorkflowRunStatus.Cancelled);
         var runId = await SeedQueuedAgentRunAsync(teamId, parentId);
         if (pendingWait) await SeedPendingAgentRunWaitAsync(parentId, runId);
+        var cloud = await AgentInstanceSeed.CreateAsync(_fixture, teamId, userId, AgentHostTypes.Cloud);
         using var scope = _fixture.BeginScope();
         var db = scope.Resolve<CodeSpaceDbContext>();
         await db.AgentRun.Where(run => run.Id == runId).ExecuteUpdateAsync(update => update
             .SetProperty(run => run.AgentHostType, AgentHostTypes.Cloud)
+            .SetProperty(run => run.AgentInstanceId, cloud.Id)
+            .SetProperty(run => run.AgentInstanceSnapshotJson, """{"schemaVersion":1,"agentHostType":"cloud","harness":"codex-cli"}""")
             .SetProperty(run => run.Status, status));
 
         await scope.Resolve<IAgentRunReconcilerService>().ReconcileAsync(CancellationToken.None);

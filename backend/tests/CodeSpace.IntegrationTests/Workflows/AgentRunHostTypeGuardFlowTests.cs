@@ -2,6 +2,7 @@ using System.Text.Json;
 using Autofac;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Services.Agents;
+using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.IntegrationTests.Infrastructure;
 using CodeSpace.IntegrationTests.Workflows.Infrastructure;
 using CodeSpace.Messages.Agents;
@@ -66,10 +67,10 @@ public sealed class AgentRunHostTypeGuardFlowTests(PostgresFixture fixture)
         var db = scope.Resolve<CodeSpaceDbContext>();
         var stale = DateTimeOffset.UtcNow - AgentRunLiveness.Window - TimeSpan.FromMinutes(1);
         var task = new AgentTask { Goal = "host isolation", Harness = "codex-cli", AgentHostType = AgentHostTypes.Client };
-        var run = await scope.Resolve<IAgentRunService>().CreateAsync(task, teamId, null, null);
+        var target = await AgentInstanceSeed.CreateAsync(fixture, teamId, userId);
+        var run = await scope.Resolve<IExternalAgentRunService>().CreateExternalAsync(task, teamId, new(target.Id, userId));
         DateTimeOffset? lease = status == AgentRunStatus.Running ? stale : null;
         await db.AgentRun.Where(item => item.Id == run.Id).ExecuteUpdateAsync(update => update
-            .SetProperty(item => item.AgentInstanceId, Guid.NewGuid())
             .SetProperty(item => item.Status, status)
             .SetProperty(item => item.CreatedDate, stale)
             .SetProperty(item => item.LeaseExpiresAt, lease));
@@ -115,14 +116,28 @@ public sealed class AgentRunHostTypeGuardFlowTests(PostgresFixture fixture)
         var (teamId, userId) = await WorkflowsTestSeed.SeedTeamAsync(fixture);
         using var scope = fixture.BeginScopeAs(userId, teamId);
         var task = new AgentTask { Goal = "host selection", Harness = "codex-cli", AgentHostType = host };
-        var created = await scope.Resolve<IAgentRunService>().CreateAsync(task, teamId, null, null);
-        var stored = await scope.Resolve<CodeSpaceDbContext>().AgentRun.AsNoTracking().SingleAsync(run => run.Id == created.Id);
-        stored.AgentHostType.ShouldBe(expected);
-        stored.AgentInstanceId.ShouldBeNull();
+        var runs = scope.Resolve<IAgentRunService>();
+        var db = scope.Resolve<CodeSpaceDbContext>();
         if (host is null)
         {
+            var created = await runs.CreateAsync(task, teamId, null, null);
+            var stored = await db.AgentRun.AsNoTracking().SingleAsync(run => run.Id == created.Id);
+            stored.AgentHostType.ShouldBe(expected);
+            stored.AgentInstanceId.ShouldBeNull();
+            stored.AgentInstanceSnapshotJson.ShouldBeNull();
             using var json = JsonDocument.Parse(stored.TaskJson);
             json.RootElement.TryGetProperty("agentHostType", out _).ShouldBeFalse();
+            return;
         }
+
+        await Should.ThrowAsync<ArgumentException>(() => runs.CreateAsync(task, teamId, null, null));
+        (await db.AgentRun.AnyAsync(r => r.TeamId == teamId)).ShouldBeFalse();
+        var target = await AgentInstanceSeed.CreateAsync(fixture, teamId, userId, expected);
+        var external = await scope.Resolve<IExternalAgentRunService>().CreateExternalAsync(task, teamId,
+            new(target.Id, target.OwnerUserId));
+        var saved = await db.AgentRun.AsNoTracking().SingleAsync(r => r.Id == external.Id);
+        saved.AgentHostType.ShouldBe(expected);
+        saved.AgentInstanceId.ShouldBe(target.Id);
+        saved.AgentInstanceSnapshotJson.ShouldNotBeNull();
     }
 }

@@ -27,8 +27,11 @@ internal sealed class DispatchFixture : IAgentInstanceEligibilityReader
     public static async Task<DispatchFixture> CreateAsync(PostgresFixture fixture)
     {
         var (team, user) = await WorkflowsTestSeed.SeedTeamAsync(fixture);
-        return new DispatchFixture { Instance = new(Guid.NewGuid(), team, user, "client", "codex-cli", "codex", "linux", null, "Active", true) };
+        return new DispatchFixture { Instance = await AgentInstanceSeed.ClientAsync(fixture, team, user) };
     }
+
+    public Task<AuthenticatedAgentInstance> AnotherClientAsync(PostgresFixture fixture) =>
+        AgentInstanceSeed.ClientAsync(fixture, Instance.TeamId, Instance.OwnerUserId);
 
     public ILifetimeScope Open(PostgresFixture fixture) => fixture.BeginScope(builder =>
         builder.RegisterInstance(this).As<IAgentInstanceEligibilityReader>());
@@ -306,8 +309,9 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
         var seed = await DispatchFixture.CreateAsync(fixture);
         using var first = seed.Open(fixture);
         using var second = seed.Open(fixture);
+        var other = await seed.AnotherClientAsync(fixture);
         var results = await Task.WhenAll(first.Resolve<IAgentDispatchService>().ClaimAsync(seed.Instance, seed.Claim),
-            second.Resolve<IAgentDispatchService>().ClaimAsync(seed.Instance with { AgentInstanceId = Guid.NewGuid() },
+            second.Resolve<IAgentDispatchService>().ClaimAsync(other,
                 seed.Claim with { ClaimRequestId = Guid.NewGuid() }));
         results.Count(result => result.Lease != null).ShouldBe(1);
         results.Single(result => result.Lease == null).Error.ShouldBe("AlreadyClaimed");
