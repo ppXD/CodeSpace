@@ -205,6 +205,8 @@ public sealed class AgentRunCancelledAgentSweepFlowTests : IDisposable
 
         using var scope = _fixture.BeginScope();
         var db = scope.Resolve<CodeSpaceDbContext>();
+        var instance = hostType == AgentHostTypes.BuiltIn ? null : await AgentInstanceSeed.CreateAsync(_fixture, teamId,
+            await db.TeamMembership.AsNoTracking().Where(m => m.TeamId == teamId).Select(m => m.UserId).FirstAsync(), hostType);
 
         for (var i = 0; i < count; i++)
         {
@@ -215,6 +217,9 @@ public sealed class AgentRunCancelledAgentSweepFlowTests : IDisposable
             {
                 Id = runId, TeamId = teamId, Harness = "codex-cli", Status = status, FenceEpoch = 2, OwnerId = Guid.NewGuid(),
                 AgentHostType = hostType,
+                AgentInstanceId = instance?.Id,
+                AgentInstanceSnapshotJson = instance == null ? null
+                    : """{"schemaVersion":1,"agentHostType":"client","harness":"codex-cli"}""",
                 StartedAt = (status == AgentRunStatus.Running ? now : now - cancelledAgo) - TimeSpan.FromMinutes(1), HeartbeatAt = now, LeaseExpiresAt = now + AgentRunLiveness.LeaseDuration,
                 CompletedAt = status == AgentRunStatus.Running ? null : now - cancelledAgo, Error = status == AgentRunStatus.Cancelled ? "operator cancel" : null,
                 RunnerHandleJson = handle is null ? null : JsonSerializer.Serialize(handle, AgentJson.Options),
