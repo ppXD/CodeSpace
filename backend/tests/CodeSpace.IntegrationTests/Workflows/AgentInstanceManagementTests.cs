@@ -130,7 +130,7 @@ public sealed class AgentInstanceManagementTests(PostgresFixture fixture)
         var auth = scope.Resolve<IAgentInstanceAuthVerifier>();
         var presence = scope.Resolve<IAgentInstancePresenceRecorder>();
         var device = (await auth.VerifyTokenAsync(binding.RawToken!, default)).ShouldNotBeNull();
-        var seen = DateTimeOffset.UtcNow;
+        var seen = DateTimeOffset.UnixEpoch;
         await presence.RecordHeartbeatAsync(new(t.Id, binding.InstanceId, seen), default);
         await db.Team.Where(x => x.Id == t.Id).ExecuteUpdateAsync(s => s.SetProperty(x => x.DeletedDate, DateTimeOffset.UtcNow));
         (await auth.VerifyTokenAsync(binding.RawToken!, default)).ShouldBeNull();
