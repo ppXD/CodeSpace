@@ -81,7 +81,7 @@ public sealed class AgentInstanceProjection(CodeSpaceDbContext db, AgentInstance
             ConnectionStatus = x.Connection, AcceptanceStatus = x.Acceptance, LastSeenAt = x.Seen, Version = x.Item.Version,
             Labels = visible.Contains(x.Item.Id) ? labels![x.Item.Id].ToArray() : null,
             RepositoryIds = visible.Contains(x.Item.Id) ? grants![x.Item.Id].ToArray() : null,
-            AllowedActions = access.GetAllowedActions(x.Item, role, x.HasUnsettledDispatch, x.Connection == "Online")
+            AllowedActions = access.GetAllowedActions(x.Item, role, x.HasUnsettledDispatch)
         }).ToArray();
         return new(results, page.Count > rows.Length ? InstanceCursor.Format(rows[^1].Item.CreatedDate, rows[^1].Item.Id) : null);
     }

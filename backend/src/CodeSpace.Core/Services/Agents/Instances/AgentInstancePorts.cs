@@ -16,16 +16,8 @@ public sealed class AgentInstancePresencePolicy(IConfiguration configuration) : 
         lastSeenAt == null ? "NeverConnected" : now - lastSeenAt.Value > threshold ? "Offline" : "Online";
 }
 
-public sealed record AgentInstanceAssignment(Guid TargetId, Guid OwnerId, Guid RepositoryId,
-    IReadOnlyList<string> Labels, DispatchAssignment Assignment, Guid? QueuedRunId = null);
-
-public interface IAgentInstanceAssignmentReader
-{
-    Task<AgentInstanceAssignment?> ReadAsync(Guid teamId, Guid executionRequestId, CancellationToken ct);
-}
-
-public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock, IAgentInstanceAssignmentReader reader)
-    : IScopedDependency, IAgentInstanceAuthVerifier, IAgentInstanceEligibilityReader, IAgentInstancePresenceRecorder
+public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock)
+    : IScopedDependency, IAgentInstanceAuthVerifier, IAgentInstancePresenceRecorder
 {
     private IQueryable<TeamMembership> Writers => db.TeamMembership.Where(m => m.Team.DeletedDate == null
         && (m.Role == TeamRole.Member || m.Role == TeamRole.Admin || m.Role == TeamRole.Owner)
@@ -57,28 +49,4 @@ public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock
               AND agent_instance_presence.last_seen_at < EXCLUDED.last_seen_at
             """, cancellationToken);
 
-    public async Task<AgentInstanceEligibilityResult> CheckAsync(AgentInstanceEligibilityQuery query, CancellationToken cancellationToken)
-    {
-        var a = query.Instance;
-        var deny = new AgentInstanceEligibilityResult(null, "Ineligible");
-        if (!a.CanClaim || query.Mode is not (AgentClaimModes.Auto or AgentClaimModes.Manual)) return deny;
-        var item = await AgentInstanceAccess.LockAsync(db, a.TeamId, a.AgentInstanceId, cancellationToken);
-        if (item == null || item.OwnerUserId != a.OwnerUserId || item.LifecycleStatus != "Active"
-            || item.Harness != a.Harness || item.AgentHostType != a.AgentHostType || item.DriverKey != a.DriverKey
-            || (query.Mode == AgentClaimModes.Auto && !item.AutoAcceptEnabled)
-            || !await Writers.AnyAsync(m => m.TeamId == a.TeamId && m.UserId == a.OwnerUserId, cancellationToken)) return deny;
-        var source = await reader.ReadAsync(a.TeamId, query.ExecutionRequestId, cancellationToken);
-        if (source == null || source.TargetId != item.Id || source.OwnerId != a.OwnerUserId
-            || source.Assignment.Task.RepositoryId != source.RepositoryId || source.Assignment.DispatchDeadlineAt <= clock.GetUtcNow()
-            || !await db.AgentInstanceRepositoryGrant.AnyAsync(g => g.TeamId == a.TeamId && g.AgentInstanceId == item.Id
-                && g.RepositoryId == source.RepositoryId && g.RevokedAt == null && db.Repository.Any(r => r.Id == g.RepositoryId
-                    && r.TeamId == g.TeamId && r.DeletedDate == null && r.Status == RepositoryStatus.Active), cancellationToken)) return deny;
-        if (source.Labels.Count != 0)
-        {
-            var labels = await db.AgentInstanceLabel.Where(l => l.TeamId == a.TeamId && l.AgentInstanceId == item.Id)
-                .Select(l => l.LabelKey).ToListAsync(cancellationToken);
-            if (source.Labels.Except(labels, StringComparer.Ordinal).Any()) return deny;
-        }
-        return new(source.Assignment) { QueuedRunId = source.QueuedRunId };
-    }
 }

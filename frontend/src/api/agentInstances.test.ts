@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { agentInstancesApi as api, type AgentInstanceDto } from "./agentInstances";
-import { ApiError } from "./request";
 
 const device: AgentInstanceDto = {
   id: "11111111-1111-4111-8111-111111111111",
@@ -95,28 +94,7 @@ describe("agentInstancesApi", () => {
     expect(request().url.searchParams.get("cursor")).toBe("a+b");
   });
 
-  it("网页客户端只提供查询和试运行", () => {
-    expect(Object.keys(api).sort()).toEqual(["getInstance", "getInstanceRuns", "listInstances", "submitTrial"]);
-  });
-
-  it("试运行冲突保留错误且不自动重试", async () => {
-    const error = { code: "agent_instance_state_conflict", message: "设备状态已更新" };
-    respond(error, 409);
-    const result = api.submitTrial(device.id, { repositoryId: "repo", requestId: "request" });
-    await expect(result).rejects.toBeInstanceOf(ApiError);
-    await expect(result).rejects.toMatchObject({ status: 409, ...error });
-    expect(fetchMock).toHaveBeenCalledOnce();
-  });
-
-  it("试运行重试沿用请求标识，通知不代表启动", async () => {
-    const input = { repositoryId: "repo", requestId: "same-request", ownerUserId: "other" };
-    const result = { executionRequestId: "execution", agentRunId: "run", dispatchState: "Queued", notified: true };
-    for (const index of [0, 1]) {
-      respond(result, 202);
-      expect(await api.submitTrial(device.id, input)).toEqual(result);
-      expect(request(index).url.pathname).toBe(`${root}/${device.id}/trials`);
-      expect(request(index).method).toBe("POST");
-      expect(request(index).body).toEqual({ repositoryId: "repo", requestId: "same-request" });
-    }
+  it("网页客户端只提供查询", () => {
+    expect(Object.keys(api).sort()).toEqual(["getInstance", "getInstanceRuns", "listInstances"]);
   });
 });

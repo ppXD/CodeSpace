@@ -89,7 +89,7 @@ public sealed class AgentInstanceContractTests
     {
         var now = DateTimeOffset.UtcNow;
         var run = new AgentInstanceRunDto(Guid.NewGuid(), now, "原名称", AgentHostTypes.Client,
-            "metis-work", AgentRunStatus.Succeeded, AgentDispatchStates.Settled, AgentDispatchSourceKinds.Trial,
+            "metis-work", AgentRunStatus.Succeeded, AgentDispatchStates.Settled, AgentDispatchSourceKinds.BoardCard,
             [new AgentInstanceRunEventDto(1, AgentDispatchEventKinds.Delivered, now)]);
         var page = JsonSerializer.SerializeToElement(new AgentInstancePage<AgentInstanceRunDto>([run], null), Web);
         page.GetProperty("nextCursor").ValueKind.ShouldBe(JsonValueKind.Null);
@@ -97,20 +97,8 @@ public sealed class AgentInstanceContractTests
         OnlyFields(row, "agentRunId", "createdAt", "displayName", "agentHostType", "harness", "status",
             "dispatchState", "sourceKind", "events");
         row.GetProperty("status").GetString().ShouldBe("Succeeded");
-        row.GetProperty("sourceKind").GetString().ShouldBe("Trial");
+        row.GetProperty("sourceKind").GetString().ShouldBe("BoardCard");
         OnlyFields(row.GetProperty("events")[0], "eventSeq", "eventKind", "createdAt");
-    }
-
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void Trial_notification_is_not_a_start_receipt(bool notified)
-    {
-        var trial = new AgentInstanceTrialResult(Guid.NewGuid(), Guid.NewGuid(), AgentDispatchStates.Queued, notified);
-        var json = JsonSerializer.SerializeToElement(trial, Web);
-        OnlyFields(json, "executionRequestId", "agentRunId", "dispatchState", "notified");
-        json.GetProperty("dispatchState").GetString().ShouldBe("Queued");
-        json.GetProperty("notified").GetBoolean().ShouldBe(notified);
     }
 
     [Fact]
@@ -127,7 +115,6 @@ public sealed class AgentInstanceContractTests
     [InlineData("forbidden", FailureKind.Forbidden)]
     [InlineData("not_found", FailureKind.NotFound)]
     [InlineData("agent_instance_version_conflict", FailureKind.Conflict)]
-    [InlineData("agent_instance_idempotency_conflict", FailureKind.Conflict)]
     [InlineData("agent_instance_state_conflict", FailureKind.Conflict)]
     public void Management_errors_use_the_global_failure_classification(string code, FailureKind expected) =>
         AgentInstanceErrorCodes.KindFor(code).ShouldBe(expected);

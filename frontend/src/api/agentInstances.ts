@@ -1,7 +1,7 @@
 import type { AgentRunStatus } from "./agents";
 import { fetchJson } from "./request";
 
-export type AgentInstanceAction = "pause" | "resume" | "revoke" | "labels" | "repository-grants" | "settings" | "rotate" | "trial";
+export type AgentInstanceAction = "pause" | "resume" | "revoke" | "labels" | "repository-grants" | "settings" | "rotate";
 export type AgentDispatchState = "Queued" | "Leased" | "StartGranted" | "Started" | "Uncertain" | "Settled";
 
 export interface AgentInstanceDto {
@@ -57,13 +57,6 @@ export interface AgentInstanceRunDto {
   events: AgentInstanceRunEventDto[];
 }
 
-export interface AgentInstanceTrialResult {
-  executionRequestId: string;
-  agentRunId: string;
-  dispatchState: AgentDispatchState;
-  notified: boolean;
-}
-
 const root = "/api/agent-instances";
 const instancePath = (id: string) => `${root}/${encodeURIComponent(id)}`;
 
@@ -85,9 +78,4 @@ export const agentInstancesApi = {
 
   getInstanceRuns: (id: string, cursor?: string | null, signal?: AbortSignal) =>
     fetchJson<AgentInstancePage<AgentInstanceRunDto>>(`${instancePath(id)}/runs${queryString({ cursor })}`, { signal }),
-
-  submitTrial: (id: string, { repositoryId, requestId }: { repositoryId: string; requestId: string }) =>
-    fetchJson<AgentInstanceTrialResult>(`${instancePath(id)}/trials`, {
-      method: "POST", body: JSON.stringify({ repositoryId, requestId }),
-    }),
 };

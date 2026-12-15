@@ -13,10 +13,7 @@ public sealed record AuthenticatedAgentInstance(Guid AgentInstanceId, Guid TeamI
 public sealed record AgentInstanceEligibilityQuery(AuthenticatedAgentInstance Instance, Guid ExecutionRequestId, string Mode);
 public sealed record DispatchAssignment(string SourceKind, Guid SourceId, Guid? BoardId, long? AssignmentRevision,
     AgentTask Task, DateTimeOffset DispatchDeadlineAt, Guid? RetryOfAgentRunId = null);
-public sealed record AgentInstanceEligibilityResult(DispatchAssignment? Assignment, string? Error = null)
-{
-    public Guid? QueuedRunId { get; init; }
-}
+public sealed record AgentInstanceEligibilityResult(DispatchAssignment? Assignment, string? Error = null);
 public sealed record AgentInstanceHeartbeatRecord(Guid TeamId, Guid AgentInstanceId, DateTimeOffset ReceivedAt);
 
 public interface IAgentInstanceAuthVerifier

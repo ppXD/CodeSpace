@@ -12,7 +12,7 @@ const device: AgentInstanceDto = {
   id: "device-one", displayName: "成员·插件", deviceLabel: "工作机", agentHostType: "client", os: "macos",
   harness: "codex-cli", model: null, lifecycleStatus: "Active", pauseReason: null, autoAcceptEnabled: false,
   lastSeenAt: null, connectionStatus: "NeverConnected", acceptanceStatus: "Manual", labels: ["web", "ui"],
-  repositoryIds: ["repo"], allowedActions: ["labels", "repository-grants", "settings", "pause", "revoke", "trial"], version: 7,
+  repositoryIds: ["repo"], allowedActions: ["labels", "repository-grants", "settings", "pause", "revoke"], version: 7,
 };
 const root = "/teams/acme/agents/instances";
 const page = { items: [device], nextCursor: null };
@@ -78,61 +78,12 @@ it("即使服务返回完整操作权限，网页也只展示配置", async () =
   expect(screen.queryByRole("button", { name: /Pause|Resume|Revoke|Remove label|Add label|Save|Clear/ })).toBeNull();
 });
 
-it("无权查看授权时不查询仓库，也不展示试运行", async () => {
+it("无权查看授权时不查询仓库", async () => {
   setup();
   vi.spyOn(api, "getInstance").mockResolvedValue({ ...device, repositoryIds: undefined, labels: undefined, allowedActions: [] });
   await renderRoute(`${root}/device-one`);
   expect(await screen.findByText("You do not have permission to view allowed repositories.")).toBeVisible();
   expect(screen.getByText("You do not have permission to view labels.")).toBeVisible();
-  expect(screen.queryByRole("button", { name: "Trial run" })).toBeNull();
-});
-
-it("试运行冲突后刷新权限，不重放写请求", async () => {
-  setup();
-  const submit = vi.spyOn(api, "submitTrial").mockRejectedValue(new ApiError(409, "agent_instance_state_conflict", "conflict"));
-  vi.spyOn(api, "getInstance").mockResolvedValueOnce({ ...device, connectionStatus: "Online" }).mockResolvedValue({ ...device, allowedActions: [] });
-  await renderRoute(`${root}/device-one`);
-  const button = await screen.findByRole("button", { name: "Trial run" });
-  await waitFor(() => expect(button).toBeEnabled());
-  fireEvent.click(button);
-  await waitFor(() => expect(screen.queryByRole("button", { name: "Trial run" })).toBeNull());
-  expect(submit).toHaveBeenCalledOnce();
-});
-
-it("连续点击各自派发新任务，受理不等于已经启动", async () => {
-  setup();
-  vi.spyOn(api, "getInstance").mockResolvedValue({ ...device, connectionStatus: "Online" });
-  const submit = vi.spyOn(api, "submitTrial").mockResolvedValue({ executionRequestId: "e", agentRunId: "r", dispatchState: "Queued", notified: false });
-  await renderRoute(`${root}/device-one`);
-  const button = await screen.findByRole("button", { name: "Trial run" });
-  await waitFor(() => expect(button).toBeEnabled());
-  fireEvent.click(button);
-  fireEvent.click(button);
-  await screen.findByText(/Trial run accepted.*Notification not delivered/);
-  expect(submit).toHaveBeenCalledTimes(2);
-  expect(submit.mock.calls[0][1].requestId).not.toBe(submit.mock.calls[1][1].requestId);
-  expect(button).toBeEnabled();
-  expect(screen.queryByText("Started")).toBeNull();
-});
-
-it("网络中断后再次点击也使用新的请求标识", async () => {
-  setup();
-  vi.spyOn(api, "getInstance").mockResolvedValue({ ...device, connectionStatus: "Online" });
-  const submit = vi.spyOn(api, "submitTrial").mockRejectedValueOnce(new Error("网络中断"))
-    .mockResolvedValue({ executionRequestId: "e", agentRunId: "trial", dispatchState: "Queued", notified: true });
-  vi.spyOn(api, "getInstanceRuns").mockResolvedValueOnce({ items: [], nextCursor: null }).mockResolvedValue({ items: [{
-    agentRunId: "trial", displayName: "设备", createdAt: "2026-12-14T00:00:00Z", status: "Succeeded", agentHostType: "client",
-    harness: "codex-cli", dispatchState: "Settled", sourceKind: "Trial", events: [],
-  }], nextCursor: null });
-  await renderRoute(`${root}/device-one`);
-  const button = await screen.findByRole("button", { name: "Trial run" });
-  await waitFor(() => expect(button).toBeEnabled());
-  fireEvent.click(button);
-  await screen.findByRole("alert");
-  fireEvent.click(button);
-  await screen.findByText("Trial run · Settled");
-  expect(submit.mock.calls[0][1].requestId).not.toBe(submit.mock.calls[1][1].requestId);
-  expect(button).toBeEnabled();
 });
 
 it.each([403, 404])("详情返回 %i 后移除旧数据", async status => {

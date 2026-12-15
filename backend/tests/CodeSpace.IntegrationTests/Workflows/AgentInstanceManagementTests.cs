@@ -1,8 +1,11 @@
+using System.Text.Json;
 using Autofac;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.IntegrationTests.Infrastructure;
+using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Commands.Agents;
 using CodeSpace.Messages.Dtos.AgentInstances;
 using CodeSpace.Messages.Enums;
@@ -49,6 +52,34 @@ internal sealed class DeviceTeam(PostgresFixture fixture)
         using var scope = fixture.BeginScopeAs(actor ?? Member, Id);
         return await scope.Resolve<IMediator>().Send(request);
     }
+
+    public async Task<AgentRunDispatch> SeedHistoryRunAsync(Guid instanceId, DateTimeOffset? createdAt = null,
+        string displayName = "原名称", string? snapshotJson = null, AgentRunStatus status = AgentRunStatus.Succeeded,
+        string dispatchState = AgentDispatchStates.Settled)
+    {
+        using var scope = fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var now = createdAt ?? DateTimeOffset.UtcNow;
+        var runId = Guid.NewGuid();
+        var task = new AgentTask { Goal = "检查", Harness = "codex-cli", RepositoryId = Repository };
+        db.AgentRun.Add(new AgentRun
+        {
+            Id = runId, TeamId = Id, Harness = "codex-cli", AgentHostType = AgentHostTypes.Client,
+            AgentInstanceId = instanceId,
+            AgentInstanceSnapshotJson = snapshotJson ?? JsonSerializer.Serialize(new { DisplayName = displayName }, AgentJson.Options),
+            Status = status, TaskJson = JsonSerializer.Serialize(task, AgentJson.Options),
+        });
+        var dispatch = new AgentRunDispatch
+        {
+            AgentRunId = runId, TeamId = Id, AgentHostType = AgentHostTypes.Client, AgentInstanceId = instanceId,
+            SourceKind = AgentDispatchSourceKinds.BoardCard, SourceId = Guid.NewGuid(), BoardId = Guid.NewGuid(),
+            AssignmentRevision = 1, ExecutionRequestId = Guid.NewGuid(),
+            RequestFingerprint = [1], DispatchState = dispatchState, CreatedAt = now, DispatchDeadlineAt = now.AddMinutes(5),
+        };
+        db.AgentRunDispatch.Add(dispatch);
+        await db.SaveChangesAsync();
+        return dispatch;
+    }
 }
 
 [Collection(PostgresCollection.Name)]
@@ -87,6 +118,51 @@ public sealed class AgentInstanceManagementTests(PostgresFixture fixture)
         await scope.Resolve<CodeSpaceDbContext>().Team.Where(x => x.Id == t.Id)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.DeletedDate, DateTimeOffset.UtcNow));
         await Should.ThrowAsync<AgentInstanceException>(() => mediator.Send(new GetAgentInstanceQuery(id)));
+    }
+
+    [Fact]
+    public async Task Deleted_team_rejects_token_and_heartbeat()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var binding = await t.Send(t.Binding());
+        using var scope = fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var auth = scope.Resolve<IAgentInstanceAuthVerifier>();
+        var presence = scope.Resolve<IAgentInstancePresenceRecorder>();
+        var device = (await auth.VerifyTokenAsync(binding.RawToken!, default)).ShouldNotBeNull();
+        var seen = DateTimeOffset.UtcNow;
+        await presence.RecordHeartbeatAsync(new(t.Id, binding.InstanceId, seen), default);
+        await db.Team.Where(x => x.Id == t.Id).ExecuteUpdateAsync(s => s.SetProperty(x => x.DeletedDate, DateTimeOffset.UtcNow));
+        (await auth.VerifyTokenAsync(binding.RawToken!, default)).ShouldBeNull();
+        await presence.RecordHeartbeatAsync(new(t.Id, binding.InstanceId, seen.AddMinutes(1)), default);
+        (await db.AgentInstancePresence.SingleAsync(p => p.AgentInstanceId == binding.InstanceId)).LastSeenAt.ShouldBe(seen);
+        await using var tx = await db.Database.BeginTransactionAsync();
+        (await scope.Resolve<IAgentInstanceEligibilityReader>().CheckAsync(new(device, Guid.NewGuid(), "Manual"), default)).Assignment.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task History_falls_back_when_snapshot_has_no_name()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var binding = await t.Send(t.Binding());
+        await t.SeedHistoryRunAsync(binding.InstanceId, snapshotJson: "{}");
+        (await t.Send(new ListAgentInstanceRunsQuery(binding.InstanceId))).Items.Single().DisplayName.ShouldBe("执行端");
+    }
+
+    [Fact]
+    public async Task History_keeps_snapshot_after_rename_and_revoke()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var binding = await t.Send(t.Binding());
+        await t.SeedHistoryRunAsync(binding.InstanceId, displayName: "原名称");
+        using var scope = fixture.BeginScope();
+        await scope.Resolve<CodeSpaceDbContext>().User.Where(u => u.Id == t.Member)
+            .ExecuteUpdateAsync(s => s.SetProperty(u => u.Name, "新名称"));
+        await t.Send(new ChangeAgentInstanceStateCommand(binding.InstanceId, 1, "revoke"));
+        var history = (await t.Send(new ListAgentInstanceRunsQuery(binding.InstanceId))).Items.Single();
+        history.DisplayName.ShouldBe("原名称");
+        history.SourceKind.ShouldBe("BoardCard");
+        await Should.ThrowAsync<AgentInstanceException>(() => t.Send(new ListAgentInstanceRunsQuery(binding.InstanceId), t.Viewer));
     }
 
     [Fact]

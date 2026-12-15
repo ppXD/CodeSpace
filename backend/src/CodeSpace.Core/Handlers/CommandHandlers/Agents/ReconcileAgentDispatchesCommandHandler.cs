@@ -10,8 +10,7 @@ public sealed class ReconcileAgentDispatchesCommandHandler(AgentDispatchOutboxSe
     public async Task<int> Handle(ReconcileAgentDispatchesCommand request, CancellationToken cancellationToken)
     {
         var expired = await outbox.SweepExpiredLeasesAsync(cancellationToken);
-        var trials = await dispatch.ExpireTrialsAsync(cancellationToken);
         var synced = await dispatch.SyncBuiltInDispatchesAsync(cancellationToken);
-        return expired.Released + expired.Uncertain + trials + synced;
+        return expired.Released + expired.Uncertain + synced;
     }
 }

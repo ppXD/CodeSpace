@@ -1,8 +1,6 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
-import type { AgentInstanceDto, AgentInstanceTrialResult } from "@/api/agentInstances";
+import { useQuery } from "@tanstack/react-query";
+import type { AgentInstanceDto } from "@/api/agentInstances";
 import { repositoriesApi } from "@/api/repositories";
-import { InstanceActions } from "./InstanceActions";
 import { InstanceGrants } from "./InstanceGrants";
 import { InstanceHistory } from "./InstanceHistory";
 import { InstanceLoadState } from "./InstanceLoadState";
@@ -10,11 +8,8 @@ import { formatInstanceStatus, hosts, loadFailure, systems, timeText } from "./i
 import { useInstanceHistory } from "./useInstanceHistory";
 
 export function InstanceDetail({ instance, teamId, teamSlug }: { instance: AgentInstanceDto; teamId: string; teamSlug: string }) {
-  const client = useQueryClient();
-  const [trial, setTrial] = useState<AgentInstanceTrialResult>();
-  const history = useInstanceHistory(teamSlug, instance.id, trial);
+  const history = useInstanceHistory(teamSlug, instance.id);
   const prefix = ["agent-instances", teamSlug];
-  const refresh = () => client.invalidateQueries({ queryKey: prefix });
   const repos = useQuery({
     queryKey: [...prefix, "repositories", teamId], queryFn: () => repositoriesApi.list(),
     enabled: instance.repositoryIds !== undefined, retry: false,
@@ -35,8 +30,6 @@ export function InstanceDetail({ instance, teamId, teamSlug }: { instance: Agent
         {instance.pauseReason && <div><dt>Pause reason</dt><dd>{instance.pauseReason === "Logout" ? "Signed out" : "Paused manually"}</dd></div>}
       </dl>
     </div>
-    <InstanceActions instance={instance} repositories={repositories}
-      onTrial={result => { setTrial(result); void refresh(); }} onRefresh={refresh}/>
     <div className="ai-section">
       <h2>Labels</h2>
       <div className="ai-line">
@@ -48,6 +41,6 @@ export function InstanceDetail({ instance, teamId, teamSlug }: { instance: Agent
       <InstanceLoadState status={repos.isError ? loadFailure(repos.error) : "loading"} onRetry={() => repos.refetch()}/> :
       <InstanceGrants instance={instance} repositories={repositories}/>}
     <p>Only the device owner can change these settings in the local plugin.</p>
-    <InstanceHistory data={history} trial={trial}/>
+    <InstanceHistory data={history}/>
   </div>;
 }

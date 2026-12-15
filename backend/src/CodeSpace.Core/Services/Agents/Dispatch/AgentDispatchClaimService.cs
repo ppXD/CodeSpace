@@ -40,32 +40,12 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
             return await ReplayAsync(db, instance, command, cancellationToken) ?? new(eligibility.Error ?? "Ineligible");
         if (assignment.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
 
-        AgentRunDispatch dispatch;
-        AgentRun run;
-        if (eligibility.QueuedRunId is Guid queuedId)
-        {
-            var queued = await db.AgentRunDispatch.FromSql($"SELECT * FROM agent_run_dispatch WHERE team_id = {instance.TeamId} AND agent_run_id = {queuedId} FOR UPDATE")
-                .SingleOrDefaultAsync(cancellationToken);
-            if (queued == null || queued.SourceKind != AgentDispatchSourceKinds.Trial || queued.SourceId != assignment.SourceId
-                || queued.AgentInstanceId != instance.AgentInstanceId || queued.ExecutionRequestId != command.ExecutionRequestId
-                || queued.DispatchState != States.Queued || queued.CancelRequestedAt != null || queued.LeaseGeneration != 0)
-                return new("Stale");
-            run = await db.AgentRun.SingleAsync(r => r.Id == queuedId && r.TeamId == instance.TeamId, cancellationToken);
-            if (run.Status != AgentRunStatus.Queued) return new("Stale");
-            dispatch = queued;
-            dispatch.DispatchState = States.Leased;
-            dispatch.RequestFingerprint = Fingerprint(command);
-        }
-        else
-        {
-            var task = assignment.Task with { Harness = instance.Harness, AgentHostType = instance.AgentHostType };
-            var target = new AgentRunInstanceTarget(instance.AgentInstanceId, instance.OwnerUserId);
-            var (created, rejection) = await CreateRunAsync(scope, task, instance.TeamId, cancellationToken, target);
-            if (created == null) return new(rejection);
-            run = created;
-            dispatch = CreateDispatch(run, command.ExecutionRequestId, assignment, Fingerprint(command));
-            db.AgentRunDispatch.Add(dispatch);
-        }
+        var task = assignment.Task with { Harness = instance.Harness, AgentHostType = instance.AgentHostType };
+        var target = new AgentRunInstanceTarget(instance.AgentInstanceId, instance.OwnerUserId);
+        var (run, rejection) = await CreateRunAsync(scope, task, instance.TeamId, cancellationToken, target);
+        if (run == null) return new(rejection);
+        var dispatch = CreateDispatch(run, command.ExecutionRequestId, assignment, Fingerprint(command));
+        db.AgentRunDispatch.Add(dispatch);
         var now = await NowAsync(db, cancellationToken);
         if (dispatch.DispatchDeadlineAt <= now) return new("Stale");
         dispatch.ClaimRequestId = command.ClaimRequestId;

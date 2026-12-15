@@ -21,7 +21,6 @@ public abstract class AgentInstanceException(string message) : Exception(message
     public static AgentInstanceException Denied() => new AccessDeniedException();
     public static AgentInstanceException LoginRequired() => new LoginRequiredException();
     public static AgentInstanceException VersionConflict() => new VersionConflictException();
-    public static AgentInstanceException IdempotencyConflict() => new IdempotencyConflictException();
     public static AgentInstanceException Conflict(string message = "当前执行端状态不允许该操作。") =>
         new StateConflictException(message);
 
@@ -48,11 +47,6 @@ public abstract class AgentInstanceException(string message) : Exception(message
     private sealed class VersionConflictException() : AgentInstanceException("执行端已更新，请刷新后重试。")
     {
         public override string Code => AgentInstanceErrorCodes.VersionConflict;
-    }
-
-    private sealed class IdempotencyConflictException() : AgentInstanceException("请求标识已用于其他试运行。")
-    {
-        public override string Code => AgentInstanceErrorCodes.IdempotencyConflict;
     }
 
     private sealed class StateConflictException(string message) : AgentInstanceException(message)
@@ -103,14 +97,13 @@ public sealed class AgentInstanceAccess(CodeSpaceDbContext db, ICurrentTeam team
         if (item.LifecycleStatus == "Revoked") throw AgentInstanceException.Conflict();
     }
 
-    public IReadOnlyList<string> GetAllowedActions(AgentInstance item, TeamRole role, bool hasUnsettledDispatch, bool online)
+    public IReadOnlyList<string> GetAllowedActions(AgentInstance item, TeamRole role, bool hasUnsettledDispatch)
     {
         if (item.TeamId != TeamId || item.OwnerUserId != UserId || item.LifecycleStatus == "Revoked"
             || !TeamPermissionMatrix.IsGranted(role, TeamPermissions.AgentsWrite)) return [];
         var actions = new List<string> { "labels", "repository-grants", "settings", "revoke",
             item.LifecycleStatus == "Active" ? "pause" : "resume" };
         if (!hasUnsettledDispatch) actions.Add("rotate");
-        if (online && item.LifecycleStatus == "Active") actions.Add("trial");
         return actions;
     }
 }

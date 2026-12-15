@@ -122,38 +122,6 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
     }
 
     [Fact]
-    public async Task Reconnect_recovers_missed_manual_trial_and_allows_only_manual_claim()
-    {
-        var t = await DeviceTeam.Create(fixture);
-        var binding = await t.Send(t.Binding());
-        using var root = fixture.BeginScope();
-        await using var host = await StartBindingHostAsync(root);
-        var uri = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = "/ws/agent-instances" }.Uri;
-        using (var first = Client())
-        {
-            await AuthenticateAsync(first, uri, binding.RawToken);
-            await ExchangeAsync(first, "Heartbeat", new { });
-            await first.CloseAsync(WebSocketCloseStatus.NormalClosure, null, _timeout.Token);
-        }
-        var trial = await t.Send(new CodeSpace.Messages.Commands.Agents.SubmitAgentInstanceTrialCommand(binding.InstanceId, t.Repository, Guid.NewGuid()));
-        trial.Notified.ShouldBeFalse();
-        using var client = Client();
-        await AuthenticateAsync(client, uri, binding.RawToken);
-        await client.SendAsync(JsonSerializer.SerializeToUtf8Bytes(WsEnvelope.Create("Heartbeat", "check", new { }), WsEnvelope.JsonOptions),
-            WebSocketMessageType.Text, true, _timeout.Token);
-        var notice = await ReceiveAsync(client);
-        notice.Type.ShouldBe("WorkAvailable");
-        notice.Payload.GetProperty("executionRequestId").GetGuid().ShouldBe(trial.ExecutionRequestId);
-        (await ReceiveAsync(client)).Type.ShouldBe("HeartbeatAck");
-        await ExchangeAsync(client, "Claim", new ClaimRequest(trial.ExecutionRequestId, Guid.NewGuid(), "Auto"), "Ineligible");
-        var result = await ExchangeAsync(client, "Claim", new ClaimRequest(trial.ExecutionRequestId, Guid.NewGuid(), "Manual"));
-        result.GetProperty("lease").GetProperty("agentRunId").GetGuid().ShouldBe(trial.AgentRunId);
-        using var replacement = Client();
-        await AuthenticateAsync(replacement, uri, binding.RawToken);
-        await ExchangeAsync(replacement, "Heartbeat", new { });
-    }
-
-    [Fact]
     public async Task Real_binding_rechecks_paused_and_revoked_credentials_on_existing_socket()
     {
         var t = await DeviceTeam.Create(fixture);
