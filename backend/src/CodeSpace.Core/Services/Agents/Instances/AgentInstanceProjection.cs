@@ -67,11 +67,10 @@ public sealed class AgentInstanceProjection(CodeSpaceDbContext db, AgentInstance
         if (filter.AcceptanceStatus != null) query = query.Where(x => x.Acceptance == filter.AcceptanceStatus);
         var page = await query.OrderByDescending(x => x.Item.CreatedDate).ThenBy(x => x.Item.Id).Take(InstanceCursor.Size + 1).ToListAsync(ct);
         var rows = page.Take(InstanceCursor.Size).ToArray();
-        var ids = rows.Select(x => x.Item.Id).ToArray();
         var visible = rows.Where(x => admin || x.Item.OwnerUserId == actor).Select(x => x.Item.Id).ToArray();
-        var labels = (await db.AgentInstanceLabel.AsNoTracking().Where(l => l.TeamId == team && ids.Contains(l.AgentInstanceId))
+        var labels = visible.Length == 0 ? null : (await db.AgentInstanceLabel.AsNoTracking().Where(l => l.TeamId == team && visible.Contains(l.AgentInstanceId))
             .OrderBy(l => l.LabelKey).ToListAsync(ct)).ToLookup(l => l.AgentInstanceId, l => l.LabelKey);
-        var grants = (await db.AgentInstanceRepositoryGrant.AsNoTracking().Where(g => g.TeamId == team && g.RevokedAt == null
+        var grants = visible.Length == 0 ? null : (await db.AgentInstanceRepositoryGrant.AsNoTracking().Where(g => g.TeamId == team && g.RevokedAt == null
             && visible.Contains(g.AgentInstanceId) && db.Repository.Any(r => r.Id == g.RepositoryId && r.TeamId == team && r.DeletedDate == null))
             .OrderBy(g => g.RepositoryId).ToListAsync(ct)).ToLookup(g => g.AgentInstanceId, g => g.RepositoryId);
         var results = rows.Select(x => new AgentInstanceDto
@@ -80,7 +79,8 @@ public sealed class AgentInstanceProjection(CodeSpaceDbContext db, AgentInstance
             AgentHostType = x.Item.AgentHostType, Os = x.Item.Os, Harness = x.Item.Harness, Model = x.Item.Model,
             LifecycleStatus = x.Item.LifecycleStatus, PauseReason = x.Item.PauseReason, AutoAcceptEnabled = x.Item.AutoAcceptEnabled,
             ConnectionStatus = x.Connection, AcceptanceStatus = x.Acceptance, LastSeenAt = x.Seen, Version = x.Item.Version,
-            Labels = labels[x.Item.Id].ToArray(), RepositoryIds = visible.Contains(x.Item.Id) ? grants[x.Item.Id].ToArray() : null,
+            Labels = visible.Contains(x.Item.Id) ? labels![x.Item.Id].ToArray() : null,
+            RepositoryIds = visible.Contains(x.Item.Id) ? grants![x.Item.Id].ToArray() : null,
             AllowedActions = access.GetAllowedActions(x.Item, role, x.HasUnsettledDispatch, x.Connection == "Online")
         }).ToArray();
         return new(results, page.Count > rows.Length ? InstanceCursor.Format(rows[^1].Item.CreatedDate, rows[^1].Item.Id) : null);

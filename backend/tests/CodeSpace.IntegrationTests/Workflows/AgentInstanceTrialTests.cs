@@ -180,6 +180,35 @@ public sealed class AgentInstanceTrialTests(PostgresFixture fixture)
     }
 
     [Fact]
+    public async Task Deleted_team_rejects_token_and_previously_authenticated_claim()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var binding = await t.Send(t.Binding());
+        using var scope = fixture.BeginScope();
+        var auth = scope.Resolve<IAgentInstanceAuthVerifier>();
+        var device = (await auth.VerifyTokenAsync(binding.RawToken!, default)).ShouldNotBeNull();
+        await scope.Resolve<IAgentInstancePresenceRecorder>().RecordHeartbeatAsync(new(t.Id, binding.InstanceId, DateTimeOffset.UtcNow), default);
+        var trial = await t.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, t.Repository, Guid.NewGuid()));
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        await db.Team.Where(x => x.Id == t.Id).ExecuteUpdateAsync(s => s.SetProperty(x => x.DeletedDate, DateTimeOffset.UtcNow));
+        (await auth.VerifyTokenAsync(binding.RawToken!, default)).ShouldBeNull();
+        await using var tx = await db.Database.BeginTransactionAsync();
+        var check = await scope.Resolve<IAgentInstanceEligibilityReader>().CheckAsync(new(device, trial.ExecutionRequestId, "Manual"), default);
+        check.Assignment.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task History_falls_back_when_snapshot_has_no_name()
+    {
+        var (t, _, cmd) = await Online();
+        var trial = await t.Send(cmd);
+        using var scope = fixture.BeginScope();
+        await scope.Resolve<CodeSpaceDbContext>().AgentRun.Where(x => x.Id == trial.AgentRunId)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.AgentInstanceSnapshotJson, "{}"));
+        (await t.Send(new ListAgentInstanceRunsQuery(cmd.Id))).Items.Single().DisplayName.ShouldNotBeNullOrWhiteSpace();
+    }
+
+    [Fact]
     public async Task History_keeps_snapshot_after_rename_and_revoke()
     {
         var (t, _, cmd) = await Online();

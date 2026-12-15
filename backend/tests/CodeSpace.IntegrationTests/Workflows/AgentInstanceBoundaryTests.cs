@@ -125,11 +125,13 @@ public sealed class AgentInstanceBoundaryTests(PostgresFixture fixture)
         runs.Items.Concat(rest.Items).Select(r => r.AgentRunId).Order().ShouldBe(expected.Order());
     }
 
-    [Fact]
-    public async Task Notification_sees_committed_row_and_does_not_start_execution()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Notification_sees_committed_row_and_does_not_start_execution(bool autoAccept)
     {
         var t = await DeviceTeam.Create(fixture);
-        var binding = await t.Send(t.Binding() with { AutoAcceptEnabled = true });
+        var binding = await t.Send(t.Binding() with { AutoAcceptEnabled = autoAccept });
         using var scope = fixture.BeginScope();
         await scope.Resolve<IAgentInstancePresenceRecorder>().RecordHeartbeatAsync(new(t.Id, binding.InstanceId, DateTimeOffset.UtcNow), default);
         Guid? observed = null;

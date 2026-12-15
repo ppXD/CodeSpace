@@ -1,3 +1,4 @@
+using CodeSpace.Core.Authorization;
 using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
@@ -60,17 +61,19 @@ public abstract class AgentInstanceException(string message) : Exception(message
     }
 }
 
-public sealed class AgentInstanceAccess(CodeSpaceDbContext db, ICurrentTeam team, ICurrentUser user) : IScopedDependency
+public sealed class AgentInstanceAccess(CodeSpaceDbContext db, ICurrentTeam team, ICurrentUser user,
+    TeamMembershipResolver membership) : IScopedDependency
 {
     public Guid TeamId => team.Id ?? throw AgentInstanceException.Missing();
     public Guid UserId => user.Id ?? throw AgentInstanceException.LoginRequired();
 
     public async Task<TeamRole> RoleAsync(CancellationToken ct)
     {
-        var role = await db.TeamMembership.Where(m => m.TeamId == TeamId && m.UserId == UserId
-            && m.User.DeletedDate == null && m.User.DeactivatedAt == null && !m.User.IsBot)
-            .Select(m => (TeamRole?)m.Role).SingleOrDefaultAsync(ct);
-        return role ?? throw AgentInstanceException.Denied();
+        // 全局管理员会绕过成员关系解析，仍需校验团队和用户状态。
+        if (!await db.User.AnyAsync(u => u.Id == UserId && u.DeletedDate == null && u.DeactivatedAt == null && !u.IsBot
+            && db.Team.Any(t => t.Id == TeamId && t.DeletedDate == null), ct))
+            throw AgentInstanceException.Denied();
+        return await membership.ResolveRoleAsync(TeamId, ct);
     }
 
     public async Task RequireWriterAsync(CancellationToken ct)

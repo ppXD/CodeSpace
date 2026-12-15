@@ -21,25 +21,30 @@ public sealed class AgentInstancesController(IMediator mediator) : ControllerBas
     public async Task<IActionResult> Runs(Guid id, [FromQuery] string? cursor, CancellationToken ct) =>
         Ok(await mediator.Send(new ListAgentInstanceRunsQuery(id, cursor), ct));
 
+    public sealed record TrialInput(Guid RepositoryId, Guid RequestId);
+    public sealed record RotateInput(long Version);
+    public sealed record LabelsInput(long Version, IReadOnlyList<string> Labels);
+    public sealed record GrantsInput(long Version, IReadOnlyList<Guid> RepositoryIds);
+
     [HttpPost("{id:guid}/trials")]
-    public async Task<IActionResult> SubmitTrial(Guid id, [FromBody] SubmitAgentInstanceTrialCommand command, CancellationToken ct) =>
-        Accepted(await mediator.Send(command with { Id = id }, ct));
+    public async Task<IActionResult> SubmitTrial(Guid id, [FromBody] TrialInput body, CancellationToken ct) =>
+        Accepted(await mediator.Send(new SubmitAgentInstanceTrialCommand(id, body.RepositoryId, body.RequestId), ct));
 
     [HttpPost("bindings")]
     public async Task<IActionResult> Register([FromBody] RegisterAgentInstanceCommand command, CancellationToken ct) =>
         Ok(await mediator.Send(command, ct));
 
     [HttpPost("{id:guid}/credentials/rotate")]
-    public async Task<IActionResult> Rotate(Guid id, [FromBody] RotateAgentInstanceCredentialCommand command, CancellationToken ct) =>
-        Ok(await mediator.Send(command with { Id = id }, ct));
+    public async Task<IActionResult> Rotate(Guid id, [FromBody] RotateInput body, CancellationToken ct) =>
+        Ok(await mediator.Send(new RotateAgentInstanceCredentialCommand(id, body.Version), ct));
 
     [HttpPut("{id:guid}/labels")]
-    public async Task<IActionResult> Labels(Guid id, [FromBody] ReplaceAgentInstanceLabelsCommand command, CancellationToken ct) =>
-        Ok(await mediator.Send(command with { Id = id }, ct));
+    public async Task<IActionResult> Labels(Guid id, [FromBody] LabelsInput body, CancellationToken ct) =>
+        Ok(await mediator.Send(new ReplaceAgentInstanceLabelsCommand(id, body.Version, body.Labels), ct));
 
     [HttpPut("{id:guid}/repository-grants")]
-    public async Task<IActionResult> Grants(Guid id, [FromBody] ReplaceAgentInstanceGrantsCommand command, CancellationToken ct) =>
-        Ok(await mediator.Send(command with { Id = id }, ct));
+    public async Task<IActionResult> Grants(Guid id, [FromBody] GrantsInput body, CancellationToken ct) =>
+        Ok(await mediator.Send(new ReplaceAgentInstanceGrantsCommand(id, body.Version, body.RepositoryIds), ct));
 
     public sealed record StateInput(long Version, string? PauseReason = null, bool? AutoAcceptEnabled = null);
 

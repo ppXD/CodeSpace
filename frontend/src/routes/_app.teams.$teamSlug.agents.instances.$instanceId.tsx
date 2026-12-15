@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { agentInstancesApi as api } from "@/api/agentInstances";
@@ -17,6 +17,14 @@ function DetailPage() {
   const { teamSlug, instanceId } = Route.useParams();
   const search = Route.useSearch();
   const team = resolveTeamByUrlSlug(useMe().data?.teams ?? [], teamSlug);
+  const client = useQueryClient();
+  const refresh = () => {
+    if (!team) return;
+    const prefix = ["agent-instances", teamSlug];
+    void detail.refetch();
+    void client.invalidateQueries({ queryKey: [...prefix, "history", instanceId], exact: true });
+    void client.invalidateQueries({ queryKey: [...prefix, "repositories", team.id], exact: true });
+  };
   const detail = useQuery({
     queryKey: ["agent-instances", teamSlug, "detail", instanceId],
     queryFn: ({ signal }) => api.getInstance(instanceId, signal), retry: false, enabled: !!team,
@@ -27,7 +35,7 @@ function DetailPage() {
       <div className="ct-crumbs"><Link className="crumb-link" to="/teams/$teamSlug/agents/instances" params={{ teamSlug }} search={search}>
         <ArrowLeft size={14}/> Back to agent instances</Link></div>
       <div className="ct-title-row"><h1 className="ct-title">Agent instance details</h1>
-        <button className="btn" aria-label="Refresh agent instance" title="Refresh agent instance" disabled={detail.isFetching} onClick={() => detail.refetch()}><RefreshCw size={14}/></button>
+        <button className="btn" aria-label="Refresh agent instance" title="Refresh agent instance" disabled={!team || detail.isFetching} onClick={refresh}><RefreshCw size={14}/></button>
       </div>
       <AgentSectionTabs section="instances" teamSlug={teamSlug} search={search}/>
     </div>

@@ -69,21 +69,21 @@ public sealed class SubmitAgentInstanceTrialCommandHandler(CodeSpaceDbContext db
             RequestFingerprint = SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(request, AgentJson.Options))
         });
         var result = new AgentInstanceTrialResult(execution, run.Id, AgentDispatchStates.Queued, false);
-        if (item.AutoAcceptEnabled)
-            await afterCommit.RunAfterCommitAsync(async token =>
+        // 通知只用于发现任务；自动领取资格在 CheckAsync 中单独校验。
+        await afterCommit.RunAfterCommitAsync(async token =>
+        {
+            var frame = WsEnvelope.Create("WorkAvailable", execution.ToString("N"), new WorkAvailableNotice(execution));
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeout.CancelAfter(TimeSpan.FromSeconds(2));
+            for (var attempt = 0; attempt < 3 && clock.GetUtcNow() < deadline; attempt++)
             {
-                var frame = WsEnvelope.Create("WorkAvailable", execution.ToString("N"), new WorkAvailableNotice(execution));
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                timeout.CancelAfter(TimeSpan.FromSeconds(2));
-                for (var attempt = 0; attempt < 3 && clock.GetUtcNow() < deadline; attempt++)
-                {
-                    if (attempt > 0) await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt), timeout.Token);
-                    if (clock.GetUtcNow() >= deadline) break;
-                    if (!await connections.TryPushAsync(item.Id, frame, timeout.Token)) continue;
-                    result.Notified = true;
-                    break;
-                }
-            }, ct);
+                if (attempt > 0) await Task.Delay(TimeSpan.FromMilliseconds(100 * attempt), timeout.Token);
+                if (clock.GetUtcNow() >= deadline) break;
+                if (!await connections.TryPushAsync(item.Id, frame, timeout.Token)) continue;
+                result.Notified = true;
+                break;
+            }
+        }, ct);
         return result;
     }
 }

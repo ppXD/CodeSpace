@@ -66,8 +66,27 @@ public sealed class AgentInstanceManagementTests(PostgresFixture fixture)
         var other = await DeviceTeam.Create(fixture);
         foreach (var target in new[] { id, Guid.NewGuid() })
             (await Should.ThrowAsync<AgentInstanceException>(() => other.Send(new GetAgentInstanceQuery(target)))).Kind.ShouldBe(FailureKind.NotFound);
-        (await t.Send(new GetAgentInstanceQuery(id), t.Viewer)).RepositoryIds.ShouldBeNull();
+        var viewer = await t.Send(new GetAgentInstanceQuery(id), t.Viewer);
+        viewer.RepositoryIds.ShouldBeNull();
+        viewer.Labels.ShouldBeNull();
+        admin.Labels.ShouldNotBeNull();
         (await t.Send(new GetAgentInstanceQuery(id))).Version.ShouldBe(1L);
+    }
+
+    [Fact]
+    public async Task Global_admin_without_membership_can_read_only_live_teams()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var other = await DeviceTeam.Create(fixture);
+        var id = (await t.Send(t.Binding())).InstanceId;
+        using var scope = fixture.BeginScopeAs(other.Member, t.Id, CodeSpace.Messages.Constants.Roles.Admin);
+        var mediator = scope.Resolve<IMediator>();
+        var device = await mediator.Send(new GetAgentInstanceQuery(id));
+        device.RepositoryIds!.ShouldContain(t.Repository);
+        device.AllowedActions.ShouldBeEmpty();
+        await scope.Resolve<CodeSpaceDbContext>().Team.Where(x => x.Id == t.Id)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.DeletedDate, DateTimeOffset.UtcNow));
+        await Should.ThrowAsync<AgentInstanceException>(() => mediator.Send(new GetAgentInstanceQuery(id)));
     }
 
     [Fact]

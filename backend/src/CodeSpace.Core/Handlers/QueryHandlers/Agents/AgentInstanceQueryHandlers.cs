@@ -20,7 +20,7 @@ public sealed class AgentInstanceQueryHandlers(AgentInstanceProjection projectio
     public Task<AgentInstancePage<AgentInstanceDto>> Handle(ListAgentInstancesQuery request, CancellationToken ct) =>
         projection.PageAsync(request, null, ct);
 
-    private sealed record NameSnapshot(string DisplayName);
+    private sealed record NameSnapshot(string? DisplayName);
 
     public async Task<AgentInstancePage<AgentInstanceRunDto>> Handle(ListAgentInstanceRunsQuery request, CancellationToken ct)
     {
@@ -59,14 +59,17 @@ public sealed class AgentInstanceQueryHandlers(AgentInstanceProjection projectio
                     break;
                 }
                 var r = entry.Row;
-                var snapshot = JsonSerializer.Deserialize<NameSnapshot>(r.AgentInstanceSnapshotJson!, AgentJson.Options);
-                result.Add(new(r.Id, r.CreatedDate, snapshot!.DisplayName, r.AgentHostType, r.Harness, r.Status, r.DispatchState, r.SourceKind, []));
+                var name = r.AgentInstanceSnapshotJson is { } json
+                    ? JsonSerializer.Deserialize<NameSnapshot>(json, AgentJson.Options)?.DisplayName : null;
+                if (string.IsNullOrWhiteSpace(name)) name = r.AgentHostType == AgentHostTypes.Cloud ? "云端执行端" : "执行端";
+                result.Add(new(r.Id, r.CreatedDate, name, r.AgentHostType, r.Harness, r.Status, r.DispatchState, r.SourceKind, []));
             }
             if (next != null || batch.Count <= InstanceCursor.Size) break;
             var last = batch[^1];
             batch = await query.Where(r => r.CreatedDate < last.CreatedDate || r.CreatedDate == last.CreatedDate && r.Id.CompareTo(last.Id) > 0)
                 .Take(InstanceCursor.Size + 1).ToListAsync(ct);
         }
+        if (result.Count == 0) return new([], next);
         var ids = result.Select(r => r.AgentRunId).ToArray();
         var events = (await db.AgentRunDispatchEvent.Where(e => ids.Contains(e.AgentRunId)).OrderBy(e => e.EventSeq)
             .Select(e => new { e.AgentRunId, e.EventSeq, e.EventKind, e.CreatedAt }).ToListAsync(ct))

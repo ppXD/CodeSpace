@@ -13,7 +13,8 @@ export function InstanceHistory({ data, trial }: { data: ReturnType<typeof useIn
   const { history, runs, state } = data;
   return <section className="ai-section">
     <h2>Run history</h2>
-    {trial && state && <p role="status">{state === "Queued" ? `Trial run accepted · ${trial.notified ? "Notification sent" : "Notification not delivered"} · Awaiting claim` : `Trial run · ${dispatchText[state]}`}</p>}
+    {data.timedOut ? <p role="status">Trial run is not visible in history. Refresh to check again.</p> :
+      trial && state && <p role="status">{state === "Queued" ? `Trial run accepted · ${trial.notified ? "Notification sent" : "Notification not delivered"} · Awaiting claim` : `Trial run · ${dispatchText[state]}`}</p>}
     {history.isError ? <InstanceLoadState status={loadFailure(history.error)} onRetry={() => history.refetch()}/> : history.isPending ?
       <InstanceLoadState status="loading"/> : <>
       {!runs.length && <p>No runs yet.</p>}

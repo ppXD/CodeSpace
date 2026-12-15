@@ -4,6 +4,7 @@ using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Messages.Agents;
+using CodeSpace.Messages.Enums;
 using Microsoft.EntityFrameworkCore;
 
 namespace CodeSpace.Api.Http;
@@ -196,6 +197,21 @@ public sealed class AgentInstanceWsMiddleware
                     .Select(row => row.AgentRunId).ToListAsync(stopped);
                 foreach (var runId in pending)
                     await SendAsync(WsEnvelope.Create("CancelRequested", Guid.NewGuid().ToString(), new CancelRequestedNotice(runId)), stopped);
+
+                if (instance.CanClaim)
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    var queued = await (from d in db.AgentRunDispatch
+                        join run in db.AgentRun on d.AgentRunId equals run.Id
+                        where d.TeamId == instance.TeamId && d.AgentInstanceId == instance.AgentInstanceId
+                            && run.TeamId == d.TeamId && run.AgentInstanceId == d.AgentInstanceId && run.Status == AgentRunStatus.Queued
+                            && d.SourceKind == AgentDispatchSourceKinds.Trial && d.DispatchState == AgentDispatchStates.Queued
+                            && d.CancelRequestedAt == null && d.LeaseGeneration == 0 && d.DispatchDeadlineAt > now
+                        orderby d.CreatedAt
+                        select d.ExecutionRequestId).ToListAsync(stopped);
+                    foreach (var execution in queued)
+                        await SendAsync(WsEnvelope.Create("WorkAvailable", execution.ToString("N"), new WorkAvailableNotice(execution)), stopped);
+                }
             }
 
             var buffer = new byte[MaxMessageBytes];
