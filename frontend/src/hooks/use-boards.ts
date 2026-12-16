@@ -6,6 +6,7 @@ import {
   type BoardCardPage,
   type BoardCardStatus,
   type BoardGroupDetail,
+  type BoardSummary,
   type CreateBoardGroupInput,
   type CreateBoardInput,
   type UpdateBoardGroupInput,

@@ -700,7 +700,7 @@ public sealed partial class LocalProcessRunner
 
         await TearDownIsolationAsync(handle).ConfigureAwait(false);
 
-        await EmitNewFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
+        await DrainAllFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, ct).ConfigureAwait(false);
 
         var stderr = await ReadDiagnosticTailAsync(Path.Combine(handle.SpoolDirectory, StderrFile)).ConfigureAwait(false);
 
@@ -736,7 +736,7 @@ public sealed partial class LocalProcessRunner
 
         await TearDownIsolationAsync(handle).ConfigureAwait(false);
 
-        await EmitNewFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
+        await DrainAllFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, ct).ConfigureAwait(false);
 
         var stderr = await ReadDiagnosticTailAsync(Path.Combine(handle.SpoolDirectory, StderrFile)).ConfigureAwait(false);
 
@@ -750,7 +750,7 @@ public sealed partial class LocalProcessRunner
 
         await TearDownIsolationAsync(handle).ConfigureAwait(false);
 
-        await EmitNewFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
+        await DrainAllFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, ct).ConfigureAwait(false);
 
         var stderr = await ReadDiagnosticTailAsync(Path.Combine(handle.SpoolDirectory, StderrFile)).ConfigureAwait(false);
 
@@ -782,7 +782,7 @@ public sealed partial class LocalProcessRunner
 
         await TearDownIsolationAsync(handle).ConfigureAwait(false);
 
-        await EmitNewFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
+        await DrainAllFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, ct).ConfigureAwait(false);
 
         var stderr = await ReadVanishedDiagnosticsAsync(handle).ConfigureAwait(false);
 
@@ -938,6 +938,37 @@ public sealed partial class LocalProcessRunner
         foreach (var frame in frames) await onFrame(frame, ct).ConfigureAwait(false);
 
         return newOffset;
+    }
+
+    /// <summary>
+    /// Drain every remaining frame from <paramref name="offset"/> through the spool's current end in bounded
+    /// <see cref="MaxReadChunk"/> passes, including any trailing partial line. A single pass would stop at 8 MiB and
+    /// drop the rest whenever a fast-exiting process outruns the live poll loop.
+    /// </summary>
+    internal static async Task<long> DrainAllFramesAsync(string path, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, CancellationToken ct)
+    {
+        long endOffset;
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists) return offset;
+            endOffset = info.Length;
+        }
+        catch (FileNotFoundException)
+        {
+            return offset;
+        }
+
+        while (offset < endOffset)
+        {
+            var advanced = await EmitNewFramesAsync(path, offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
+
+            if (advanced <= offset) break;
+
+            offset = advanced;
+        }
+
+        return offset;
     }
 
     /// <summary>
@@ -1608,7 +1639,7 @@ public sealed partial class LocalProcessRunner
         fs.Seek(offset, SeekOrigin.Begin);
         var buffer = new byte[(int)Math.Min(fs.Length - offset, MaxReadChunk)];
         var read = fs.Read(buffer, 0, buffer.Length);
-        var boundary = ResolveFrameBoundary(buffer, read, drainPartial);
+        var boundary = ResolveFrameBoundary(buffer, read, drainPartial, reachesEnd: offset + read >= fs.Length);
 
         if (boundary.Bytes == 0) return (Array.Empty<SandboxOutputFrame>(), offset);
 
@@ -1634,14 +1665,14 @@ public sealed partial class LocalProcessRunner
         new(Encoding.UTF8.GetString(buffer, textStart, textEnd - textStart), offset + textStart, offset + sourceEnd, isComplete);
 
     /// <summary>How many bytes this pass consumes and whether its non-newline tail is a whole final frame.</summary>
-    private static (int Bytes, bool IsComplete) ResolveFrameBoundary(byte[] buffer, int read, bool drainPartial)
+    private static (int Bytes, bool IsComplete) ResolveFrameBoundary(byte[] buffer, int read, bool drainPartial, bool reachesEnd)
     {
-        if (drainPartial) return (read, true);
+        if (drainPartial && reachesEnd) return (read, true);
 
         for (var i = read - 1; i >= 0; i--)
             if (buffer[i] == (byte)'\n') return (i + 1, true);
 
-        return read == MaxReadChunk ? (WholeCharacters(buffer, read), false) : (0, false);
+        return read == MaxReadChunk || drainPartial ? (WholeCharacters(buffer, read), false) : (0, false);
     }
 
     /// <summary>Split decoded spool text into lines: drop the empty remainder after a final newline, keep a non-empty trailing partial, and trim a CR from CRLF endings.</summary>
