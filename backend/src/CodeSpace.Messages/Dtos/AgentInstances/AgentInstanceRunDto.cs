@@ -13,4 +13,4 @@ public sealed record AgentInstanceRunDto(
     string SourceKind,
     IReadOnlyList<AgentInstanceRunEventDto> Events);
 
-public sealed record AgentInstanceRunEventDto(long EventSeq, string EventKind, DateTimeOffset CreatedAt);
+public sealed record AgentInstanceRunEventDto(long EventSeq, string EventKind, DateTimeOffset CreatedAt, string? Message = null);

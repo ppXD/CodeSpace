@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Autofac;
+using CodeSpace.Api.Controllers;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Agents;
@@ -12,6 +13,7 @@ using CodeSpace.Messages.Enums;
 using CodeSpace.Messages.Failures;
 using CodeSpace.Messages.Queries.Agents;
 using MediatR;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Shouldly;
 
@@ -292,5 +294,139 @@ public sealed class AgentInstanceManagementTests(PostgresFixture fixture)
             ConnectionStatus = "NeverConnected", AcceptanceStatus = "Manual" };
         (await t.Send(query)).Items.Single().Id.ShouldBe(id);
         (await t.Send(query with { ConnectionStatus = "Online" })).Items.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Register_normalizes_generic_harness_and_resolves_driver_key()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var metis = await t.Send(t.Binding("metis") with { Harness = " metis-work " });
+        var custom = await t.Send(t.Binding("custom") with { Harness = " custom-agent " });
+        var explicitDriver = await t.Send(t.Binding("explicit") with { Harness = "custom-agent", DriverKey = " custom_driver.v1 " });
+        var codex = await t.Send(t.Binding("codex") with { Harness = "codex-cli" });
+
+        using var scope = fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var items = await db.AgentInstance.AsNoTracking()
+            .Where(i => i.TeamId == t.Id)
+            .ToDictionaryAsync(i => i.Id);
+
+        items[metis.InstanceId].Harness.ShouldBe("metis-work");
+        items[metis.InstanceId].DriverKey.ShouldBe("metis-host");
+
+        items[custom.InstanceId].Harness.ShouldBe("custom-agent");
+        items[custom.InstanceId].DriverKey.ShouldBe("custom-agent");
+
+        items[explicitDriver.InstanceId].Harness.ShouldBe("custom-agent");
+        items[explicitDriver.InstanceId].DriverKey.ShouldBe("custom_driver.v1");
+
+        items[codex.InstanceId].Harness.ShouldBe("codex-cli");
+        items[codex.InstanceId].DriverKey.ShouldBe("codex");
+    }
+
+    [Theory]
+    [InlineData("", null)]
+    [InlineData("   ", null)]
+    [InlineData("CustomAgent", null)]
+    [InlineData("custom agent", null)]
+    [InlineData("custom/agent", null)]
+    [InlineData("-leading-dash", null)]
+    [InlineData("custom-agent", "")]
+    [InlineData("custom-agent", "   ")]
+    [InlineData("custom-agent", "BadDriver")]
+    [InlineData("custom-agent", "bad driver")]
+    [InlineData("custom-agent", "bad/driver")]
+    public async Task Register_rejects_invalid_harness_or_driver_key(string harness, string? driverKey)
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var ex = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(t.Binding("invalid") with { Harness = harness, DriverKey = driverKey }));
+        ex.Kind.ShouldBe(FailureKind.Invalid);
+        ex.Code.ShouldBe(FailureCodes.InvalidRequest);
+    }
+
+    [Fact]
+    public async Task Register_rejects_overlong_harness_or_driver_key()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var tooLong = new string('a', 65);
+        var harnessEx = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(t.Binding("long-harness") with { Harness = tooLong }));
+        harnessEx.Kind.ShouldBe(FailureKind.Invalid);
+        harnessEx.Code.ShouldBe(FailureCodes.InvalidRequest);
+
+        var driverEx = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(t.Binding("long-driver") with { Harness = "custom-agent", DriverKey = tooLong }));
+        driverEx.Kind.ShouldBe(FailureKind.Invalid);
+        driverEx.Code.ShouldBe(FailureCodes.InvalidRequest);
+    }
+
+    [Fact]
+    public async Task Settings_updates_and_clears_model_without_clobbering_other_fields()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var id = (await t.Send(t.Binding())).InstanceId;
+        var jsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+
+        async Task<AgentInstanceDto> PatchSettingsAsync(string json)
+        {
+            var body = JsonSerializer.Deserialize<AgentInstancesController.StateInput>(json, jsonOptions).ShouldNotBeNull();
+            using var scope = fixture.BeginScopeAs(t.Member, t.Id);
+            var result = await new AgentInstancesController(scope.Resolve<IMediator>()).Settings(id, body, default);
+            return result.ShouldBeOfType<OkObjectResult>().Value.ShouldBeOfType<AgentInstanceDto>();
+        }
+
+        var updatedModel = await PatchSettingsAsync("""{"version":1,"model":" openai/gpt-5 "}""");
+        updatedModel.Model.ShouldBe("openai/gpt-5");
+        updatedModel.AutoAcceptEnabled.ShouldBeFalse();
+        updatedModel.Version.ShouldBe(2L);
+
+        var idempotentModel = await PatchSettingsAsync("""{"version":1,"model":"openai/gpt-5"}""");
+        idempotentModel.Model.ShouldBe("openai/gpt-5");
+        idempotentModel.Version.ShouldBe(2L);
+
+        var updatedAutoAccept = await PatchSettingsAsync("""{"version":2,"autoAcceptEnabled":true}""");
+        updatedAutoAccept.AutoAcceptEnabled.ShouldBeTrue();
+        updatedAutoAccept.Model.ShouldBe("openai/gpt-5");
+        updatedAutoAccept.Version.ShouldBe(3L);
+
+        var updatedBoth = await PatchSettingsAsync("""{"version":3,"autoAcceptEnabled":false,"model":"anthropic/claude-opus-4"}""");
+        updatedBoth.AutoAcceptEnabled.ShouldBeFalse();
+        updatedBoth.Model.ShouldBe("anthropic/claude-opus-4");
+        updatedBoth.Version.ShouldBe(4L);
+
+        var idempotentBoth = await PatchSettingsAsync("""{"version":4,"autoAcceptEnabled":false,"model":"anthropic/claude-opus-4"}""");
+        idempotentBoth.Version.ShouldBe(4L);
+
+        var clearedModel = await PatchSettingsAsync("""{"version":4,"model":""}""");
+        clearedModel.Model.ShouldBeNull();
+        clearedModel.AutoAcceptEnabled.ShouldBeFalse();
+        clearedModel.Version.ShouldBe(5L);
+
+        var idempotentClear = await PatchSettingsAsync("""{"version":5,"model":"   "}""");
+        idempotentClear.Model.ShouldBeNull();
+        idempotentClear.Version.ShouldBe(5L);
+    }
+
+    [Fact]
+    public async Task Settings_rejects_overlong_model_and_empty_patch()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var id = (await t.Send(t.Binding())).InstanceId;
+
+        var overlong = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(new ChangeAgentInstanceStateCommand(id, 1, "settings", Model: new string('m', 129))));
+        overlong.Kind.ShouldBe(FailureKind.Invalid);
+        overlong.Code.ShouldBe(FailureCodes.InvalidRequest);
+
+        var empty = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(new ChangeAgentInstanceStateCommand(id, 1, "settings")));
+        empty.Kind.ShouldBe(FailureKind.Invalid);
+        empty.Code.ShouldBe(FailureCodes.InvalidRequest);
+
+        var maxLength = new string('m', 128);
+        var accepted = await t.Send(new ChangeAgentInstanceStateCommand(id, 1, "settings", Model: maxLength));
+        accepted.Model.ShouldBe(maxLength);
+        accepted.Version.ShouldBe(2L);
     }
 }

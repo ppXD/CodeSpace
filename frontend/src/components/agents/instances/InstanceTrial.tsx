@@ -1,0 +1,67 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { AlertCircle, CheckCircle2, Info, Play, Terminal } from "lucide-react";
+import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
+import { agentInstancesApi as api, type AgentInstanceDto } from "@/api/agentInstances";
+
+const HISTORY_POLL_MS = 3000;
+const HISTORY_POLL_WINDOW_MS = 15_000;
+
+export function InstanceTrial({ instance, teamSlug }: { instance: AgentInstanceDto; teamSlug: string }) {
+  const [prompt, setPrompt] = useState("");
+  const client = useQueryClient();
+  const trial = useMutation({ mutationFn: (text: string) => api.submitTrial(instance.id, text ? { prompt: text } : {}) });
+  const result = trial.data;
+  const blocked = [instance.connectionStatus !== "Online" && "the device to be online", !instance.autoAcceptEnabled && "auto-accept to be enabled"].filter(Boolean);
+  const canSubmit = blocked.length === 0 && !trial.isPending;
+  const refreshHistory = useEffectEvent(() => {
+    void client.invalidateQueries({ queryKey: ["agent-instances", teamSlug, "history", instance.id], exact: true });
+  });
+
+  // 试运行记录在设备认领后才出现，提交后短时间内主动刷新历史，让结果无需手动刷新即可看到。
+  useEffect(() => {
+    if (!result) return;
+    refreshHistory();
+    const timer = setInterval(() => refreshHistory(), HISTORY_POLL_MS);
+    const stop = setTimeout(() => clearInterval(timer), HISTORY_POLL_WINDOW_MS);
+    return () => { clearInterval(timer); clearTimeout(stop); };
+  }, [result]);
+
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!canSubmit) return;
+    trial.mutate(prompt.trim());
+  };
+
+  return <section className="ai-card ai-trial">
+    <div className="ai-card-head">
+      <span className="ai-card-title"><Terminal size={15} aria-hidden="true" /><h2>Run trial</h2></span>
+    </div>
+    <p className="ai-card-desc">Send a test prompt to this device without a repository. Leave the prompt empty to run the default connectivity check.</p>
+    <form className="ai-trial-form" onSubmit={handleSubmit}>
+      <input
+        className="ai-input"
+        aria-label="Trial prompt"
+        placeholder="Optional test prompt"
+        maxLength={2000}
+        value={prompt}
+        disabled={blocked.length > 0 || trial.isPending}
+        onChange={event => setPrompt(event.target.value)}
+      />
+      <button type="submit" className="btn btn-primary" disabled={!canSubmit}>
+        <Play size={14} aria-hidden="true" />{trial.isPending ? "Starting…" : "Run trial"}
+      </button>
+    </form>
+    {blocked.length > 0 && <div className="ai-banner ai-banner-warn">
+      <Info size={14} aria-hidden="true" />
+      <span>Trial runs require {blocked.join(" and ")}.</span>
+    </div>}
+    {trial.isError && <div className="ai-banner ai-banner-err" role="alert">
+      <AlertCircle size={14} aria-hidden="true" />
+      <span>Trial failed: {trial.error.message}</span>
+    </div>}
+    {result && <div className="ai-banner ai-banner-good" role="status">
+      <CheckCircle2 size={14} aria-hidden="true" />
+      <span>Trial {result.executionRequestId.slice(0, 8)} submitted · {result.dispatched ? "Dispatched to device" : "Queued, device not notified yet"}. Run history refreshes for the next 15 seconds.</span>
+    </div>}
+  </section>;
+}

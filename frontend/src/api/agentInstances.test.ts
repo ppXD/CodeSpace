@@ -94,7 +94,26 @@ describe("agentInstancesApi", () => {
     expect(request().url.searchParams.get("cursor")).toBe("a+b");
   });
 
-  it("网页客户端只提供查询", () => {
-    expect(Object.keys(api).sort()).toEqual(["getInstance", "getInstanceRuns", "listInstances"]);
+  it("提交无仓库试运行时 POST 可选参数并返回派发结果", async () => {
+    const result = { executionRequestId: "22222222-2222-4222-8222-222222222222", dispatched: true, expiresAt: "2026-12-15T01:00:00+00:00" };
+    const controller = new AbortController();
+    respond(result);
+    respond({ ...result, dispatched: false });
+    expect(await api.submitTrial(device.id, { prompt: "say hi", requestId: "33333333-3333-4333-8333-333333333333" }, controller.signal)).toEqual(result);
+    expect(request().url.pathname).toBe(`${root}/${device.id}/trials`);
+    expect(request().method).toBe("POST");
+    expect(request().body).toEqual({ prompt: "say hi", requestId: "33333333-3333-4333-8333-333333333333" });
+    expect(fetchMock.mock.calls[0][1]?.signal).toBe(controller.signal);
+    expect((await api.submitTrial(device.id)).dispatched).toBe(false);
+    expect(request(1).body).toEqual({});
+  });
+
+  it("试运行失败时抛出后端错误", async () => {
+    respond({ code: "conflict", message: "执行端未处于活跃状态，无法发起试运行。" }, 409);
+    await expect(api.submitTrial(device.id)).rejects.toMatchObject({ status: 409, message: "执行端未处于活跃状态，无法发起试运行。" });
+  });
+
+  it("网页客户端只提供查询与试运行", () => {
+    expect(Object.keys(api).sort()).toEqual(["getInstance", "getInstanceRuns", "listInstances", "submitTrial"]);
   });
 });

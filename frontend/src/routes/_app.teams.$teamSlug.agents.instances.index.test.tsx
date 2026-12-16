@@ -1,7 +1,7 @@
 import { Outlet } from "@tanstack/react-router";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { agentInstancesApi as api, type AgentInstanceDto } from "@/api/agentInstances";
+import { agentInstancesApi as api, type AgentInstanceDto, type AgentInstanceRunDto } from "@/api/agentInstances";
 import { ApiError } from "@/api/request";
 import { renderRoute, stubFetch } from "@/test/route-harness";
 
@@ -17,7 +17,7 @@ const device: AgentInstanceDto = {
 const root = "/teams/acme/agents/instances";
 const page = { items: [device], nextCursor: null };
 function setup() {
-  stubFetch({ "/api/users/me": me, "/api/repositories": [{ id: "repo", fullPath: "acme/site", status: "Active", teamId: "acme" }],
+  stubFetch({ "/api/users/me": me, "/api/agents": [], "/api/repositories": [{ id: "repo", fullPath: "acme/site", status: "Active", teamId: "acme" }],
     "/api/agent-instances/device-one/runs": { items: [], nextCursor: null },
     "/api/agent-instances/device-one": device, "/api/agent-instances": page });
 }
@@ -102,6 +102,75 @@ it("暂停状态展示原因而不提供恢复入口", async () => {
   await renderRoute(`${root}/device-one`);
   expect(await screen.findByText("Paused manually")).toBeVisible();
   expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Run trial/ })).toBeNull();
+});
+
+it("内置执行器行跳转到内置 Agent 配置页", async () => {
+  setup();
+  const { router } = await renderRoute(root);
+  const link = (await screen.findByText("CodeSpace built-in executor")).closest("a");
+  expect(link).toHaveTextContent("Configure built-in roles & models");
+  fireEvent.click(link!);
+  await waitFor(() => expect(router.state.location.pathname).toBe("/teams/acme/agents"));
+});
+
+it.each([
+  [{ connectionStatus: "Offline", autoAcceptEnabled: true }, "Trial runs require the device to be online."],
+  [{ connectionStatus: "Online", autoAcceptEnabled: false }, "Trial runs require auto-accept to be enabled."],
+  [{ connectionStatus: "NeverConnected", autoAcceptEnabled: false }, "Trial runs require the device to be online and auto-accept to be enabled."],
+] as const)("试运行条件不满足时禁用并提示 %o", async (patch, hint) => {
+  setup();
+  vi.spyOn(api, "getInstance").mockResolvedValue({ ...device, ...patch });
+  const submit = vi.spyOn(api, "submitTrial");
+  await renderRoute(`${root}/device-one`);
+  expect(await screen.findByRole("button", { name: /Run trial/ })).toBeDisabled();
+  expect(screen.getByText(hint)).toBeVisible();
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it("试运行成功后反馈派发结果并在 15 秒内刷新历史", async () => {
+  setup();
+  const online = { ...device, connectionStatus: "Online", autoAcceptEnabled: true } as const;
+  vi.spyOn(api, "getInstance").mockResolvedValue(online);
+  const trialRun: Omit<AgentInstanceRunDto, "status" | "dispatchState"> = { agentRunId: "trial-run", displayName: "试运行",
+    createdAt: "2026-12-15T00:00:00Z", agentHostType: "client", harness: "codex-cli", sourceKind: "Trial", events: [] };
+  const runs = vi.spyOn(api, "getInstanceRuns").mockResolvedValue({ items: [], nextCursor: null });
+  const submit = vi.spyOn(api, "submitTrial").mockResolvedValue({ executionRequestId: "22222222-2222-4222-8222-222222222222", dispatched: true, expiresAt: "2026-12-15T01:00:00Z" });
+  await renderRoute(`${root}/device-one`);
+  await screen.findByText("No runs yet.");
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    runs.mockResolvedValue({ items: [{ ...trialRun, status: "Running", dispatchState: "Started" }], nextCursor: null });
+    fireEvent.change(screen.getByLabelText("Trial prompt"), { target: { value: "  say hi  " } });
+    fireEvent.click(screen.getByRole("button", { name: /Run trial/ }));
+    expect(await screen.findByText(/Trial 22222222 submitted · Dispatched to device/)).toBeVisible();
+    expect(submit).toHaveBeenCalledWith("device-one", { prompt: "say hi" });
+    expect(await screen.findByText(/Running/)).toBeVisible();
+
+    runs.mockResolvedValue({ items: [{ ...trialRun, status: "Succeeded", dispatchState: "Settled" }], nextCursor: null });
+    const beforePoll = runs.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(runs.mock.calls.length).toBe(beforePoll + 1);
+    expect(await screen.findByText(/Succeeded/)).toBeVisible();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    const settled = runs.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(runs.mock.calls.length).toBe(settled);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("留空提示词使用后端默认值，失败时展示错误", async () => {
+  setup();
+  vi.spyOn(api, "getInstance").mockResolvedValue({ ...device, connectionStatus: "Online", autoAcceptEnabled: true });
+  const submit = vi.spyOn(api, "submitTrial").mockRejectedValue(new ApiError(409, "conflict", "执行端未处于活跃状态，无法发起试运行。"));
+  await renderRoute(`${root}/device-one`);
+  fireEvent.click(await screen.findByRole("button", { name: /Run trial/ }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Trial failed: 执行端未处于活跃状态，无法发起试运行。");
+  expect(submit).toHaveBeenCalledWith("device-one", {});
+  expect(screen.queryByText(/submitted/)).toBeNull();
 });
 
 it("reads_name_from_frozen_run", async () => {
@@ -111,4 +180,18 @@ it("reads_name_from_frozen_run", async () => {
   await renderRoute(`${root}/device-one`);
   await screen.findByText("旧名称");
   expect(screen.queryByText("CodeSpace built-in executor")).toBeNull();
+});
+
+it("renders standalone Agent instances title without nested Agents section tabs", async () => {
+  setup();
+  await renderRoute(root);
+  expect(await screen.findByRole("heading", { level: 1, name: "Agent instances" })).toBeVisible();
+  expect(document.querySelector(".ct-crumbs .cur")).toHaveTextContent("Agent instances");
+  expect(screen.queryByRole("navigation", { name: "Agents" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Roles" })).toBeNull();
+
+  fireEvent.click(await screen.findByText("工作机"));
+  expect(await screen.findByRole("heading", { level: 1, name: "Agent instance details" })).toBeVisible();
+  expect(screen.queryByRole("navigation", { name: "Agents" })).toBeNull();
+  expect(screen.queryByRole("link", { name: "Roles" })).toBeNull();
 });

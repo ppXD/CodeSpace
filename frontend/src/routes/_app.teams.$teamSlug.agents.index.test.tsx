@@ -1,5 +1,5 @@
 import { Outlet } from "@tanstack/react-router";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { MeResponse, MeTeam } from "@/api/types";
@@ -37,15 +37,13 @@ describe("agents roster deep-link", () => {
     expect(String(router.state.location.search.window)).toBe("30");
   });
 
-  it("preserves_role_search_after_switch", async () => {
-    stubFetch({ "/api/users/me": me, "/api/agents": [], "/api/agent-instances": { items: [], nextCursor: null } });
-    const { router } = await renderRoute("/teams/acme/agents?origin=Imported&window=30&q=foo");
-    fireEvent.click(await screen.findByRole("link", { name: "Agent instances" }));
-    await screen.findByText("CodeSpace built-in executor");
-    fireEvent.click(screen.getByRole("link", { name: "Roles" }));
-    await waitFor(() => expect(router.state.location.pathname).toMatch(/\/agents\/?$/));
-    expect(router.state.location.search).toMatchObject({ origin: "Imported", q: "foo" });
-    expect(String(router.state.location.search.window)).toBe("30");
+  it("does not render nested Roles / Agent instances section tabs", async () => {
+    stubFetch({ "/api/users/me": me, "/api/agents": [] });
+    await renderRoute("/teams/acme/agents");
+    await screen.findByRole("heading", { level: 1, name: "Agents" });
+    expect(screen.queryByRole("navigation", { name: "Agents" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Agent instances" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Roles" })).toBeNull();
   });
 
   describe("validateAgentsSearch whitelist", () => {

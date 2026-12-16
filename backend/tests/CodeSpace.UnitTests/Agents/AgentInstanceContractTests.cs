@@ -1,7 +1,9 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using CodeSpace.Core.Handlers.CommandHandlers.Agents;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Messages.Agents;
+using CodeSpace.Messages.Commands.Agents;
 using CodeSpace.Messages.Dtos.AgentInstances;
 using CodeSpace.Messages.Enums;
 using CodeSpace.Messages.Failures;
@@ -118,4 +120,74 @@ public sealed class AgentInstanceContractTests
     [InlineData("agent_instance_state_conflict", FailureKind.Conflict)]
     public void Management_errors_use_the_global_failure_classification(string code, FailureKind expected) =>
         AgentInstanceErrorCodes.KindFor(code).ShouldBe(expected);
+
+    [Theory]
+    [InlineData("codex-cli", null, "codex-cli", "codex")]
+    [InlineData("  codex-cli  ", null, "codex-cli", "codex")]
+    [InlineData("metis-work", null, "metis-work", "metis-host")]
+    [InlineData(" metis-work ", null, "metis-work", "metis-host")]
+    [InlineData("claude-code", null, "claude-code", "claude-code")]
+    [InlineData("custom-agent", null, "custom-agent", "custom-agent")]
+    [InlineData(" 0_custom.agent-1 ", null, "0_custom.agent-1", "0_custom.agent-1")]
+    [InlineData("custom-agent", " custom_driver.v1 ", "custom-agent", "custom_driver.v1")]
+    [InlineData("metis-work", "custom-host", "metis-work", "custom-host")]
+    public void Resolve_harness_and_driver_normalizes_valid_values(string rawHarness, string? rawDriverKey,
+        string expectedHarness, string expectedDriverKey)
+    {
+        var (harness, driverKey) = RegisterAgentInstanceCommandHandler.ResolveHarnessAndDriver(rawHarness, rawDriverKey);
+        harness.ShouldBe(expectedHarness);
+        driverKey.ShouldBe(expectedDriverKey);
+    }
+
+    [Fact]
+    public void Resolve_harness_and_driver_accepts_max_length_64_and_rejects_65()
+    {
+        var max = new string('a', 64);
+        var (harness, driverKey) = RegisterAgentInstanceCommandHandler.ResolveHarnessAndDriver(max, null);
+        harness.ShouldBe(max);
+        driverKey.ShouldBe(max);
+
+        var over = new string('a', 65);
+        Should.Throw<AgentInstanceException>(() => RegisterAgentInstanceCommandHandler.ResolveHarnessAndDriver(over, null))
+            .Kind.ShouldBe(FailureKind.Invalid);
+        Should.Throw<AgentInstanceException>(() => RegisterAgentInstanceCommandHandler.ResolveHarnessAndDriver("custom-agent", over))
+            .Kind.ShouldBe(FailureKind.Invalid);
+    }
+
+    [Theory]
+    [InlineData("", null)]
+    [InlineData("   ", null)]
+    [InlineData("CustomAgent", null)]
+    [InlineData("custom agent", null)]
+    [InlineData("custom/agent", null)]
+    [InlineData("-leading-dash", null)]
+    [InlineData(".leading-dot", null)]
+    [InlineData("_leading-underscore", null)]
+    [InlineData("custom-agent", "")]
+    [InlineData("custom-agent", "   ")]
+    [InlineData("custom-agent", "UpperCase")]
+    [InlineData("custom-agent", "has space")]
+    [InlineData("custom-agent", "has/slash")]
+    [InlineData("custom-agent", "-bad")]
+    public void Resolve_harness_and_driver_rejects_invalid_format(string rawHarness, string? rawDriverKey)
+    {
+        var ex = Should.Throw<AgentInstanceException>(() =>
+            RegisterAgentInstanceCommandHandler.ResolveHarnessAndDriver(rawHarness, rawDriverKey));
+        ex.Kind.ShouldBe(FailureKind.Invalid);
+        ex.Code.ShouldBe(FailureCodes.InvalidRequest);
+    }
+
+    [Fact]
+    public void Register_command_deserializes_optional_driver_key()
+    {
+        var withoutDriver = JsonSerializer.Deserialize<RegisterAgentInstanceCommand>(
+            """{"hostAppId":"metis","hostAppName":"Metis","bindingKey":"k1","os":"macos","harness":"metis-work","repositoryIds":[]}""",
+            Web).ShouldNotBeNull();
+        withoutDriver.DriverKey.ShouldBeNull();
+
+        var withDriver = JsonSerializer.Deserialize<RegisterAgentInstanceCommand>(
+            """{"hostAppId":"metis","hostAppName":"Metis","bindingKey":"k1","os":"macos","harness":"custom-agent","driverKey":"custom-driver","repositoryIds":[]}""",
+            Web).ShouldNotBeNull();
+        withDriver.DriverKey.ShouldBe("custom-driver");
+    }
 }

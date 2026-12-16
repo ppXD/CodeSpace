@@ -41,11 +41,17 @@ public sealed class AgentInstancesController(IMediator mediator) : ControllerBas
     public async Task<IActionResult> Grants(Guid id, [FromBody] GrantsInput body, CancellationToken ct) =>
         Ok(await mediator.Send(new ReplaceAgentInstanceGrantsCommand(id, body.Version, body.RepositoryIds), ct));
 
-    public sealed record StateInput(long Version, string? PauseReason = null, bool? AutoAcceptEnabled = null);
+    public sealed record StateInput(long Version, string? PauseReason = null, bool? AutoAcceptEnabled = null, string? Model = null);
+    public sealed record TrialInput(string? Prompt = null, Guid? RequestId = null);
 
     [HttpPatch("{id:guid}/settings")]
     public async Task<IActionResult> Settings(Guid id, [FromBody] StateInput body, CancellationToken ct) =>
-        Ok(await mediator.Send(new ChangeAgentInstanceStateCommand(id, body.Version, "settings", AutoAcceptEnabled: body.AutoAcceptEnabled), ct));
+        Ok(await mediator.Send(new ChangeAgentInstanceStateCommand(id, body.Version, "settings",
+            AutoAcceptEnabled: body.AutoAcceptEnabled, Model: body.Model), ct));
+
+    [HttpPost("{id:guid}/trials")]
+    public async Task<IActionResult> SubmitTrial(Guid id, [FromBody] TrialInput? body, CancellationToken ct) =>
+        Ok(await mediator.Send(new SubmitAgentInstanceTrialCommand(id, body?.Prompt, body?.RequestId), ct));
 
     [HttpPost("{id:guid}/{operation:regex(^(pause|resume|revoke)$)}")]
     public async Task<IActionResult> Change(Guid id, string operation, [FromBody] StateInput body, CancellationToken ct) =>

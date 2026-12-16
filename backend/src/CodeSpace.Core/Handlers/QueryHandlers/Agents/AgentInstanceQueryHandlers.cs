@@ -52,7 +52,7 @@ public sealed class AgentInstanceQueryHandlers(AgentInstanceProjection projectio
                 .Select(r => r.Id).ToListAsync(ct);
             foreach (var entry in mapped)
             {
-                if (entry.Repo is not Guid repo || !allowed.Contains(repo)) continue;
+                if (entry.Repo is Guid repo && !allowed.Contains(repo)) continue;
                 if (result.Count == InstanceCursor.Size)
                 {
                     next = InstanceCursor.Format(result[^1].CreatedAt, result[^1].AgentRunId);
@@ -72,8 +72,34 @@ public sealed class AgentInstanceQueryHandlers(AgentInstanceProjection projectio
         if (result.Count == 0) return new([], next);
         var ids = result.Select(r => r.AgentRunId).ToArray();
         var events = (await db.AgentRunDispatchEvent.Where(e => ids.Contains(e.AgentRunId)).OrderBy(e => e.EventSeq)
-            .Select(e => new { e.AgentRunId, e.EventSeq, e.EventKind, e.CreatedAt }).ToListAsync(ct))
-            .ToLookup(e => e.AgentRunId, e => new AgentInstanceRunEventDto(e.EventSeq, e.EventKind, e.CreatedAt));
+            .Select(e => new { e.AgentRunId, e.EventSeq, e.EventKind, e.CreatedAt, e.PayloadJson }).ToListAsync(ct))
+            .ToLookup(e => e.AgentRunId, e => new AgentInstanceRunEventDto(e.EventSeq, e.EventKind, e.CreatedAt, ExtractEventMessage(e.PayloadJson)));
         return new(result.Select(r => r with { Events = events[r.AgentRunId].ToArray() }).ToArray(), next);
+    }
+
+    private static string? ExtractEventMessage(string? payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            foreach (var key in new[] { "message", "summary", "reason" })
+            {
+                if (doc.RootElement.TryGetProperty(key, out var prop) && prop.ValueKind == JsonValueKind.String)
+                {
+                    var text = prop.GetString()?.Trim();
+                    if (!string.IsNullOrEmpty(text)) return text;
+                }
+            }
+            if (doc.RootElement.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object
+                && result.TryGetProperty("summary", out var summary) && summary.ValueKind == JsonValueKind.String)
+            {
+                var text = summary.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(text)) return text;
+            }
+        }
+        catch (JsonException) { }
+        return null;
     }
 }

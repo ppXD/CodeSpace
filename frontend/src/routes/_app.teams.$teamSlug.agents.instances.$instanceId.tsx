@@ -2,7 +2,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { agentInstancesApi as api } from "@/api/agentInstances";
-import { AgentSectionTabs } from "@/components/agents/instances/AgentSectionTabs";
 import { InstanceDetail } from "@/components/agents/instances/InstanceDetail";
 import { validateInstanceSearch } from "@/components/agents/instances/instanceSearch";
 import { InstanceLoadState } from "@/components/agents/instances/InstanceLoadState";
@@ -35,9 +34,19 @@ function DetailPage() {
       <div className="ct-crumbs"><Link className="crumb-link" to="/teams/$teamSlug/agents/instances" params={{ teamSlug }} search={search}>
         <ArrowLeft size={14}/> Back to agent instances</Link></div>
       <div className="ct-title-row"><h1 className="ct-title">Agent instance details</h1>
-        <button className="btn" aria-label="Refresh agent instance" title="Refresh agent instance" disabled={!team || detail.isFetching} onClick={refresh}><RefreshCw size={14}/></button>
+        <div className="ct-actions">
+          <button
+            type="button"
+            className="btn btn-icon"
+            aria-label="Refresh agent instance"
+            title="Refresh agent instance"
+            disabled={!team || detail.isFetching}
+            onClick={refresh}
+          >
+            <RefreshCw size={14} className={detail.isFetching ? "ai-spin" : undefined} aria-hidden="true" />
+          </button>
+        </div>
       </div>
-      <AgentSectionTabs section="instances" teamSlug={teamSlug} search={search}/>
     </div>
     <div className="ct-body">
       {detail.isError ? <InstanceLoadState status={loadFailure(detail.error)} onRetry={() => detail.refetch()}/> :
