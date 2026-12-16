@@ -42,7 +42,7 @@ public sealed record CreateBoardCommand : ICommand<BoardSummary>, IRequireTeamPe
     public string? Description { get; init; }
     public BoardCompletionPolicy DefaultCompletionPolicy { get; init; } = BoardCompletionPolicy.ExternalConfirm;
     public int DefaultLeaseTtlSeconds { get; init; } = 1800;
-    public int SortOrder { get; init; }
+    public int? SortOrder { get; init; }
 }
 
 public sealed record UpdateBoardCommand : ICommand<BoardSummary>, IRequireTeamPermission
@@ -60,6 +60,13 @@ public sealed record DeleteBoardCommand : ICommand<Unit>, IRequireTeamPermission
 {
     public string RequiredPermission => TeamPermissions.BoardsWrite;
     public required Guid BoardId { get; init; }
+}
+
+public sealed record ReorderBoardsCommand : ICommand<IReadOnlyList<BoardSummary>>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid GroupId { get; init; }
+    public required IReadOnlyList<Guid> BoardIds { get; init; }
 }
 
 // ── Dispatch / Leases (Local Plugin) ───────────────────────────────────────────

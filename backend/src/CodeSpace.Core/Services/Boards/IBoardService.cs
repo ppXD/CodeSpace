@@ -24,7 +24,7 @@ public sealed record CreateBoardInput
     public string? Description { get; init; }
     public BoardCompletionPolicy DefaultCompletionPolicy { get; init; } = BoardCompletionPolicy.ExternalConfirm;
     public int DefaultLeaseTtlSeconds { get; init; } = 1800;
-    public int SortOrder { get; init; }
+    public int? SortOrder { get; init; }
 }
 
 public sealed record UpdateBoardInput
@@ -105,6 +105,7 @@ public interface IBoardService
     Task<BoardSummary?> GetBoardAsync(Guid teamId, Guid boardId, CancellationToken cancellationToken);
     Task<BoardSummary> CreateBoardAsync(Guid teamId, CreateBoardInput input, Guid actorUserId, CancellationToken cancellationToken);
     Task<BoardSummary> UpdateBoardAsync(Guid teamId, Guid boardId, UpdateBoardInput input, Guid actorUserId, CancellationToken cancellationToken);
+    Task<IReadOnlyList<BoardSummary>> ReorderBoardsAsync(Guid teamId, Guid groupId, IReadOnlyList<Guid> boardIds, Guid actorUserId, CancellationToken cancellationToken);
     Task DeleteBoardAsync(Guid teamId, Guid boardId, Guid actorUserId, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<BoardCardDto>> ListCardsAsync(Guid teamId, ListBoardCardsFilter filter, CancellationToken cancellationToken);

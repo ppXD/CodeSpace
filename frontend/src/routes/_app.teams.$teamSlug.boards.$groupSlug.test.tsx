@@ -16,6 +16,7 @@ const {
   updateBoardMutate,
   updateGroupMutate,
   deleteBoardMutate,
+  reorderBoardsMutate,
 } = vi.hoisted(() => ({
   navigateMock: vi.fn(),
   groupQueryState: {
@@ -54,6 +55,7 @@ const {
   updateBoardMutate: vi.fn(),
   updateGroupMutate: vi.fn(),
   deleteBoardMutate: vi.fn(),
+  reorderBoardsMutate: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-router", async (importOriginal) => {
@@ -90,6 +92,7 @@ vi.mock("@/hooks/use-boards", () => ({
     createBoard: { mutateAsync: vi.fn(), isPending: false },
     updateBoard: { mutateAsync: updateBoardMutate, isPending: false },
     deleteBoard: { mutateAsync: deleteBoardMutate, isPending: false },
+    reorderBoards: { mutate: reorderBoardsMutate, isPending: false },
   }),
 }));
 
@@ -365,8 +368,9 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
     expect(cardsQueryState.fetchNextPage).toHaveBeenCalledTimes(1);
 
-    // Selecting Status forwards status=PendingDispatch directly to server query.
-    fireEvent.change(screen.getByLabelText("Filter by status"), { target: { value: "PendingDispatch" } });
+    // Selecting Status via the custom status popover forwards status=PendingDispatch directly to server query.
+    fireEvent.click(screen.getByRole("button", { name: "Filter by status" }));
+    fireEvent.click(screen.getByRole("option", { name: "Pending dispatch" }));
     expect(cardsPageCallSpy).toHaveBeenLastCalledWith(
       "board-1",
       expect.objectContaining({ status: "PendingDispatch" }),
@@ -425,5 +429,166 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps New board outside the scrollable tablist and reveals the overlay scrollbar only while scrolling", () => {
+    const manyBoards = Array.from({ length: 10 }, (_, idx) =>
+      makeBoard({ id: `board-${idx}`, slug: `board-${idx}`, name: `Board ${idx + 1}` }),
+    );
+    groupQueryState.data = { group: makeGroup({ boardCount: 10 }), boards: manyBoards };
+
+    vi.useFakeTimers();
+    try {
+      const { container } = render(<BoardGroupPage />);
+      const tablist = screen.getByRole("tablist", { name: "Boards in group" });
+      const newBoardBtn = screen.getByRole("button", { name: /New board/i });
+      const bar = container.querySelector(".brd-tabs-bar")!;
+
+      // "+ New board" is a sibling of the scrollable tab container so it stays pinned on overflow.
+      expect(tablist.contains(newBoardBtn)).toBe(false);
+      expect(bar.contains(newBoardBtn)).toBe(true);
+
+      // Simulate horizontal overflow: overlay scrollbar stays hidden while idle.
+      Object.defineProperty(tablist, "clientWidth", { configurable: true, value: 400 });
+      Object.defineProperty(tablist, "scrollWidth", { configurable: true, value: 1200 });
+      fireEvent(window, new Event("resize"));
+
+      expect(bar.getAttribute("data-overflow")).toBe("true");
+      expect(bar.getAttribute("data-scrolling")).toBeNull();
+      expect(screen.getByRole("button", { name: "Scroll boards right" })).toBeTruthy();
+
+      // Wheel scrolling translates deltaY to scrollLeft and reveals the overlay scrollbar temporarily.
+      fireEvent.wheel(tablist, { deltaY: 120, deltaX: 0 });
+      expect(tablist.scrollLeft).toBe(120);
+      expect(bar.getAttribute("data-scrolling")).toBe("true");
+      expect(screen.getByRole("button", { name: "Scroll boards left" })).toBeTruthy();
+
+      // After idle timeout, overlay scrollbar hides cleanly again.
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(bar.getAttribute("data-scrolling")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reorders tabs by drag-and-drop (A after C -> B C A D, adjacent A onto B -> B A C D) and disables drag for Viewers", () => {
+    const boards = [
+      makeBoard({ id: "b-a", slug: "a", name: "A" }),
+      makeBoard({ id: "b-b", slug: "b", name: "B" }),
+      makeBoard({ id: "b-c", slug: "c", name: "C" }),
+      makeBoard({ id: "b-d", slug: "d", name: "D" }),
+    ];
+    groupQueryState.data = { group: makeGroup({ id: "group-1", boardCount: 4 }), boards };
+
+    const { rerender } = render(<BoardGroupPage />);
+    const tabA = screen.getByRole("tab", { name: /^A/ });
+    const tabC = screen.getByRole("tab", { name: /^C/ });
+    expect(tabA.getAttribute("draggable")).toBe("true");
+
+    // Mock tabC bounding rect [200..300] so clientX=280 lands on the right half ("after C").
+    vi.spyOn(tabC, "getBoundingClientRect").mockReturnValue({
+      left: 200,
+      right: 300,
+      width: 100,
+      top: 0,
+      bottom: 36,
+      height: 36,
+      x: 200,
+      y: 0,
+      toJSON: () => ({}),
+    });
+
+    // 1. Move A after C -> [B, C, A, D], and active tab stays locked on A (even when URL has no `?board=` yet).
+    expect(tabA.getAttribute("aria-selected")).toBe("true");
+    fireEvent.dragStart(tabA);
+    fireEvent.dragOver(tabC, { clientX: 280 });
+    expect(tabC.getAttribute("data-drop-position")).toBe("after");
+    fireEvent.drop(tabC, { clientX: 280 });
+    expect(reorderBoardsMutate).toHaveBeenLastCalledWith({
+      groupId: "group-1",
+      boardIds: ["b-b", "b-c", "b-a", "b-d"],
+    });
+    expect(navigateMock).toHaveBeenCalledWith(expect.objectContaining({
+      search: expect.objectContaining({ board: "a" }),
+      replace: true,
+    }));
+
+    // Simulate the optimistic reorder [B, C, A, D] arriving BEFORE URL search updates: focus MUST remain on A, not B!
+    groupQueryState.data = {
+      group: makeGroup({ id: "group-1", boardCount: 4 }),
+      boards: [boards[1], boards[2], boards[0], boards[3]],
+    };
+    rerender(<BoardGroupPage />);
+    expect(screen.getByRole("tab", { name: /^A/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: /^B/ }).getAttribute("aria-selected")).toBe("false");
+
+    // Restore original order for the adjacent-swap test below.
+    groupQueryState.data = { group: makeGroup({ id: "group-1", boardCount: 4 }), boards };
+    rerender(<BoardGroupPage />);
+
+    // 2. Move A onto immediate neighbor B (even left half) -> swaps to [B, A, C, D]
+    const freshTabA = screen.getByRole("tab", { name: /^A/ });
+    const freshTabB = screen.getByRole("tab", { name: /^B/ });
+    vi.spyOn(freshTabB, "getBoundingClientRect").mockReturnValue({
+      left: 100,
+      right: 200,
+      width: 100,
+      top: 0,
+      bottom: 36,
+      height: 36,
+      x: 100,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    fireEvent.dragStart(freshTabA);
+    fireEvent.dragOver(freshTabB, { clientX: 110 });
+    expect(freshTabB.getAttribute("data-drop-position")).toBe("after");
+    fireEvent.drop(freshTabB, { clientX: 110 });
+    expect(reorderBoardsMutate).toHaveBeenLastCalledWith({
+      groupId: "group-1",
+      boardIds: ["b-b", "b-a", "b-c", "b-d"],
+    });
+
+    // 3. Viewer role cannot drag tabs.
+    permissionsState.canWrite = false;
+    rerender(<BoardGroupPage />);
+    expect(screen.getByRole("tab", { name: /^A/ }).getAttribute("draggable")).toBe("false");
+  });
+
+  it("keeps focus locked on the viewed board when another teammate reorders tabs during background polling, and falls back if deleted", () => {
+    const boards = [
+      makeBoard({ id: "b-a", slug: "a", name: "A" }),
+      makeBoard({ id: "b-b", slug: "b", name: "B" }),
+      makeBoard({ id: "b-c", slug: "c", name: "C" }),
+      makeBoard({ id: "b-d", slug: "d", name: "D" }),
+    ];
+    // No `?board=` in URL: user implicitly lands on boards[0] (A).
+    searchParamsState.board = undefined;
+    groupQueryState.data = { group: makeGroup({ id: "group-1", boardCount: 4 }), boards };
+
+    const { rerender } = render(<BoardGroupPage />);
+    expect(screen.getByRole("tab", { name: /^A/ }).getAttribute("aria-selected")).toBe("true");
+
+    // Another teammate reorders [A, B, C, D] -> [B, C, A, D] and our next poll receives the new list.
+    groupQueryState.data = {
+      group: makeGroup({ id: "group-1", boardCount: 4 }),
+      boards: [boards[1], boards[2], boards[0], boards[3]],
+    };
+    rerender(<BoardGroupPage />);
+
+    // Tab order updates to [B, C, A, D], while active focus stays calmly on A instead of jumping to B.
+    expect(screen.getAllByRole("tab").map((t) => t.textContent?.replace(/\d+$/, "").trim())).toEqual(["B", "C", "A", "D"]);
+    expect(screen.getByRole("tab", { name: /^A/ }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: /^B/ }).getAttribute("aria-selected")).toBe("false");
+
+    // If A is deleted by a teammate, focus falls back cleanly to the new first board (B).
+    groupQueryState.data = {
+      group: makeGroup({ id: "group-1", boardCount: 3 }),
+      boards: [boards[1], boards[2], boards[3]],
+    };
+    rerender(<BoardGroupPage />);
+    expect(screen.getByRole("tab", { name: /^B/ }).getAttribute("aria-selected")).toBe("true");
   });
 });

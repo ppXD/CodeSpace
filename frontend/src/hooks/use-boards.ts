@@ -302,5 +302,59 @@ export function useBoardMutations() {
         onBoardChanged();
       },
     }),
+    reorderBoards: useMutation({
+      mutationFn: ({ groupId, boardIds }: { groupId: string; boardIds: string[] }) =>
+        boardsApi.reorderBoards(groupId, boardIds),
+      onMutate: async ({ groupId, boardIds }) => {
+        await qc.cancelQueries({ queryKey: ["board-group"] });
+        await qc.cancelQueries({ queryKey: ["boards"] });
+
+        const previousGroups = qc.getQueriesData<BoardGroupDetail>({ queryKey: ["board-group"] });
+        const previousBoards = qc.getQueriesData<BoardSummary[]>({ queryKey: ["boards"] });
+
+        const reorderList = (list: BoardSummary[]): BoardSummary[] => {
+          const byId = new Map(list.map((b) => [b.id, b]));
+          const seen = new Set<string>();
+          const ordered: BoardSummary[] = [];
+          for (const id of boardIds) {
+            const match = byId.get(id);
+            if (match && !seen.has(id)) {
+              seen.add(id);
+              ordered.push({ ...match, sortOrder: ordered.length });
+            }
+          }
+          for (const b of list) {
+            if (!seen.has(b.id)) {
+              ordered.push({ ...b, sortOrder: ordered.length });
+            }
+          }
+          return ordered;
+        };
+
+        for (const [key, data] of previousGroups) {
+          if (data?.group.id === groupId) {
+            qc.setQueryData<BoardGroupDetail>(key, { ...data, boards: reorderList(data.boards) });
+          }
+        }
+        for (const [key, data] of previousBoards) {
+          if (data && data.some((b) => b.groupId === groupId)) {
+            const groupBoards = reorderList(data.filter((b) => b.groupId === groupId));
+            let gi = 0;
+            qc.setQueryData<BoardSummary[]>(
+              key,
+              data.map((b) => (b.groupId === groupId ? groupBoards[gi++] : b)),
+            );
+          }
+        }
+
+        return { previousGroups, previousBoards };
+      },
+      onError: (_err, _vars, ctx) => {
+        if (!ctx) return;
+        for (const [key, data] of ctx.previousGroups) qc.setQueryData(key, data);
+        for (const [key, data] of ctx.previousBoards) qc.setQueryData(key, data);
+      },
+      onSettled: () => onBoardChanged(),
+    }),
   };
 }

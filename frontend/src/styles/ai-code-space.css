@@ -7678,6 +7678,7 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   border-bottom: 1px solid var(--line);
   background: var(--panel);
   flex-shrink: 0;
+  min-width: 0;
 }
 
 /* Reserve space for AppShell's floating chat reopen button when the right chat rail is closed. */
@@ -7726,21 +7727,119 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   margin-left: auto;
 }
 
+.acs-root .brd-tabs-bar {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  min-width: 0;
+}
+
+.acs-root .brd-tabs-scroll-wrap {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
 .acs-root .brd-tabs {
   display: flex;
   align-items: center;
   gap: 4px;
   overflow-x: auto;
+  overflow-y: hidden;
+  min-width: 0;
+  flex: 0 1 auto;
   padding-bottom: 1px;
-  /* Tabs still scroll sideways (trackpad / shift+wheel) but without a chunky scrollbar under the header. */
+  /* Native scrollbar stays hidden; a sleek overlay indicator fades in only while scrolling. */
   scrollbar-width: none;
 }
 
-.acs-root .brd-tabs::-webkit-scrollbar { display: none; }
+.acs-root .brd-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.acs-root .brd-tabs-scrollbar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 6px;
+  z-index: 3;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 200ms var(--ease);
+}
+
+.acs-root .brd-tabs-bar[data-scrolling="true"] .brd-tabs-scrollbar {
+  opacity: 1;
+}
+
+.acs-root .brd-tabs-scrollbar-thumb {
+  position: absolute;
+  bottom: 1px;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink-2) 28%, transparent);
+  pointer-events: none;
+  cursor: grab;
+  transition: height 120ms var(--ease), background 120ms var(--ease);
+}
+
+.acs-root .brd-tabs-bar[data-scrolling="true"] .brd-tabs-scrollbar-thumb {
+  pointer-events: auto;
+}
+
+.acs-root .brd-tabs-scrollbar-thumb:hover,
+.acs-root .brd-tabs-bar[data-dragging="true"] .brd-tabs-scrollbar-thumb {
+  height: 4px;
+  background: color-mix(in srgb, var(--ink-2) 44%, transparent);
+}
+
+.acs-root .brd-tabs-bar[data-dragging="true"] .brd-tabs-scrollbar-thumb {
+  cursor: grabbing;
+}
+
+.acs-root .brd-tabs-nav {
+  appearance: none;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 2;
+  width: 32px;
+  border: none;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-2);
+  cursor: pointer;
+  transition: color var(--dur) var(--ease);
+}
+
+.acs-root .brd-tabs-nav:hover {
+  color: var(--ink);
+}
+
+.acs-root .brd-tabs-nav-left {
+  left: 0;
+  justify-content: flex-start;
+  padding-left: 2px;
+  background: linear-gradient(90deg, var(--panel) 75%, transparent);
+}
+
+.acs-root .brd-tabs-nav-right {
+  right: 0;
+  justify-content: flex-end;
+  padding-right: 2px;
+  background: linear-gradient(270deg, var(--panel) 75%, transparent);
+}
 
 .acs-root .brd-tab-count { white-space: nowrap; }
 
 .acs-root .brd-tab {
+  position: relative;
   appearance: none;
   border: none;
   border-bottom: 2px solid transparent;
@@ -7754,7 +7853,8 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   align-items: center;
   gap: 6px;
   white-space: nowrap;
-  transition: color var(--dur) var(--ease), border-color var(--dur) var(--ease);
+  flex-shrink: 0;
+  transition: color var(--dur) var(--ease), border-color var(--dur) var(--ease), opacity var(--dur) var(--ease);
 }
 
 .acs-root .brd-tab:hover {
@@ -7764,6 +7864,31 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
 .acs-root .brd-tab[data-active="true"] {
   color: var(--ink);
   border-bottom-color: var(--accent);
+}
+
+.acs-root .brd-tab[data-dragging="true"] {
+  opacity: 0.4;
+  cursor: grabbing;
+}
+
+.acs-root .brd-tab[data-drop-position="before"]::after,
+.acs-root .brd-tab[data-drop-position="after"]::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.acs-root .brd-tab[data-drop-position="before"]::after {
+  left: -3px;
+}
+
+.acs-root .brd-tab[data-drop-position="after"]::after {
+  right: -3px;
 }
 
 .acs-root .brd-tab-count {
@@ -7776,8 +7901,21 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
 }
 
 .acs-root .brd-tab-add {
+  position: relative;
+  flex: 0 0 auto;
+  align-self: flex-start;
   color: var(--accent);
   border-bottom-color: transparent;
+}
+
+.acs-root .brd-tabs-bar[data-overflow="true"] .brd-tab-add::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 1px;
+  background: var(--line);
 }
 
 .acs-root .brd-toolbar {
@@ -7816,8 +7954,8 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   position: relative;
   display: inline-flex;
   align-items: center;
-  flex: 1 1 180px;
-  max-width: 260px;
+  flex: 1 1 260px;
+  max-width: 340px;
   min-width: 120px;
 }
 
@@ -7872,6 +8010,33 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   color: var(--ink);
 }
 
+.acs-root .brd-toolbar .filterpill-root {
+  display: inline-flex;
+  align-items: center;
+}
+
+.acs-root .brd-toolbar .filterpill {
+  height: 30px;
+  border-radius: 7px;
+  box-shadow: var(--shadow-1);
+}
+
+.acs-root .brd-toolbar .filterpill-main {
+  height: 28px;
+  padding: 0 8px 0 10px;
+  gap: 6px;
+  justify-content: center;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.acs-root .brd-toolbar .filterpill-label {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+  transform: translateY(1px);
+}
+
 .acs-root .brd-toggle-pill {
   appearance: none;
   height: 30px;
@@ -7882,13 +8047,22 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   cursor: pointer;
   white-space: nowrap;
   box-shadow: var(--shadow-1);
   transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+
+.acs-root .brd-toggle-pill > span {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+  transform: translateY(1px);
 }
 
 .acs-root .brd-toggle-pill:hover {
@@ -7902,21 +8076,27 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   color: var(--accent);
 }
 
-.acs-root .brd-status-select {
-  height: 30px;
-  padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: var(--panel);
-  color: var(--ink-2);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  box-shadow: var(--shadow-1);
+.acs-root .brd-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
 }
 
-.acs-root .brd-status-select:hover {
-  border-color: var(--line-2);
+.acs-root .brd-status-dot[data-status="All"] {
+  border: 1.5px solid var(--muted-2);
+  background: transparent;
+}
+
+.acs-root .brd-status-dot[data-status="PendingDispatch"] { background: var(--muted); }
+.acs-root .brd-status-dot[data-status="InProgress"] { background: var(--wf-flow); }
+.acs-root .brd-status-dot[data-status="PendingReview"] { background: var(--warn); }
+.acs-root .brd-status-dot[data-status="Done"] { background: var(--good); }
+
+.acs-root .brd-status-check {
+  display: inline-flex;
+  color: var(--accent);
+  flex-shrink: 0;
 }
 
 .acs-root .brd-load-more-bar {

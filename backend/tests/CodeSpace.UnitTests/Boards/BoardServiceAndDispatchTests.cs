@@ -1066,4 +1066,49 @@ public class BoardServiceAndDispatchTests
         var numExact = await f.Boards.ListCardsPageAsync(f.TeamId, new ListBoardCardsFilter { BoardId = f.Board.Id, Search = "#12" }, CancellationToken.None);
         numExact.Items.Select(c => c.CardNumber).ShouldBe([12]);
     }
+
+    [Fact]
+    public async Task ReorderBoards_persists_sort_order_appends_new_boards_and_rejects_invalid_or_cross_group_ids()
+    {
+        var f = await CreateFixtureAsync();
+        await using var _ = f.Db;
+
+        // Seed 4 boards: A, B, C, D in a fresh group.
+        var group = await f.Boards.CreateGroupAsync(f.TeamId, new CreateBoardGroupInput { Name = "Tabs Group" }, f.AliceId, CancellationToken.None);
+        var a = await f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput { GroupId = group.Id, Name = "A" }, f.AliceId, CancellationToken.None);
+        var b = await f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput { GroupId = group.Id, Name = "B" }, f.AliceId, CancellationToken.None);
+        var c = await f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput { GroupId = group.Id, Name = "C" }, f.AliceId, CancellationToken.None);
+        var d = await f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput { GroupId = group.Id, Name = "D" }, f.AliceId, CancellationToken.None);
+
+        // Move A after C -> [B, C, A, D]
+        var reordered = await f.Boards.ReorderBoardsAsync(f.TeamId, group.Id, [b.Id, c.Id, a.Id, d.Id], f.AliceId, CancellationToken.None);
+        reordered.Select(x => x.Name).ShouldBe(["B", "C", "A", "D"]);
+        reordered.Select(x => x.SortOrder).ShouldBe([0, 1, 2, 3]);
+
+        // Group detail read reflects persisted order.
+        var detail = await f.Boards.GetGroupByRefAsync(f.TeamId, group.Slug, CancellationToken.None);
+        detail!.Boards.Select(x => x.Name).ShouldBe(["B", "C", "A", "D"]);
+
+        // Creating a new board E without explicit sortOrder appends at the end (SortOrder = 4).
+        var e = await f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput { GroupId = group.Id, Name = "E" }, f.AliceId, CancellationToken.None);
+        e.SortOrder.ShouldBe(4);
+        (await f.Boards.ListBoardsAsync(f.TeamId, group.Id, CancellationToken.None))
+            .Select(x => x.Name).ShouldBe(["B", "C", "A", "D", "E"]);
+
+        // Partial list preserves concurrently added boards at the end.
+        var partial = await f.Boards.ReorderBoardsAsync(f.TeamId, group.Id, [d.Id, a.Id, c.Id, b.Id], f.AliceId, CancellationToken.None);
+        partial.Select(x => x.Name).ShouldBe(["D", "A", "C", "B", "E"]);
+
+        // Reject empty, duplicate, Guid.Empty, and foreign-group board IDs.
+        (await Should.ThrowAsync<BoardException>(() => f.Boards.ReorderBoardsAsync(f.TeamId, group.Id, [], f.AliceId, CancellationToken.None)))
+            .Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+        (await Should.ThrowAsync<BoardException>(() => f.Boards.ReorderBoardsAsync(f.TeamId, group.Id, [a.Id, a.Id], f.AliceId, CancellationToken.None)))
+            .Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+        (await Should.ThrowAsync<BoardException>(() => f.Boards.ReorderBoardsAsync(f.TeamId, group.Id, [Guid.Empty], f.AliceId, CancellationToken.None)))
+            .Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+        (await Should.ThrowAsync<BoardException>(() => f.Boards.ReorderBoardsAsync(f.TeamId, group.Id, [f.Board.Id], f.AliceId, CancellationToken.None)))
+            .Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+        (await Should.ThrowAsync<BoardException>(() => f.Boards.ReorderBoardsAsync(Guid.NewGuid(), group.Id, [a.Id], f.AliceId, CancellationToken.None)))
+            .Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.NotFound);
+    }
 }

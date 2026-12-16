@@ -54,4 +54,11 @@ public class BoardGroupsController : ControllerBase
         var result = await _mediator.Send(command with { GroupId = groupId }, cancellationToken).ConfigureAwait(false);
         return Ok(result);
     }
+
+    [HttpPut("{groupId:guid}/boards/order")]
+    public async Task<IActionResult> ReorderBoards([FromRoute] Guid groupId, [FromBody] ReorderBoardsCommand command, CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(command with { GroupId = groupId }, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
 }

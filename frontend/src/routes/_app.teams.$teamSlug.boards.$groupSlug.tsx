@@ -8,7 +8,7 @@ import { BoardColumns } from "@/components/boards/BoardColumns";
 import { BoardGroupModal, BoardModal } from "@/components/boards/BoardModals";
 import { CardDetailDrawer } from "@/components/boards/CardDetailDrawer";
 import { FilterSelect } from "@/components/workflows/FilterSelect";
-import { useBoardCardsPage, useBoardGroup, useBoardGroups } from "@/hooks/use-boards";
+import { useBoardCardsPage, useBoardGroup, useBoardGroups, useBoardMutations } from "@/hooks/use-boards";
 import { TeamPermissions, useTeamPermissions } from "@/hooks/use-team-management";
 
 const CARD_STATUS_OPTIONS: Array<{ value: "" | BoardCardStatus; label: string }> = [
@@ -37,6 +37,7 @@ export function BoardGroupPage() {
   const { board: boardSlugParam, card: cardIdParam, archived: includeArchived } = Route.useSearch();
   const navigate = useNavigate();
   const canWrite = useTeamPermissions().can(TeamPermissions.BoardsWrite);
+  const { reorderBoards } = useBoardMutations();
 
   // Group switcher only needs names/board counts — no polling.
   const allGroupsQuery = useBoardGroups();
@@ -47,14 +48,31 @@ export function BoardGroupPage() {
   const boards = useMemo(() => groupQuery.data?.boards ?? [], [groupQuery.data?.boards]);
   const allGroups = useMemo(() => allGroupsQuery.data ?? [], [allGroupsQuery.data]);
 
+  // Keep focus locked to the current active board when tabs reorder (by self or by a teammate's
+  // background poll) while the URL has no explicit `?board=` parameter.
+  const [pinnedBoardId, setPinnedBoardId] = useState<string | null>(null);
+  const pinScope = `${groupSlug}|${boardSlugParam ?? ""}`;
+  const [prevPinScope, setPrevPinScope] = useState(pinScope);
+  if (pinScope !== prevPinScope) {
+    setPrevPinScope(pinScope);
+    setPinnedBoardId(null);
+  }
+  if (!boardSlugParam && boards.length > 0 && (!pinnedBoardId || !boards.some((b) => b.id === pinnedBoardId))) {
+    setPinnedBoardId(boards[0].id);
+  }
+
   const activeBoard = useMemo(() => {
     if (boards.length === 0) return null;
     if (boardSlugParam) {
       const hit = boards.find((b) => b.slug === boardSlugParam || b.id === boardSlugParam);
       if (hit) return hit;
     }
+    if (pinnedBoardId) {
+      const pinned = boards.find((b) => b.id === pinnedBoardId);
+      if (pinned) return pinned;
+    }
     return boards[0];
-  }, [boards, boardSlugParam]);
+  }, [boards, boardSlugParam, pinnedBoardId]);
 
   useEffect(() => {
     if (group && group.slug !== groupSlug) {
@@ -183,7 +201,10 @@ export function BoardGroupPage() {
   const editingBoardDeleted = Boolean(editingBoardTarget && !boards.some((b) => b.id === editingBoardTarget.id));
   const editingGroupDeleted = Boolean(editingGroupTarget && (!group || group.id !== editingGroupTarget.id));
 
-  const setSearch = (patch: Partial<{ board?: string; card?: string; archived?: boolean }>) =>
+  const setSearch = (
+    patch: Partial<{ board?: string; card?: string; archived?: boolean }>,
+    opts?: { replace?: boolean },
+  ) =>
     navigate({
       to: "/teams/$teamSlug/boards/$groupSlug",
       params: { teamSlug, groupSlug: group?.slug ?? groupSlug },
@@ -192,7 +213,18 @@ export function BoardGroupPage() {
         card: "card" in patch ? patch.card : cardIdParam,
         archived: "archived" in patch ? patch.archived : includeArchived,
       },
+      replace: opts?.replace,
     });
+
+  const handleReorderBoards = (boardIds: string[]) => {
+    if (!group) return;
+    if (activeBoard && !boardSlugParam) {
+      // Lock active tab synchronously so moving index 0 (or inserting before it) never jumps focus to the new boards[0].
+      setPinnedBoardId(activeBoard.id);
+      setSearch({ board: activeBoard.slug }, { replace: true });
+    }
+    reorderBoards.mutate({ groupId: group.id, boardIds });
+  };
 
   if (groupDeleted) return null;
 
@@ -353,35 +385,15 @@ export function BoardGroupPage() {
           </div>
         </div>
 
-        {/* Board tabs within group + "+ New board" at the end */}
-        <div className="brd-tabs" role="tablist" aria-label="Boards in group">
-          {boards.map((b) => {
-            const selected = activeBoard?.id === b.id;
-            return (
-              <button
-                key={b.id}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                className="brd-tab"
-                data-active={selected || undefined}
-                onClick={() => setSearch({ board: b.slug, card: undefined })}
-              >
-                <span>{b.name}</span>
-                <span className="brd-tab-count">{b.cardCount}</span>
-              </button>
-            );
-          })}
-          {canWrite && (
-            <button
-              type="button"
-              className="brd-tab brd-tab-add"
-              onClick={() => setCreateBoardOpen(true)}
-            >
-              <Ic.Plus size={12} /> New board
-            </button>
-          )}
-        </div>
+        {/* Board tabs within group: tabs scroll horizontally and support drag-and-drop reordering; "+ New board" follows last tab when space permits and pins right on overflow. */}
+        <BoardTabsBar
+          boards={boards}
+          activeBoardId={activeBoard?.id}
+          canWrite={canWrite}
+          onSelectBoard={(slug) => setSearch({ board: slug, card: undefined })}
+          onNewBoard={() => setCreateBoardOpen(true)}
+          onReorderBoards={canWrite ? handleReorderBoards : undefined}
+        />
       </header>
 
       {groupQuery.error && !groupNotFound && (
@@ -443,16 +455,7 @@ export function BoardGroupPage() {
                 )}
               </div>
 
-              <select
-                className="brd-status-select"
-                aria-label="Filter by status"
-                value={selectedStatus}
-                onChange={(e) => setSelectedStatus(e.target.value as BoardCardStatus | "")}
-              >
-                {CARD_STATUS_OPTIONS.map((opt) => (
-                  <option key={opt.value || "all"} value={opt.value}>{opt.label}</option>
-                ))}
-              </select>
+              <StatusFilterSelect value={selectedStatus} onChange={setSelectedStatus} />
 
               {(labelOptions.length > 0 || selectedLabels.length > 0) && (
                 <FilterSelect
@@ -599,5 +602,475 @@ export function BoardGroupPage() {
         />
       )}
     </section>
+  );
+}
+
+type DropPosition = "before" | "after";
+
+/**
+ * Pure insertion-based reorder helper.
+ * Example: ["A", "B", "C", "D"], draggedId="A", targetId="C", position="after" -> ["B", "C", "A", "D"].
+ * Returns null if the resulting order is unchanged.
+ */
+function computeReorderedBoardIds(
+  ids: readonly string[],
+  draggedId: string,
+  targetId: string,
+  position: DropPosition,
+): string[] | null {
+  if (draggedId === targetId) return null;
+  if (!ids.includes(draggedId) || !ids.includes(targetId)) return null;
+
+  const without = ids.filter((id) => id !== draggedId);
+  const targetIdx = without.indexOf(targetId);
+  if (targetIdx < 0) return null;
+
+  const insertIdx = position === "before" ? targetIdx : targetIdx + 1;
+  const next = [...without];
+  next.splice(insertIdx, 0, draggedId);
+
+  if (next.every((id, i) => id === ids[i])) return null;
+  return next;
+}
+
+/**
+ * Horizontal board tab bar:
+ * - When tabs fit, "+ New board" sits immediately after the last tab (flex: 0 1 auto scroll container).
+ * - When tabs overflow, only the tab list scrolls horizontally (wheel, trackpad, left/right arrows, and
+ *   an auto-hiding overlay scrollbar that appears only while scrolling/dragging) while "+ New board"
+ *   stays pinned to the right edge until room returns.
+ * - Users with write permission can drag tabs to reorder them (insertion-based with live drop indicator).
+ */
+function BoardTabsBar({ boards, activeBoardId, canWrite, onSelectBoard, onNewBoard, onReorderBoards }: {
+  boards: BoardSummary[];
+  activeBoardId: string | undefined;
+  canWrite: boolean;
+  onSelectBoard: (slug: string) => void;
+  onNewBoard: () => void;
+  onReorderBoards?: (boardIds: string[]) => void;
+}) {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const activeTabRef = useRef<HTMLButtonElement>(null);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dragRef = useRef<{ startX: number; startScrollLeft: number } | null>(null);
+  const draggedBoardIdRef = useRef<string | null>(null);
+  const [scrolling, setScrolling] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [draggedBoardId, setDraggedBoardId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ boardId: string; position: DropPosition } | null>(null);
+  const [scrollState, setScrollState] = useState({
+    overflow: false,
+    left: false,
+    right: false,
+    thumbWidthPct: 0,
+    thumbLeftPct: 0,
+  });
+
+  const canReorder = Boolean(canWrite && onReorderBoards && boards.length > 1);
+
+  const clearTabDrag = () => {
+    draggedBoardIdRef.current = null;
+    setDraggedBoardId(null);
+    setDropTarget(null);
+  };
+
+  const resolveDropPosition = (dragId: string, targetId: string, clientX: number, rect: DOMRect): DropPosition => {
+    const fromIdx = boards.findIndex((b) => b.id === dragId);
+    const toIdx = boards.findIndex((b) => b.id === targetId);
+    // Dropping onto an immediate neighbor always swaps cleanly regardless of which half the cursor lands on.
+    if (fromIdx >= 0 && toIdx === fromIdx + 1) return "after";
+    if (fromIdx >= 0 && toIdx === fromIdx - 1) return "before";
+    const midX = rect.left + rect.width / 2;
+    return clientX < midX ? "before" : "after";
+  };
+
+  const handleTabDragStart = (e: React.DragEvent<HTMLButtonElement>, boardId: string) => {
+    if (!canReorder) return;
+    draggedBoardIdRef.current = boardId;
+    setDraggedBoardId(boardId);
+    setDropTarget(null);
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = "move";
+      try {
+        e.dataTransfer.setData("text/plain", boardId);
+      } catch {
+        // Synthetic drag events in tests may omit writable dataTransfer.
+      }
+    }
+  };
+
+  const handleTabDragOver = (e: React.DragEvent<HTMLButtonElement>, targetBoardId: string) => {
+    const activeDragId = draggedBoardIdRef.current ?? draggedBoardId;
+    if (!canReorder || !activeDragId) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+
+    // Auto-scroll the tab list gently when dragging near its left/right edges.
+    const scroller = scrollRef.current;
+    if (scroller && scroller.scrollWidth > scroller.clientWidth + 1) {
+      const sRect = scroller.getBoundingClientRect();
+      const edgeZone = 44;
+      if (e.clientX < sRect.left + edgeZone) scroller.scrollLeft -= 16;
+      else if (e.clientX > sRect.right - edgeZone) scroller.scrollLeft += 16;
+    }
+
+    if (activeDragId === targetBoardId) {
+      setDropTarget((prev) => (prev === null ? prev : null));
+      return;
+    }
+
+    const pos = resolveDropPosition(activeDragId, targetBoardId, e.clientX, e.currentTarget.getBoundingClientRect());
+    const candidate = computeReorderedBoardIds(
+      boards.map((b) => b.id),
+      activeDragId,
+      targetBoardId,
+      pos,
+    );
+    if (!candidate) {
+      setDropTarget((prev) => (prev === null ? prev : null));
+      return;
+    }
+    setDropTarget((prev) =>
+      prev && prev.boardId === targetBoardId && prev.position === pos
+        ? prev
+        : { boardId: targetBoardId, position: pos },
+    );
+  };
+
+  const handleTabDrop = (e: React.DragEvent<HTMLButtonElement>, targetBoardId: string) => {
+    const activeDragId = draggedBoardIdRef.current ?? draggedBoardId;
+    if (!canReorder || !activeDragId || !onReorderBoards) {
+      clearTabDrag();
+      return;
+    }
+    e.preventDefault();
+    const pos = dropTarget && dropTarget.boardId === targetBoardId
+      ? dropTarget.position
+      : resolveDropPosition(activeDragId, targetBoardId, e.clientX, e.currentTarget.getBoundingClientRect());
+    const nextIds = computeReorderedBoardIds(
+      boards.map((b) => b.id),
+      activeDragId,
+      targetBoardId,
+      pos,
+    );
+    clearTabDrag();
+    if (nextIds) onReorderBoards(nextIds);
+  };
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    const scheduleHide = () => {
+      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = setTimeout(() => {
+        if (!dragRef.current) setScrolling(false);
+      }, 900);
+    };
+
+    const sync = (reveal = false) => {
+      const { scrollWidth, clientWidth, scrollLeft } = el;
+      const maxScroll = scrollWidth - clientWidth;
+      const overflow = maxScroll > 1;
+      const left = overflow && scrollLeft > 1;
+      const right = overflow && scrollLeft < maxScroll - 1;
+      const thumbWidthPct = overflow ? Math.max(12, Math.min(100, (clientWidth / scrollWidth) * 100)) : 0;
+      const ratio = overflow && maxScroll > 0 ? Math.max(0, Math.min(1, scrollLeft / maxScroll)) : 0;
+      const thumbLeftPct = overflow ? ratio * (100 - thumbWidthPct) : 0;
+
+      setScrollState((prev) =>
+        prev.overflow === overflow &&
+        prev.left === left &&
+        prev.right === right &&
+        Math.abs(prev.thumbWidthPct - thumbWidthPct) < 0.05 &&
+        Math.abs(prev.thumbLeftPct - thumbLeftPct) < 0.05
+          ? prev
+          : { overflow, left, right, thumbWidthPct, thumbLeftPct },
+      );
+
+      if (reveal && overflow) {
+        setScrolling(true);
+        scheduleHide();
+      } else if (!overflow) {
+        setScrolling(false);
+      }
+    };
+
+    sync(false);
+
+    const onScroll = () => sync(true);
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth + 1) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.deltaY !== 0) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+        sync(true);
+      } else if (e.deltaX !== 0) {
+        sync(true);
+      }
+    };
+
+    el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("wheel", onWheel, { passive: false });
+
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => sync(false));
+      ro.observe(el);
+      if (el.parentElement) ro.observe(el.parentElement);
+    }
+    const onResize = () => sync(false);
+    window.addEventListener("resize", onResize);
+
+    return () => {
+      if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+      el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("wheel", onWheel);
+      ro?.disconnect();
+      window.removeEventListener("resize", onResize);
+    };
+  }, [boards, canWrite]);
+
+  useEffect(() => {
+    const tab = activeTabRef.current;
+    if (tab && typeof tab.scrollIntoView === "function") {
+      tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [activeBoardId, boards.length]);
+
+  const scrollByDelta = (delta: number) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (typeof el.scrollBy === "function") {
+      el.scrollBy({ left: delta, behavior: "smooth" });
+    } else {
+      el.scrollLeft += delta;
+    }
+  };
+
+  const handleThumbPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    if (!el || el.scrollWidth <= el.clientWidth + 1) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    dragRef.current = { startX: e.clientX, startScrollLeft: el.scrollLeft };
+    setDragging(true);
+    setScrolling(true);
+    if (typeof e.currentTarget.setPointerCapture === "function") {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    }
+  };
+
+  const handleThumbPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    const el = scrollRef.current;
+    if (!drag || !el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    if (maxScroll <= 0) return;
+    const trackWidth = el.clientWidth;
+    const thumbPx = (scrollState.thumbWidthPct / 100) * trackWidth;
+    const usableTrack = Math.max(1, trackWidth - thumbPx);
+    const deltaX = e.clientX - drag.startX;
+    el.scrollLeft = drag.startScrollLeft + (deltaX / usableTrack) * maxScroll;
+  };
+
+  const handleThumbPointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return;
+    dragRef.current = null;
+    setDragging(false);
+    if (typeof e.currentTarget.releasePointerCapture === "function" && e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (hideTimerRef.current) clearTimeout(hideTimerRef.current);
+    hideTimerRef.current = setTimeout(() => setScrolling(false), 900);
+  };
+
+  const showOverlayBar = scrollState.overflow && (scrolling || dragging);
+
+  return (
+    <div
+      className="brd-tabs-bar"
+      data-overflow={scrollState.overflow || undefined}
+      data-scrolling={showOverlayBar || undefined}
+      data-dragging={dragging || undefined}
+    >
+      <div className="brd-tabs-scroll-wrap">
+        {scrollState.left && (
+          <button
+            type="button"
+            className="brd-tabs-nav brd-tabs-nav-left"
+            onClick={() => scrollByDelta(-240)}
+            aria-label="Scroll boards left"
+          >
+            <Ic.ChevronLeft size={13} />
+          </button>
+        )}
+        <div
+          ref={scrollRef}
+          className="brd-tabs"
+          role="tablist"
+          aria-label="Boards in group"
+        >
+          {boards.map((b) => {
+            const selected = activeBoardId === b.id;
+            const isDragged = draggedBoardId === b.id;
+            const dropPos = dropTarget?.boardId === b.id ? dropTarget.position : undefined;
+            return (
+              <button
+                key={b.id}
+                ref={selected ? activeTabRef : undefined}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                draggable={canReorder}
+                className="brd-tab"
+                data-active={selected || undefined}
+                data-dragging={isDragged || undefined}
+                data-drop-position={dropPos}
+                onClick={() => onSelectBoard(b.slug)}
+                onDragStart={(e) => handleTabDragStart(e, b.id)}
+                onDragOver={(e) => handleTabDragOver(e, b.id)}
+                onDrop={(e) => handleTabDrop(e, b.id)}
+                onDragEnd={clearTabDrag}
+              >
+                <span>{b.name}</span>
+                <span className="brd-tab-count">{b.cardCount}</span>
+              </button>
+            );
+          })}
+        </div>
+        {scrollState.right && (
+          <button
+            type="button"
+            className="brd-tabs-nav brd-tabs-nav-right"
+            onClick={() => scrollByDelta(240)}
+            aria-label="Scroll boards right"
+          >
+            <Ic.ChevronRight size={13} />
+          </button>
+        )}
+        {scrollState.overflow && (
+          <div className="brd-tabs-scrollbar" aria-hidden="true">
+            <div
+              className="brd-tabs-scrollbar-thumb"
+              style={{
+                width: `${scrollState.thumbWidthPct}%`,
+                left: `${scrollState.thumbLeftPct}%`,
+              }}
+              onPointerDown={handleThumbPointerDown}
+              onPointerMove={handleThumbPointerMove}
+              onPointerUp={handleThumbPointerEnd}
+              onPointerCancel={handleThumbPointerEnd}
+            />
+          </div>
+        )}
+      </div>
+
+      {canWrite && (
+        <button
+          type="button"
+          className="brd-tab brd-tab-add"
+          onClick={onNewBoard}
+        >
+          <Ic.Plus size={12} />
+          <span>New board</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Single-select status filter pill matching {@link FilterSelect}'s visual grammar and popover surface
+ * (avoids native `<select>` OS menus and misaligned glyphs).
+ */
+function StatusFilterSelect({ value, onChange }: {
+  value: "" | BoardCardStatus;
+  onChange: (next: "" | BoardCardStatus) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const active = CARD_STATUS_OPTIONS.find((opt) => opt.value === value);
+
+  return (
+    <div className="filterpill-root" ref={rootRef}>
+      <div className="filterpill" data-armed={value ? true : undefined}>
+        <button
+          type="button"
+          className="filterpill-main"
+          aria-label="Filter by status"
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          onClick={() => setOpen((o) => !o)}
+        >
+          {value && <span className="brd-status-dot" data-status={value} aria-hidden="true" />}
+          <span className="filterpill-label">{value && active ? active.label : "Status"}</span>
+          <span className="filterpill-caret" aria-hidden="true"><Ic.ChevronDown size={11} /></span>
+        </button>
+      </div>
+
+      {open && (
+        <div className="filterpop">
+          <div className="filterpop-head">
+            <span className="filterpop-head-label">Status</span>
+            {value && (
+              <button
+                type="button"
+                className="filterpop-head-clear"
+                onClick={() => {
+                  onChange("");
+                  setOpen(false);
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          <div className="filterpop-list" role="listbox" aria-label="Status">
+            {CARD_STATUS_OPTIONS.map((opt) => {
+              const selected = opt.value === value;
+              return (
+                <button
+                  key={opt.value || "all"}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  className="filterpop-opt"
+                  data-selected={selected || undefined}
+                  onClick={() => {
+                    onChange(opt.value);
+                    setOpen(false);
+                  }}
+                >
+                  <span className="brd-status-dot" data-status={opt.value || "All"} aria-hidden="true" />
+                  <span className="filterpop-opt-label">{opt.label}</span>
+                  {selected && (
+                    <span className="brd-status-check" aria-hidden="true"><Ic.Check size={12} /></span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
   );
 }

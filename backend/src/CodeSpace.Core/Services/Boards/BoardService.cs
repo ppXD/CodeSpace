@@ -385,6 +385,21 @@ public sealed class BoardService : IBoardService, IScopedDependency
             .ConfigureAwait(false)
             ?? throw BoardException.NotFound("Target board group not found.");
 
+        int sortOrder;
+        if (input.SortOrder.HasValue)
+        {
+            sortOrder = input.SortOrder.Value;
+        }
+        else
+        {
+            var maxSortOrder = await _db.Board.AsNoTracking()
+                .Where(b => b.GroupId == group.Id && b.TeamId == teamId && b.DeletedDate == null)
+                .Select(b => (int?)b.SortOrder)
+                .MaxAsync(cancellationToken)
+                .ConfigureAwait(false);
+            sortOrder = maxSortOrder.HasValue ? maxSortOrder.Value + 1 : 0;
+        }
+
         for (var attempt = 0; attempt < MaxSlugAllocationAttempts; attempt++)
         {
             var slug = await AllocateUniqueBoardSlugAsync(group.Id, name, cancellationToken).ConfigureAwait(false);
@@ -401,7 +416,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 DefaultCompletionPolicy = input.DefaultCompletionPolicy,
                 DefaultLeaseTtlSeconds = ttl,
                 NextCardNumber = 1,
-                SortOrder = input.SortOrder,
+                SortOrder = sortOrder,
                 CreatedDate = now,
                 CreatedBy = actorUserId,
                 LastModifiedDate = now,
@@ -490,6 +505,78 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
         await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
         return (await GetBoardAsync(teamId, board.Id, cancellationToken).ConfigureAwait(false))!;
+    }
+
+    public async Task<IReadOnlyList<BoardSummary>> ReorderBoardsAsync(Guid teamId, Guid groupId, IReadOnlyList<Guid> boardIds, Guid actorUserId, CancellationToken cancellationToken)
+    {
+        if (boardIds == null || boardIds.Count == 0)
+            throw BoardException.Invalid("boardIds must contain at least one board.");
+
+        var seen = new HashSet<Guid>();
+        foreach (var id in boardIds)
+        {
+            if (id == Guid.Empty)
+                throw BoardException.Invalid("boardIds cannot contain an empty GUID.");
+            if (!seen.Add(id))
+                throw BoardException.Invalid("boardIds cannot contain duplicates.");
+        }
+
+        // Hold parent group FOR SHARE -> child boards FOR NO KEY UPDATE (ORDER BY id ASC) matching DeleteGroupAsync lock order.
+        await using var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (_db.Database.IsNpgsql())
+        {
+            if (!await LockLiveGroupAsync(teamId, groupId, forUpdate: false, cancellationToken).ConfigureAwait(false))
+                throw BoardException.NotFound("Board group not found.");
+
+            await LockLiveGroupBoardsForUpdateAsync(teamId, groupId, cancellationToken).ConfigureAwait(false);
+        }
+
+        var groupExists = await _db.BoardGroup.AsNoTracking()
+            .AnyAsync(g => g.Id == groupId && g.TeamId == teamId && g.DeletedDate == null, cancellationToken)
+            .ConfigureAwait(false);
+        if (!groupExists)
+            throw BoardException.NotFound("Board group not found.");
+
+        var liveBoards = await _db.Board
+            .Where(b => b.GroupId == groupId && b.TeamId == teamId && b.DeletedDate == null)
+            .OrderBy(b => b.SortOrder).ThenBy(b => b.CreatedDate)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var byId = liveBoards.ToDictionary(b => b.Id);
+        foreach (var id in boardIds)
+        {
+            if (!byId.ContainsKey(id))
+                throw BoardException.Invalid("All boardIds must belong to the target board group.");
+        }
+
+        // Assign contiguous 0..N-1 sort orders: requested boards first, followed by any concurrently added boards.
+        var ordered = new List<Board>(liveBoards.Count);
+        foreach (var id in boardIds) ordered.Add(byId[id]);
+        foreach (var b in liveBoards)
+        {
+            if (!seen.Contains(b.Id)) ordered.Add(b);
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            if (ordered[i].SortOrder != i)
+            {
+                ordered[i].SortOrder = i;
+                ordered[i].LastModifiedDate = now;
+                ordered[i].LastModifiedBy = actorUserId;
+            }
+        }
+
+        await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+        if (tx != null)
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        return await ListBoardsAsync(teamId, groupId, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task DeleteBoardAsync(Guid teamId, Guid boardId, Guid actorUserId, CancellationToken cancellationToken)

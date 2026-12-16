@@ -87,6 +87,16 @@ public sealed class DeleteBoardCommandHandler : IRequestHandler<DeleteBoardComma
     }
 }
 
+public sealed class ReorderBoardsCommandHandler : IRequestHandler<ReorderBoardsCommand, IReadOnlyList<BoardSummary>>
+{
+    private readonly IBoardService _service;
+    private readonly ICurrentTeam _team;
+    private readonly ICurrentUser _user;
+    public ReorderBoardsCommandHandler(IBoardService service, ICurrentTeam team, ICurrentUser user) { _service = service; _team = team; _user = user; }
+    public Task<IReadOnlyList<BoardSummary>> Handle(ReorderBoardsCommand request, CancellationToken ct) =>
+        _service.ReorderBoardsAsync(_team.Id!.Value, request.GroupId, request.BoardIds, _user.Id!.Value, ct);
+}
+
 public sealed class ClaimBoardCardLeaseCommandHandler : IRequestHandler<ClaimBoardCardLeaseCommand, ClaimBoardCardLeaseResult?>
 {
     private readonly IBoardDispatchService _dispatch;

@@ -189,6 +189,12 @@ export const boardsApi = {
   deleteBoard: (boardId: string) =>
     fetchJson<void>(`/api/boards/${boardId}`, { method: "DELETE" }),
 
+  reorderBoards: (groupId: string, boardIds: string[]) =>
+    fetchJson<BoardSummary[]>(`/api/board-groups/${groupId}/boards/order`, {
+      method: "PUT",
+      body: JSON.stringify({ groupId, boardIds }),
+    }),
+
   listCards: (boardId: string, opts?: ListBoardCardsOptions) => {
     const qs = buildCardListQuery(opts);
     return fetchJson<BoardCardDto[]>(`/api/boards/${boardId}/cards${qs ? `?${qs}` : ""}`);
