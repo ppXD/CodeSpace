@@ -13,7 +13,7 @@ export interface Option { value: string; label: string; desc?: string }
  * (label · value · ›); without, a boxed select / pill. Optional top search for long lists. The single warm
  * dropdown shared across the launch composer + the agent editor.
  */
-export function Combo({ label, value, options, onChange, placeholder, searchable, buttonClassName }: {
+export function Combo({ label, value, options, onChange, placeholder, searchable, buttonClassName, disabled }: {
   label?: string;
   value: string;
   options: Option[];
@@ -21,6 +21,7 @@ export function Combo({ label, value, options, onChange, placeholder, searchable
   placeholder?: string;
   searchable?: boolean;
   buttonClassName?: string;
+  disabled?: boolean;
 }) {
   const { open, setOpen, btnRef, popRef, pos } = usePopover();
   const [q, setQ] = useState("");
@@ -29,12 +30,12 @@ export function Combo({ label, value, options, onChange, placeholder, searchable
   const isRow = label !== undefined;
   return (
     <>
-      <button ref={btnRef} type="button" className={buttonClassName ?? (isRow ? "lt3-srow" : "lt3-combo-btn")} data-open={open} onClick={() => { setQ(""); setOpen(v => !v); }}>
+      <button ref={btnRef} type="button" className={buttonClassName ?? (isRow ? "lt3-srow" : "lt3-combo-btn")} data-open={open && !disabled} disabled={disabled} onClick={() => { if (disabled) return; setQ(""); setOpen(v => !v); }}>
         {isRow && <span className="lt3-srow-l">{label}</span>}
         <span className="lt3-combo-v">{sel?.label ?? placeholder ?? "Select"}</span>
         {isRow ? <Ic.ChevronRight size={15} /> : <Ic.ChevronDown size={14} />}
       </button>
-      {open && pos && createPortal(
+      {open && !disabled && pos && createPortal(
         <div ref={popRef} className="lt3-pop lt3-combo-pop" style={{ position: "fixed", left: pos.left, top: pos.top, minWidth: pos.width }}>
           {searchable && <input className="lt3-search" placeholder="Search" value={q} onChange={e => setQ(e.target.value)} autoFocus />}
           <div className="lt3-combo-list">

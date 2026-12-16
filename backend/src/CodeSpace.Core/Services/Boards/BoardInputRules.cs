@@ -19,6 +19,8 @@ public static class BoardInputRules
     public const int MaxCardPageSize = 500;
     public const int MinLeaseTtlSeconds = 60;
     public const int MaxLeaseTtlSeconds = 86400;
+    public const int MinSortOrder = 0;
+    public const int MaxSortOrder = 1_000_000;
 
     /// <summary>Trims; returns null for blank; throws Invalid when longer than <paramref name="maxLength"/>.</summary>
     public static string? OptionalText(string? value, int maxLength, string field)

@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteData, type QueryClient } from "@tanstack/react-query";
 
 import {
   boardsApi,
@@ -229,12 +229,243 @@ export function useBoardCardDetail(cardId: string | undefined) {
   });
 }
 
+interface ReorderWaiter {
+  resolve: (boards: BoardSummary[]) => void;
+  reject: (err: unknown) => void;
+}
+
+interface ReorderQueueEntry {
+  inFlight: boolean;
+  confirmedOrder: string[] | null;
+  pending: {
+    boardIds: string[];
+    waiters: ReorderWaiter[];
+  } | null;
+  groupRollbacks: Map<string, { key: readonly unknown[]; previous: BoardGroupDetail; optimistic: BoardGroupDetail }>;
+  boardRollbacks: Map<string, { key: readonly unknown[]; previous: BoardSummary[]; optimistic: BoardSummary[] }>;
+}
+
+const reorderQueues = new WeakMap<QueryClient, Map<string, ReorderQueueEntry>>();
+
+function getReorderQueueEntry(qc: QueryClient, teamId: string | undefined, groupId: string): ReorderQueueEntry {
+  let byGroup = reorderQueues.get(qc);
+  if (!byGroup) {
+    byGroup = new Map();
+    reorderQueues.set(qc, byGroup);
+  }
+  const mapKey = `${teamId ?? ""}:${groupId}`;
+  let entry = byGroup.get(mapKey);
+  if (!entry) {
+    entry = {
+      inFlight: false,
+      confirmedOrder: null,
+      pending: null,
+      groupRollbacks: new Map(),
+      boardRollbacks: new Map(),
+    };
+    byGroup.set(mapKey, entry);
+  }
+  return entry;
+}
+
+function reorderBoardSummaryList(list: BoardSummary[], boardIds: string[]): BoardSummary[] {
+  const byId = new Map(list.map((b) => [b.id, b]));
+  const seen = new Set<string>();
+  const ordered: BoardSummary[] = [];
+  for (const id of boardIds) {
+    const match = byId.get(id);
+    if (match && !seen.has(id)) {
+      seen.add(id);
+      ordered.push({ ...match, sortOrder: ordered.length });
+    }
+  }
+  for (const b of list) {
+    if (!seen.has(b.id)) {
+      ordered.push({ ...b, sortOrder: ordered.length });
+    }
+  }
+  return ordered;
+}
+
+function spliceGroupBoards(allBoards: BoardSummary[], groupId: string, orderedGroupBoards: BoardSummary[]): BoardSummary[] {
+  let gi = 0;
+  const result: BoardSummary[] = [];
+  for (const b of allBoards) {
+    if (b.groupId === groupId) {
+      if (gi < orderedGroupBoards.length) {
+        result.push(orderedGroupBoards[gi++]);
+      }
+    } else {
+      result.push(b);
+    }
+  }
+  while (gi < orderedGroupBoards.length) {
+    result.push(orderedGroupBoards[gi++]);
+  }
+  return result;
+}
+
+function applyOptimisticBoardOrder(
+  qc: QueryClient,
+  teamId: string | undefined,
+  groupId: string,
+  boardIds: string[],
+  entry: ReorderQueueEntry,
+): string[] | undefined {
+  let observedOrder: string[] | undefined;
+
+  // Scope strictly to the active team + target group (never touch unrelated teams or sibling groups).
+  const groupMatches = qc.getQueriesData<BoardGroupDetail>({
+    queryKey: ["board-group", teamId],
+    predicate: (q) => (q.state.data as BoardGroupDetail | undefined)?.group.id === groupId,
+  });
+  for (const [key, data] of groupMatches) {
+    if (!data || data.group.id !== groupId) continue;
+    observedOrder ??= data.boards.map((b) => b.id);
+    const optimistic: BoardGroupDetail = { ...data, boards: reorderBoardSummaryList(data.boards, boardIds) };
+    const stored = qc.setQueryData<BoardGroupDetail>(key, optimistic) ?? optimistic;
+    const serializedKey = JSON.stringify(key);
+    const existing = entry.groupRollbacks.get(serializedKey);
+    entry.groupRollbacks.set(serializedKey, {
+      key,
+      previous: existing ? existing.previous : data,
+      optimistic: stored,
+    });
+  }
+
+  const boardMatches = qc.getQueriesData<BoardSummary[]>({
+    queryKey: ["boards", teamId],
+    predicate: (q) =>
+      q.queryKey[2] === groupId
+      || (q.queryKey[2] === "all" && ((q.state.data as BoardSummary[] | undefined)?.some((b) => b.groupId === groupId) ?? false)),
+  });
+  for (const [key, data] of boardMatches) {
+    if (!data || !data.some((b) => b.groupId === groupId)) continue;
+    const currentGroupBoards = data.filter((b) => b.groupId === groupId);
+    observedOrder ??= currentGroupBoards.map((b) => b.id);
+    const orderedGroup = reorderBoardSummaryList(currentGroupBoards, boardIds);
+    const optimistic = spliceGroupBoards(data, groupId, orderedGroup);
+    const stored = qc.setQueryData<BoardSummary[]>(key, optimistic) ?? optimistic;
+    const serializedKey = JSON.stringify(key);
+    const existing = entry.boardRollbacks.get(serializedKey);
+    entry.boardRollbacks.set(serializedKey, {
+      key,
+      previous: existing ? existing.previous : data,
+      optimistic: stored,
+    });
+  }
+
+  return observedOrder;
+}
+
+function advanceRollbackBaseline(
+  qc: QueryClient,
+  teamId: string | undefined,
+  groupId: string,
+  serverBoards: BoardSummary[],
+  entry: ReorderQueueEntry,
+) {
+  const groupMatches = qc.getQueriesData<BoardGroupDetail>({
+    queryKey: ["board-group", teamId],
+    predicate: (q) => (q.state.data as BoardGroupDetail | undefined)?.group.id === groupId,
+  });
+  for (const [key, data] of groupMatches) {
+    if (!data) continue;
+    const serializedKey = JSON.stringify(key);
+    const existing = entry.groupRollbacks.get(serializedKey);
+    if (existing) {
+      entry.groupRollbacks.set(serializedKey, {
+        ...existing,
+        previous: { ...existing.previous, boards: serverBoards },
+      });
+    }
+  }
+  for (const [serializedKey, existing] of entry.boardRollbacks) {
+    entry.boardRollbacks.set(serializedKey, {
+      ...existing,
+      previous: spliceGroupBoards(existing.previous, groupId, serverBoards),
+    });
+  }
+}
+
+function applyConfirmedBoardOrder(
+  qc: QueryClient,
+  teamId: string | undefined,
+  groupId: string,
+  serverBoards: BoardSummary[],
+) {
+  const groupMatches = qc.getQueriesData<BoardGroupDetail>({
+    queryKey: ["board-group", teamId],
+    predicate: (q) => (q.state.data as BoardGroupDetail | undefined)?.group.id === groupId,
+  });
+  for (const [key, data] of groupMatches) {
+    if (!data || data.group.id !== groupId) continue;
+    qc.setQueryData<BoardGroupDetail>(key, { ...data, boards: serverBoards });
+  }
+
+  const boardMatches = qc.getQueriesData<BoardSummary[]>({
+    queryKey: ["boards", teamId],
+    predicate: (q) =>
+      q.queryKey[2] === groupId
+      || (q.queryKey[2] === "all" && ((q.state.data as BoardSummary[] | undefined)?.some((b) => b.groupId === groupId) ?? false)),
+  });
+  for (const [key, data] of boardMatches) {
+    if (!data) continue;
+    qc.setQueryData<BoardSummary[]>(key, spliceGroupBoards(data, groupId, serverBoards));
+  }
+}
+
+function rollbackOptimisticBoardOrder(qc: QueryClient, entry: ReorderQueueEntry) {
+  // Restore ONLY keys that still hold the exact optimistic object we wrote — a newer server response
+  // that landed while the mutation was in flight must never be overwritten by an older snapshot.
+  for (const { key, previous, optimistic } of entry.groupRollbacks.values()) {
+    if (qc.getQueryData(key) === optimistic) {
+      qc.setQueryData(key, previous);
+    }
+  }
+  for (const { key, previous, optimistic } of entry.boardRollbacks.values()) {
+    if (qc.getQueryData(key) === optimistic) {
+      qc.setQueryData(key, previous);
+    }
+  }
+  entry.groupRollbacks.clear();
+  entry.boardRollbacks.clear();
+}
+
+function invalidateScopedBoardOrderQueries(qc: QueryClient, teamId: string | undefined, groupId: string) {
+  void qc.invalidateQueries({
+    queryKey: ["board-group", teamId],
+    predicate: (q) =>
+      q.queryKey[2] === groupId
+      || (q.state.data as BoardGroupDetail | undefined)?.group.id === groupId,
+  });
+  void qc.invalidateQueries({
+    queryKey: ["boards", teamId],
+    predicate: (q) => q.queryKey[2] === groupId || q.queryKey[2] === "all",
+  });
+}
+
+function cancelScopedBoardOrderQueries(qc: QueryClient, teamId: string | undefined, groupId: string) {
+  void qc.cancelQueries({
+    queryKey: ["board-group", teamId],
+    predicate: (q) =>
+      q.queryKey[2] === groupId
+      || (q.state.data as BoardGroupDetail | undefined)?.group.id === groupId,
+  });
+  void qc.cancelQueries({
+    queryKey: ["boards", teamId],
+    predicate: (q) => q.queryKey[2] === groupId || q.queryKey[2] === "all",
+  });
+}
+
 export function useBoardMutations() {
   const qc = useQueryClient();
+  const { active } = useActiveTeam();
+  const activeTeamId = active?.id;
 
   // Fire-and-forget: mutateAsync resolves as soon as the server responds; refetches run in the background.
   const invalidate = (...families: string[]) => {
-    for (const family of families) void qc.invalidateQueries({ queryKey: [family] });
+    for (const family of families) void qc.invalidateQueries({ queryKey: [family, activeTeamId] });
   };
   const onGroupChanged = () => invalidate("board-groups", "board-group", "boards");
   const onBoardChanged = () => invalidate("board-group", "boards", "board-groups");
@@ -304,58 +535,86 @@ export function useBoardMutations() {
       },
     }),
     reorderBoards: useMutation({
-      mutationFn: ({ groupId, boardIds }: { groupId: string; boardIds: string[] }) =>
-        boardsApi.reorderBoards(groupId, boardIds),
-      onMutate: async ({ groupId, boardIds }) => {
-        await qc.cancelQueries({ queryKey: ["board-group"] });
-        await qc.cancelQueries({ queryKey: ["boards"] });
+      mutationFn: ({
+        groupId,
+        boardIds,
+        expectedBoardIds,
+      }: {
+        groupId: string;
+        boardIds: string[];
+        expectedBoardIds?: string[];
+      }) => {
+        const teamId = activeTeamId;
+        const entry = getReorderQueueEntry(qc, teamId, groupId);
 
-        const previousGroups = qc.getQueriesData<BoardGroupDetail>({ queryKey: ["board-group"] });
-        const previousBoards = qc.getQueriesData<BoardSummary[]>({ queryKey: ["boards"] });
+        // Apply optimistic order synchronously scoped strictly to (teamId, groupId) and cancel
+        // only matching in-flight reads so unrelated teams/groups are never disturbed.
+        cancelScopedBoardOrderQueries(qc, teamId, groupId);
+        const observedOrder = applyOptimisticBoardOrder(qc, teamId, groupId, boardIds, entry);
 
-        const reorderList = (list: BoardSummary[]): BoardSummary[] => {
-          const byId = new Map(list.map((b) => [b.id, b]));
-          const seen = new Set<string>();
-          const ordered: BoardSummary[] = [];
-          for (const id of boardIds) {
-            const match = byId.get(id);
-            if (match && !seen.has(id)) {
-              seen.add(id);
-              ordered.push({ ...match, sortOrder: ordered.length });
-            }
-          }
-          for (const b of list) {
-            if (!seen.has(b.id)) {
-              ordered.push({ ...b, sortOrder: ordered.length });
-            }
-          }
-          return ordered;
-        };
-
-        for (const [key, data] of previousGroups) {
-          if (data?.group.id === groupId) {
-            qc.setQueryData<BoardGroupDetail>(key, { ...data, boards: reorderList(data.boards) });
-          }
-        }
-        for (const [key, data] of previousBoards) {
-          if (data && data.some((b) => b.groupId === groupId)) {
-            const groupBoards = reorderList(data.filter((b) => b.groupId === groupId));
-            let gi = 0;
-            qc.setQueryData<BoardSummary[]>(
-              key,
-              data.map((b) => (b.groupId === groupId ? groupBoards[gi++] : b)),
-            );
-          }
+        // Serialize per (teamId, groupId): if a save is already in flight, coalesce subsequent
+        // drags into a single latest pending order instead of firing racing PUTs.
+        if (entry.inFlight) {
+          return new Promise<BoardSummary[]>((resolve, reject) => {
+            const existingWaiters = entry.pending?.waiters ?? [];
+            entry.pending = {
+              boardIds,
+              waiters: [...existingWaiters, { resolve, reject }],
+            };
+          });
         }
 
-        return { previousGroups, previousBoards };
+        entry.inFlight = true;
+        const initialExpected = expectedBoardIds ?? observedOrder ?? entry.confirmedOrder ?? undefined;
+
+        return new Promise<BoardSummary[]>((resolveFirst, rejectFirst) => {
+          const runLoop = async () => {
+            let currentBoardIds = boardIds;
+            let currentExpected = initialExpected;
+            let currentWaiters: ReorderWaiter[] = [{ resolve: resolveFirst, reject: rejectFirst }];
+
+            while (true) {
+              try {
+                const saved = await boardsApi.reorderBoards(groupId, currentBoardIds, currentExpected);
+                entry.confirmedOrder = saved.map((b) => b.id);
+
+                // Resolve the committed attempt's waiters immediately so a subsequent coalesced drag
+                // failure never rejects a write that already persisted on the server.
+                const settledWaiters = currentWaiters;
+                if (entry.pending) {
+                  const next = entry.pending;
+                  entry.pending = null;
+                  advanceRollbackBaseline(qc, teamId, groupId, saved, entry);
+                  for (const w of settledWaiters) w.resolve(saved);
+                  currentWaiters = next.waiters;
+                  currentBoardIds = next.boardIds;
+                  currentExpected = entry.confirmedOrder;
+                  continue;
+                }
+
+                entry.inFlight = false;
+                entry.groupRollbacks.clear();
+                entry.boardRollbacks.clear();
+                applyConfirmedBoardOrder(qc, teamId, groupId, saved);
+                invalidateScopedBoardOrderQueries(qc, teamId, groupId);
+                for (const w of settledWaiters) w.resolve(saved);
+                return;
+              } catch (err) {
+                const droppedWaiters = entry.pending ? [...currentWaiters, ...entry.pending.waiters] : currentWaiters;
+                entry.pending = null;
+                entry.inFlight = false;
+                entry.confirmedOrder = null;
+                rollbackOptimisticBoardOrder(qc, entry);
+                invalidateScopedBoardOrderQueries(qc, teamId, groupId);
+                for (const w of droppedWaiters) w.reject(err);
+                return;
+              }
+            }
+          };
+
+          void runLoop();
+        });
       },
-      onError: (_err, _vars, ctx) => {
-        if (!ctx) return;
-        for (const [key, data] of ctx.previousGroups) qc.setQueryData(key, data);
-        for (const [key, data] of ctx.previousBoards) qc.setQueryData(key, data);
-      },
-      onSettled: () => onBoardChanged(),
     }),
   };
 }

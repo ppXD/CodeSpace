@@ -458,16 +458,33 @@ public class BoardWorkflowNodesTests
         }), CancellationToken.None);
         archivedPark.Status.ShouldBe(NodeStatus.Failure);
 
-        // 5. Timeout wakeup after board deletion (live card no longer exists) returns card=null, timedOut=true cleanly.
+        // 5. Timeout wakeup after board deletion: an unsatisfied card on the deleted board returns card=null, timedOut=true,
+        //    while a card already delivered before deadline still preserves timedOut=false.
+        var undeliveredBeforeDelete = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Unsatisfied before delete" }, BoardActor.Workflow(), CancellationToken.None);
+        var undeliveredPark = await waitNode.RunAsync(BuildContext(teamId, new()
+        {
+            ["cardId"] = undeliveredBeforeDelete.Card.Id.ToString(),
+            ["waitFor"] = "Delivered",
+            ["timeoutMinutes"] = 10,
+        }), CancellationToken.None);
         await boardService.DeleteBoardAsync(teamId, board.Id, userId, CancellationToken.None);
+
         var deletedTimeout = await waitNode.RunAsync(BuildContext(teamId, new()
+        {
+            ["cardId"] = undeliveredBeforeDelete.Card.Id.ToString(),
+            ["waitFor"] = "Delivered",
+        }, undeliveredPark.SuspendUntil!.TimeoutPayload!.Value.Clone()), CancellationToken.None);
+        deletedTimeout.Status.ShouldBe(NodeStatus.Success);
+        deletedTimeout.Outputs["timedOut"].GetBoolean().ShouldBeTrue();
+        deletedTimeout.Outputs["card"].ValueKind.ShouldBe(JsonValueKind.Null);
+
+        var preDeadlineDeletedRes = await waitNode.RunAsync(BuildContext(teamId, new()
         {
             ["cardId"] = created.Card.Id.ToString(),
             ["waitFor"] = "Delivered",
         }, marker.Clone()), CancellationToken.None);
-        deletedTimeout.Status.ShouldBe(NodeStatus.Success);
-        deletedTimeout.Outputs["timedOut"].GetBoolean().ShouldBeTrue();
-        deletedTimeout.Outputs["card"].ValueKind.ShouldBe(JsonValueKind.Null);
+        preDeadlineDeletedRes.Status.ShouldBe(NodeStatus.Success);
+        preDeadlineDeletedRes.Outputs["timedOut"].GetBoolean().ShouldBeFalse();
     }
 
     [Fact]

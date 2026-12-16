@@ -7,12 +7,14 @@ const {
   createBoardMutate,
   updateBoardMutate,
   deleteBoardMutate,
+  updateGroupMutate,
   deleteGroupMutate,
   confirmMock,
 } = vi.hoisted(() => ({
   createBoardMutate: vi.fn(),
   updateBoardMutate: vi.fn(),
   deleteBoardMutate: vi.fn(),
+  updateGroupMutate: vi.fn(),
   deleteGroupMutate: vi.fn(),
   confirmMock: vi.fn(),
 }));
@@ -20,7 +22,7 @@ const {
 vi.mock("@/hooks/use-boards", () => ({
   useBoardMutations: () => ({
     createGroup: { mutateAsync: vi.fn(), isPending: false },
-    updateGroup: { mutateAsync: vi.fn(), isPending: false },
+    updateGroup: { mutateAsync: updateGroupMutate, isPending: false },
     deleteGroup: { mutateAsync: deleteGroupMutate, isPending: false },
     createBoard: { mutateAsync: createBoardMutate, isPending: false },
     updateBoard: { mutateAsync: updateBoardMutate, isPending: false },
@@ -131,7 +133,7 @@ describe("BoardModals — validation and accurate copy", () => {
     });
   });
 
-  it("preserves exact second-precision TTL when editing only name/description across boundary values", async () => {
+  it("preserves exact second-precision TTL and omits untouched fields when editing only name across boundary values", async () => {
     for (const ttl of [60, 61, 89, 90, 119, 86400]) {
       vi.clearAllMocks();
       const onClose = vi.fn();
@@ -147,15 +149,55 @@ describe("BoardModals — validation and accurate copy", () => {
           boardId: "board-1",
           input: {
             name: `Renamed ${ttl}`,
-            description: null,
-            defaultCompletionPolicy: "ExternalConfirm",
-            defaultLeaseTtlSeconds: ttl,
           },
         });
       });
       expect(onClose).toHaveBeenCalled();
       unmount();
     }
+  });
+
+  it("sends only modified fields (omitting stale policy/description) and distinguishes explicit description clear", async () => {
+    const onClose = vi.fn();
+    const board: BoardSummary = {
+      ...sampleBoard,
+      name: "Backend",
+      description: "Existing description",
+      defaultCompletionPolicy: "ExternalConfirm",
+    };
+    updateBoardMutate.mockResolvedValue({ ...board, name: "Backend v2" });
+
+    // 1. User opens modal, teammates switch policy to OnDelivery while modal is open, user only renames ->
+    //    untouched policy syncs visually and submit sends ONLY { name }, never reverting policy or description!
+    const { rerender, unmount } = render(<BoardModal mode="edit" groupId="group-1" board={board} onClose={onClose} />);
+    fireEvent.change(screen.getByLabelText(/Board name/i), { target: { value: "Backend v2" } });
+    rerender(<BoardModal mode="edit" groupId="group-1" board={{ ...board, defaultCompletionPolicy: "OnDelivery" }} onClose={onClose} />);
+    expect(screen.getByText(/completes the card immediately/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(updateBoardMutate).toHaveBeenCalledWith({
+        boardId: "board-1",
+        input: { name: "Backend v2" },
+      });
+    });
+    expect("defaultCompletionPolicy" in updateBoardMutate.mock.calls[0][0].input).toBe(false);
+    expect("description" in updateBoardMutate.mock.calls[0][0].input).toBe(false);
+    unmount();
+
+    // 2. Explicitly clearing description sends { description: null } while omitting untouched name/policy.
+    vi.clearAllMocks();
+    updateBoardMutate.mockResolvedValue({ ...board, description: null });
+    render(<BoardModal mode="edit" groupId="group-1" board={board} onClose={onClose} />);
+    fireEvent.change(screen.getByLabelText(/Description/i), { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(updateBoardMutate).toHaveBeenCalledWith({
+        boardId: "board-1",
+        input: { description: null },
+      });
+    });
+    expect("name" in updateBoardMutate.mock.calls[0][0].input).toBe(false);
   });
 
   it("allows editing TTL directly in seconds and validates 60..86400 second bounds", async () => {
@@ -215,11 +257,12 @@ describe("BoardModals — validation and accurate copy", () => {
     const { rerender } = render(<BoardModal mode="edit" groupId="group-1" board={boardA} onClose={vi.fn()} />);
     fireEvent.change(screen.getByLabelText(/Board name/i), { target: { value: "Edited A" } });
 
-    // Target deleted: shows alert and disables Save/Delete.
+    // Target deleted: shows alert and disables Save/Delete and completion policy Combo.
     rerender(<BoardModal mode="edit" groupId="group-1" board={boardA} targetDeleted onClose={vi.fn()} />);
     expect(screen.getByText(/This board no longer exists/i)).toBeTruthy();
     expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: /Delete board/i }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: /External confirm/i }) as HTMLButtonElement).disabled).toBe(true);
 
     // Even if a caller swaps board prop to boardB without a key, draft resets to boardB instead of leaking A's draft.
     rerender(<BoardModal mode="edit" groupId="group-1" board={boardB} onClose={vi.fn()} />);
@@ -228,12 +271,26 @@ describe("BoardModals — validation and accurate copy", () => {
     expect((screen.getByLabelText(/Default lease timeout/i) as HTMLInputElement).value).toBe("5");
   });
 
-  it("blocks BoardGroupModal submit when targetDeleted is set and resets draft if group id swaps", () => {
-    const groupA: BoardGroupSummary = { ...sampleGroup, id: "group-a", name: "Group A" };
+  it("blocks BoardGroupModal submit when targetDeleted is set, syncs untouched fields, and submits partial patches", async () => {
+    const groupA: BoardGroupSummary = { ...sampleGroup, id: "group-a", name: "Group A", description: "Initial group desc" };
     const groupB: BoardGroupSummary = { ...sampleGroup, id: "group-b", name: "Group B" };
 
-    const { rerender } = render(<BoardGroupModal mode="edit" group={groupA} onClose={vi.fn()} />);
+    const { rerender, unmount } = render(<BoardGroupModal mode="edit" group={groupA} onClose={vi.fn()} />);
     fireEvent.change(screen.getByLabelText(/Group name/i), { target: { value: "Edited Group A" } });
+
+    // Live update to untouched description syncs while edited name stays intact, and submit sends only { name }.
+    rerender(<BoardGroupModal mode="edit" group={{ ...groupA, description: "Updated by teammate" }} onClose={vi.fn()} />);
+    expect((screen.getByLabelText(/Description/i) as HTMLInputElement).value).toBe("Updated by teammate");
+
+    updateGroupMutate.mockResolvedValue({ ...groupA, name: "Edited Group A", description: "Updated by teammate" });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(updateGroupMutate).toHaveBeenCalledWith({
+        groupId: "group-a",
+        input: { name: "Edited Group A" },
+      });
+    });
+    expect("description" in updateGroupMutate.mock.calls[0][0].input).toBe(false);
 
     rerender(<BoardGroupModal mode="edit" group={groupA} targetDeleted onClose={vi.fn()} />);
     expect(screen.getByText(/This board group no longer exists/i)).toBeTruthy();
@@ -241,5 +298,6 @@ describe("BoardModals — validation and accurate copy", () => {
 
     rerender(<BoardGroupModal mode="edit" group={groupB} onClose={vi.fn()} />);
     expect((screen.getByLabelText(/Group name/i) as HTMLInputElement).value).toBe("Group B");
+    unmount();
   });
 });

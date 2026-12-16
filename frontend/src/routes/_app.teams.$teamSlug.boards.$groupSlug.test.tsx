@@ -340,9 +340,6 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
         boardId: "board-a",
         input: {
           name: "My In-Progress Edit",
-          description: null,
-          defaultCompletionPolicy: "ExternalConfirm",
-          defaultLeaseTtlSeconds: 90,
         },
       });
     });
@@ -506,10 +503,14 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     fireEvent.dragOver(tabC, { clientX: 280 });
     expect(tabC.getAttribute("data-drop-position")).toBe("after");
     fireEvent.drop(tabC, { clientX: 280 });
-    expect(reorderBoardsMutate).toHaveBeenLastCalledWith({
-      groupId: "group-1",
-      boardIds: ["b-b", "b-c", "b-a", "b-d"],
-    });
+    expect(reorderBoardsMutate).toHaveBeenLastCalledWith(
+      {
+        groupId: "group-1",
+        boardIds: ["b-b", "b-c", "b-a", "b-d"],
+        expectedBoardIds: ["b-a", "b-b", "b-c", "b-d"],
+      },
+      expect.objectContaining({ onError: expect.any(Function) }),
+    );
     expect(navigateMock).toHaveBeenCalledWith(expect.objectContaining({
       search: expect.objectContaining({ board: "a" }),
       replace: true,
@@ -546,10 +547,14 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     fireEvent.dragOver(freshTabB, { clientX: 110 });
     expect(freshTabB.getAttribute("data-drop-position")).toBe("after");
     fireEvent.drop(freshTabB, { clientX: 110 });
-    expect(reorderBoardsMutate).toHaveBeenLastCalledWith({
-      groupId: "group-1",
-      boardIds: ["b-b", "b-a", "b-c", "b-d"],
-    });
+    expect(reorderBoardsMutate).toHaveBeenLastCalledWith(
+      {
+        groupId: "group-1",
+        boardIds: ["b-b", "b-a", "b-c", "b-d"],
+        expectedBoardIds: ["b-a", "b-b", "b-c", "b-d"],
+      },
+      expect.objectContaining({ onError: expect.any(Function) }),
+    );
 
     // 3. Viewer role cannot drag tabs.
     permissionsState.canWrite = false;
@@ -590,5 +595,122 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     };
     rerender(<BoardGroupPage />);
     expect(screen.getByRole("tab", { name: /^B/ }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("shows an actionable save error banner with Retry for transient failures and Dismiss-only for 409 conflicts", () => {
+    const boards = [
+      makeBoard({ id: "b-a", slug: "a", name: "A" }),
+      makeBoard({ id: "b-b", slug: "b", name: "B" }),
+    ];
+    groupQueryState.data = { group: makeGroup({ id: "group-1", boardCount: 2 }), boards };
+
+    reorderBoardsMutate.mockImplementationOnce((_vars: unknown, opts?: { onError?: (err: unknown) => void }) => {
+      opts?.onError?.(new ApiError(500, "server_error", "Temporary database error."));
+    });
+
+    render(<BoardGroupPage />);
+    const tabA = screen.getByRole("tab", { name: /^A/ });
+    fireEvent.keyDown(tabA, { key: "ArrowRight", altKey: true });
+
+    expect(screen.getByRole("alert").textContent).toContain("Couldn't save board order");
+    expect(screen.getByRole("alert").textContent).toContain("Temporary database error.");
+
+    // Clicking Retry re-submits the failed reorder and clears the banner.
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(reorderBoardsMutate).toHaveBeenCalledTimes(2);
+    expect(reorderBoardsMutate).toHaveBeenLastCalledWith(
+      {
+        groupId: "group-1",
+        boardIds: ["b-b", "b-a"],
+        expectedBoardIds: ["b-a", "b-b"],
+      },
+      expect.objectContaining({ onError: expect.any(Function) }),
+    );
+    expect(screen.queryByText("Couldn't save board order")).toBeNull();
+
+    // 409 Conflict hides Retry so stale boardIds cannot blindly overwrite a teammate's layout or replay deleted IDs.
+    reorderBoardsMutate.mockImplementationOnce((_vars: unknown, opts?: { onError?: (err: unknown) => void }) => {
+      opts?.onError?.(new ApiError(409, "conflict", "Board order changed concurrently."));
+    });
+    fireEvent.keyDown(tabA, { key: "ArrowRight", altKey: true });
+    expect(screen.getByRole("alert").textContent).toContain("Board order changed concurrently.");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("supports keyboard reordering (Alt+ArrowRight / Alt+ArrowLeft) preserving focus after reorder and StatusFilterSelect arrow navigation with focus return", () => {
+    const boards = [
+      makeBoard({ id: "b-a", slug: "a", name: "A" }),
+      makeBoard({ id: "b-b", slug: "b", name: "B" }),
+      makeBoard({ id: "b-c", slug: "c", name: "C" }),
+    ];
+    groupQueryState.data = { group: makeGroup({ id: "group-1", boardCount: 3 }), boards };
+
+    const { rerender } = render(<BoardGroupPage />);
+
+    // 1. Keyboard reorder on tablist: Alt+ArrowRight moves A right -> [B, A, C], preserving focus after React commits the DOM reorder.
+    const tabA = screen.getByRole("tab", { name: /^A/ });
+    tabA.focus();
+    expect(tabA.getAttribute("aria-keyshortcuts")).toBe("Alt+ArrowLeft Alt+ArrowRight");
+
+    fireEvent.keyDown(tabA, { key: "ArrowRight", altKey: true });
+    expect(reorderBoardsMutate).toHaveBeenLastCalledWith(
+      {
+        groupId: "group-1",
+        boardIds: ["b-b", "b-a", "b-c"],
+        expectedBoardIds: ["b-a", "b-b", "b-c"],
+      },
+      expect.objectContaining({ onError: expect.any(Function) }),
+    );
+
+    // Simulate the DOM reorder arriving via React re-render and verify focus lands back on tab A.
+    tabA.blur();
+    groupQueryState.data = {
+      group: makeGroup({ id: "group-1", boardCount: 3 }),
+      boards: [boards[1], boards[0], boards[2]],
+    };
+    rerender(<BoardGroupPage />);
+    expect(document.activeElement).toBe(screen.getByRole("tab", { name: /^A/ }));
+
+    const tabC = screen.getByRole("tab", { name: /^C/ });
+    fireEvent.keyDown(tabC, { key: "ArrowLeft", altKey: true });
+    expect(reorderBoardsMutate).toHaveBeenLastCalledWith(
+      {
+        groupId: "group-1",
+        boardIds: ["b-b", "b-c", "b-a"],
+        expectedBoardIds: ["b-b", "b-a", "b-c"],
+      },
+      expect.objectContaining({ onError: expect.any(Function) }),
+    );
+
+    // 2. StatusFilterSelect: ArrowDown opens & navigates options, Enter/Click selects and restores focus to trigger, Escape closes and restores focus.
+    const statusTrigger = screen.getByRole("button", { name: "Filter by status" });
+    statusTrigger.focus();
+    fireEvent.keyDown(statusTrigger, { key: "ArrowDown" });
+
+    const options = screen.getAllByRole("option");
+    expect(document.activeElement).toBe(options[0]);
+
+    fireEvent.keyDown(options[0], { key: "ArrowDown" });
+    expect(document.activeElement).toBe(options[1]);
+
+    fireEvent.keyDown(options[1], { key: "End" });
+    expect(document.activeElement).toBe(options[options.length - 1]);
+
+    fireEvent.keyDown(options[options.length - 1], { key: "Home" });
+    expect(document.activeElement).toBe(options[0]);
+
+    // Selecting option 1 closes the menu and restores focus to the trigger button.
+    fireEvent.click(options[1]);
+    expect(screen.queryByRole("listbox", { name: "Status" })).toBeNull();
+    expect(document.activeElement).toBe(statusTrigger);
+
+    // Reopen and press Escape -> closes and restores focus to trigger button.
+    fireEvent.click(statusTrigger);
+    expect(screen.getByRole("listbox", { name: "Status" })).toBeTruthy();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("listbox", { name: "Status" })).toBeNull();
+    expect(document.activeElement).toBe(statusTrigger);
   });
 });

@@ -419,9 +419,34 @@ public class BoardWaitRecoveryTests
             CreatedAt = now.AddMinutes(-5),
         });
 
-        // Also seed a card that IS ALREADY DONE with an expired wait — satisfied recovery (timedOut=false) must win over timeout!
+        // Also seed a card that IS ALREADY DONE strictly BEFORE the expired deadline — satisfied recovery (timedOut=false) must win over timeout!
         var doneCard = await boards.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Done card" }, BoardActor.Workflow(), CancellationToken.None);
         await boards.SetCardStatusAsync(teamId, doneCard.Card.Id, BoardCardStatus.Done, "Done before deadline", BoardActor.Workflow(), CancellationToken.None);
+        var doneEntity = await db.BoardCard.SingleAsync(c => c.Id == doneCard.Card.Id);
+        doneEntity.CompletedAt = pastGrace.AddMinutes(-1);
+        foreach (var ev in await db.BoardCardEvent.Where(e => e.CardId == doneCard.Card.Id).ToListAsync())
+            ev.CreatedDate = pastGrace.AddMinutes(-1);
+
+        // And seed a card completed AFTER the expired deadline — deadline semantics require timedOut=true via ResumeByDeadlineAsync!
+        var lateDoneCard = await boards.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Late done card" }, BoardActor.Workflow(), CancellationToken.None);
+        await boards.SetCardStatusAsync(teamId, lateDoneCard.Card.Id, BoardCardStatus.Done, "Done after deadline", BoardActor.Workflow(), CancellationToken.None);
+        var lateRunId = Guid.NewGuid();
+        var lateWaitId = Guid.NewGuid();
+        db.WorkflowRun.Add(new WorkflowRun { Id = lateRunId, TeamId = teamId, RunRequestId = Guid.NewGuid(), SourceType = WorkflowRunSourceTypes.Manual, Status = WorkflowRunStatus.Suspended, CreatedDate = now.AddMinutes(-10) });
+        db.WorkflowRunWait.Add(new WorkflowRunWait
+        {
+            Id = lateWaitId,
+            RunId = lateRunId,
+            NodeId = "wait",
+            IterationKey = "",
+            WaitKind = WorkflowWaitKinds.BoardCard,
+            Token = lateDoneCard.Card.Id.ToString(),
+            Status = WorkflowWaitStatuses.Pending,
+            WakeAt = pastGrace,
+            PayloadJson = """{"waitFor":"Done"}""",
+            CreatedAt = now.AddMinutes(-5),
+        });
+
         var raceRunId = Guid.NewGuid();
         var raceWaitId = Guid.NewGuid();
         db.WorkflowRun.Add(new WorkflowRun { Id = raceRunId, TeamId = teamId, RunRequestId = Guid.NewGuid(), SourceType = WorkflowRunSourceTypes.Manual, Status = WorkflowRunStatus.Suspended, CreatedDate = now.AddMinutes(-10) });
@@ -445,9 +470,9 @@ public class BoardWaitRecoveryTests
         var reconciler = new StuckRunReconcilerService(db, null!, resume, null!, null!, null!, NullLogger<StuckRunReconcilerService>.Instance);
 
         var recovered = await reconciler.RecoverStrandedBoardCardWaitsAsync(CancellationToken.None);
-        recovered.ShouldBe(2);
+        recovered.ShouldBe(3);
 
-        // Satisfied wait woke via ResumeWaitAsync with timedOut=false (never double-woken by deadline).
+        // Satisfied-before-deadline wait woke via ResumeWaitAsync with timedOut=false (never double-woken by deadline).
         resume.WaitResumes.Count.ShouldBe(1);
         resume.WaitResumes[0].WaitId.ShouldBe(raceWaitId);
         using (var doc = JsonDocument.Parse(resume.WaitResumes[0].PayloadJson!))
@@ -456,10 +481,10 @@ public class BoardWaitRecoveryTests
             doc.RootElement.GetProperty("card").GetProperty("status").GetString().ShouldBe("Done");
         }
 
-        // Expired unsatisfied wait woke via ResumeByDeadlineAsync with timedOut=true and full card DTO.
-        resume.DeadlineResumes.Count.ShouldBe(1);
-        resume.DeadlineResumes[0].WaitId.ShouldBe(expiredWaitId);
-        using (var doc = JsonDocument.Parse(resume.DeadlineResumes[0].PayloadJson))
+        // Expired unsatisfied wait AND post-deadline completed wait BOTH woke via ResumeByDeadlineAsync with timedOut=true.
+        resume.DeadlineResumes.Count.ShouldBe(2);
+        var expiredResume = resume.DeadlineResumes.Single(r => r.WaitId == expiredWaitId);
+        using (var doc = JsonDocument.Parse(expiredResume.PayloadJson))
         {
             doc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeTrue();
             doc.RootElement.GetProperty("status").GetString().ShouldBe("PendingDispatch");
@@ -468,6 +493,13 @@ public class BoardWaitRecoveryTests
             cardEl.GetProperty("status").ValueKind.ShouldBe(JsonValueKind.String);
             cardEl.GetProperty("status").GetString().ShouldBe("PendingDispatch");
             cardEl.GetProperty("completionPolicy").ValueKind.ShouldBe(JsonValueKind.String);
+        }
+        var lateResume = resume.DeadlineResumes.Single(r => r.WaitId == lateWaitId);
+        using (var doc = JsonDocument.Parse(lateResume.PayloadJson))
+        {
+            doc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeTrue();
+            BoardCardWaitPayload.TryReadDeadlineAt(doc.RootElement, out var recordedDeadline).ShouldBeTrue();
+            recordedDeadline.ShouldBe(pastGrace);
         }
 
         // Repeated sweep must recover 0.
@@ -674,6 +706,109 @@ public class BoardWaitRecoveryTests
         // Duplicate live notification must be a no-op (all waits already resolved).
         await notifier.NotifyBoardsDeletedAsync(teamId, [board.Id], "board_deleted", CancellationToken.None);
         resume.WaitResumes.Count.ShouldBe(3);
+    }
+
+    [Fact]
+    public async Task Bounded_wait_deadline_semantics_hold_across_notifier_timeout_resume_and_rework()
+    {
+        await using var db = CreateDb();
+        var teamId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+
+        var resume = new CapturingResumeService(db);
+        var notifier = new BoardCardWaitNotifier(db, new Lazy<IWorkflowResumeService>(() => resume), NullLogger<BoardCardWaitNotifier>.Instance);
+        var boards = new BoardService(db, notifier, new InlinePostCommit(), NullLogger<BoardService>.Instance);
+        var dispatch = new BoardDispatchService(db, boards, notifier, new InlinePostCommit(), NullLogger<BoardDispatchService>.Instance);
+        var waitNode = new BoardWaitCardNode(boards);
+
+        var group = await boards.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "G" }, userId, CancellationToken.None);
+        var board = await boards.CreateBoardAsync(teamId, new CreateBoardInput { GroupId = group.Id, Name = "B" }, userId, CancellationToken.None);
+
+        // Case 1: Delivery happens AFTER deadline while the scheduled timeout job is delayed ->
+        // BoardCardWaitNotifier must NOT return timedOut=false (it resolves via ResumeByDeadlineAsync with timedOut=true).
+        var lateCard = await boards.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Late delivery", Labels = ["be"] }, BoardActor.Workflow(), CancellationToken.None);
+        var pastDeadline = now.AddMinutes(-5);
+        var lateRunId = Guid.NewGuid();
+        var lateWaitId = Guid.NewGuid();
+        db.WorkflowRun.Add(new WorkflowRun { Id = lateRunId, TeamId = teamId, RunRequestId = Guid.NewGuid(), SourceType = WorkflowRunSourceTypes.Manual, Status = WorkflowRunStatus.Suspended, CreatedDate = now.AddMinutes(-10) });
+        db.WorkflowRunWait.Add(new WorkflowRunWait
+        {
+            Id = lateWaitId,
+            RunId = lateRunId,
+            NodeId = "wait",
+            IterationKey = "",
+            WaitKind = WorkflowWaitKinds.BoardCard,
+            Token = lateCard.Card.Id.ToString(),
+            Status = WorkflowWaitStatuses.Pending,
+            WakeAt = pastDeadline,
+            PayloadJson = JsonSerializer.Serialize(new { waitFor = "Delivered", deadlineAt = pastDeadline }),
+            CreatedAt = now.AddMinutes(-10),
+        });
+        await db.SaveChangesAsync();
+
+        var claim = await dispatch.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput { ClientInstanceId = "w1", Labels = ["be"], Scope = BoardDispatchScope.TeamPool }, CancellationToken.None);
+        await dispatch.DeliverLeaseAsync(teamId, userId, claim!.Lease.Id, new DeliverBoardCardLeaseInput { LeaseToken = claim.LeaseToken, Summary = "Delivered late" }, CancellationToken.None);
+
+        resume.WaitResumes.Any(r => r.WaitId == lateWaitId).ShouldBeFalse("late delivery after deadline must never wake as timedOut=false");
+        var lateDeadlineResume = resume.DeadlineResumes.Single(r => r.WaitId == lateWaitId);
+        using (var doc = JsonDocument.Parse(lateDeadlineResume.PayloadJson))
+        {
+            doc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeTrue();
+        }
+
+        // Case 2: Timeout already persisted before late delivery; worker later executes BoardWaitCardNode ->
+        // live rehydration compares DeliveredAt against persisted deadlineAt and keeps timedOut=true!
+        var timeoutMarker = JsonSerializer.SerializeToElement(new
+        {
+            cardId = lateCard.Card.Id,
+            waitFor = "Delivered",
+            timedOut = true,
+            deadlineAt = pastDeadline,
+        });
+        var lateNodeRes = await waitNode.RunAsync(BuildWaitContext(teamId, lateCard.Card.Id, "Delivered", timeoutMarker), CancellationToken.None);
+        lateNodeRes.Status.ShouldBe(NodeStatus.Success);
+        lateNodeRes.Outputs["timedOut"].GetBoolean().ShouldBeTrue("post-deadline delivery must NOT flip a persisted timeout back to timedOut=false");
+        lateNodeRes.Outputs["status"].GetString().ShouldBe("PendingReview");
+
+        // Case 3: Manual PendingReview transition BEFORE deadline (even if later marked Done after deadline) -> timedOut=false;
+        // whereas if reworked to PendingDispatch and moved back to PendingReview AFTER deadline -> timedOut=true!
+        var prCard = await boards.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "PR card" }, BoardActor.Workflow(), CancellationToken.None);
+        await boards.SetCardStatusAsync(teamId, prCard.Card.Id, BoardCardStatus.PendingReview, "Manual review", BoardActor.User(userId), CancellationToken.None);
+        var prEvents = await db.BoardCardEvent.Where(e => e.CardId == prCard.Card.Id && e.EventType == "StatusChanged").ToListAsync();
+        prEvents.Single().CreatedDate = pastDeadline.AddMinutes(-2);
+        await db.SaveChangesAsync();
+
+        var detailBefore = await boards.GetCardDetailAsync(teamId, prCard.Card.Id, CancellationToken.None);
+        var satisfiedBefore = BoardCardWaitEvaluator.ResolveSatisfiedAt(detailBefore!.Card, detailBefore.Timeline, BoardCardWaitCondition.PendingReview);
+        BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedBefore, pastDeadline).ShouldBeTrue("entered PendingReview before deadline");
+
+        // Rework back to PendingDispatch at deadline-1m, then enter PendingReview again AFTER deadline -> must be timedOut!
+        await boards.SetCardStatusAsync(teamId, prCard.Card.Id, BoardCardStatus.PendingDispatch, "Rework", BoardActor.User(userId), CancellationToken.None);
+        var reworkEv = (await db.BoardCardEvent.Where(e => e.CardId == prCard.Card.Id && e.EventType == "StatusChanged").ToListAsync())
+            .OrderByDescending(e => e.CreatedDate)
+            .First();
+        reworkEv.CreatedDate = pastDeadline.AddMinutes(-1);
+        await db.SaveChangesAsync();
+
+        await boards.SetCardStatusAsync(teamId, prCard.Card.Id, BoardCardStatus.PendingReview, "Second review after deadline", BoardActor.User(userId), CancellationToken.None);
+        var detailAfterRework = await boards.GetCardDetailAsync(teamId, prCard.Card.Id, CancellationToken.None);
+        var satisfiedAfterRework = BoardCardWaitEvaluator.ResolveSatisfiedAt(detailAfterRework!.Card, detailAfterRework.Timeline, BoardCardWaitCondition.PendingReview);
+        BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAfterRework, pastDeadline).ShouldBeFalse("rework reset prior streak and re-entry happened after deadline");
+
+        // Case 4: Entered PendingReview before deadline, then promoted to Done AFTER deadline -> PendingReview wait was STILL satisfied before deadline!
+        var promotedCard = await boards.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Promoted card" }, BoardActor.Workflow(), CancellationToken.None);
+        await boards.SetCardStatusAsync(teamId, promotedCard.Card.Id, BoardCardStatus.PendingReview, "Review before deadline", BoardActor.User(userId), CancellationToken.None);
+        var promotedReviewEv = await db.BoardCardEvent.Where(e => e.CardId == promotedCard.Card.Id && e.EventType == "StatusChanged").SingleAsync();
+        promotedReviewEv.CreatedDate = pastDeadline.AddMinutes(-2);
+        await db.SaveChangesAsync();
+
+        await boards.SetCardStatusAsync(teamId, promotedCard.Card.Id, BoardCardStatus.Done, "Done after deadline", BoardActor.User(userId), CancellationToken.None);
+        var detailPromoted = await boards.GetCardDetailAsync(teamId, promotedCard.Card.Id, CancellationToken.None);
+        var satisfiedPromoted = BoardCardWaitEvaluator.ResolveSatisfiedAt(detailPromoted!.Card, detailPromoted.Timeline, BoardCardWaitCondition.PendingReview);
+        BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedPromoted, pastDeadline).ShouldBeTrue("entered PendingReview before deadline and never regressed");
+        var satisfiedPromotedDone = BoardCardWaitEvaluator.ResolveSatisfiedAt(detailPromoted.Card, detailPromoted.Timeline, BoardCardWaitCondition.Done);
+        BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedPromotedDone, pastDeadline).ShouldBeFalse("Done was only reached after deadline");
     }
 
     private sealed class FlakyResumeService : IWorkflowResumeService

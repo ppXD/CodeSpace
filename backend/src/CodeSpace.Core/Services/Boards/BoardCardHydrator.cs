@@ -28,7 +28,7 @@ internal static class BoardCardHydrator
         var leases = leaseIds.Count == 0
             ? new Dictionary<Guid, BoardCardLease>()
             : await db.BoardCardLease.AsNoTracking()
-                .Where(l => leaseIds.Contains(l.Id))
+                .Where(l => l.TeamId == teamId && leaseIds.Contains(l.Id))
                 .ToDictionaryAsync(l => l.Id, cancellationToken).ConfigureAwait(false);
 
         foreach (var lease in leases.Values)

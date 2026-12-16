@@ -127,7 +127,7 @@ export interface CreateBoardGroupInput {
 }
 
 export interface UpdateBoardGroupInput {
-  name: string;
+  name?: string;
   description?: string | null;
   sortOrder?: number;
 }
@@ -141,7 +141,7 @@ export interface CreateBoardInput {
 }
 
 export interface UpdateBoardInput {
-  name: string;
+  name?: string;
   description?: string | null;
   defaultCompletionPolicy?: BoardCompletionPolicy;
   defaultLeaseTtlSeconds?: number;
@@ -189,10 +189,10 @@ export const boardsApi = {
   deleteBoard: (boardId: string) =>
     fetchJson<void>(`/api/boards/${boardId}`, { method: "DELETE" }),
 
-  reorderBoards: (groupId: string, boardIds: string[]) =>
+  reorderBoards: (groupId: string, boardIds: string[], expectedBoardIds?: string[]) =>
     fetchJson<BoardSummary[]>(`/api/board-groups/${groupId}/boards/order`, {
       method: "PUT",
-      body: JSON.stringify({ groupId, boardIds }),
+      body: JSON.stringify(expectedBoardIds ? { groupId, boardIds, expectedBoardIds } : { groupId, boardIds }),
     }),
 
   listCards: (boardId: string, opts?: ListBoardCardsOptions) => {

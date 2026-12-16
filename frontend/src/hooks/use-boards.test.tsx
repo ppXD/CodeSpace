@@ -9,6 +9,7 @@ import type {
   BoardCardPage,
   BoardGroupDetail,
   BoardGroupSummary,
+  BoardSummary,
   ListBoardCardsOptions,
 } from "@/api/boards";
 import { ApiError } from "@/api/request";
@@ -18,6 +19,7 @@ const mockGetGroup = vi.fn<(idOrSlug: string) => Promise<BoardGroupDetail>>();
 const mockListCards = vi.fn<(boardId: string, opts?: ListBoardCardsOptions) => Promise<BoardCardDto[]>>();
 const mockListCardsPage = vi.fn<(boardId: string, opts?: ListBoardCardsOptions) => Promise<BoardCardPage>>();
 const mockGetCardDetail = vi.fn<(cardId: string) => Promise<BoardCardDetailDto>>();
+const mockReorderBoards = vi.fn<(groupId: string, boardIds: string[], expectedBoardIds?: string[]) => Promise<BoardSummary[]>>();
 
 vi.mock("@/api/boards", () => ({
   boardsApi: {
@@ -26,6 +28,8 @@ vi.mock("@/api/boards", () => ({
     listCards: (boardId: string, opts?: ListBoardCardsOptions) => mockListCards(boardId, opts),
     listCardsPage: (boardId: string, opts?: ListBoardCardsOptions) => mockListCardsPage(boardId, opts),
     getCardDetail: (cardId: string) => mockGetCardDetail(cardId),
+    reorderBoards: (groupId: string, boardIds: string[], expectedBoardIds?: string[]) =>
+      mockReorderBoards(groupId, boardIds, expectedBoardIds),
   },
 }));
 
@@ -33,7 +37,7 @@ vi.mock("@/hooks/use-me", () => ({
   useActiveTeam: () => ({ active: { id: "team-1", slug: "personal", name: "Personal" } }),
 }));
 
-import { useBoardCardDetail, useBoardCards, useBoardCardsPage, useBoardGroup, useBoardGroups } from "./use-boards";
+import { useBoardCardDetail, useBoardCards, useBoardCardsPage, useBoardGroup, useBoardGroups, useBoardMutations } from "./use-boards";
 
 function createWrapper() {
   const qc = new QueryClient({
@@ -526,6 +530,242 @@ describe("use-boards polling resilience", () => {
       resolveBoard2({ items: [], nextCursor: null, hasMore: false });
       await vi.advanceTimersByTimeAsync(10);
     });
+
+    unmount();
+  });
+});
+
+function makeBoardSummary(overrides: Partial<BoardSummary> = {}): BoardSummary {
+  return {
+    id: "board-1",
+    teamId: "team-1",
+    groupId: "group-1",
+    groupSlug: "eng",
+    groupName: "Eng",
+    slug: "board-1",
+    name: "Board 1",
+    description: null,
+    defaultCompletionPolicy: "ExternalConfirm",
+    defaultLeaseTtlSeconds: 1800,
+    sortOrder: 0,
+    cardCount: 0,
+    createdDate: "2026-12-14T00:00:00Z",
+    ...overrides,
+  };
+}
+
+describe("useBoardMutations.reorderBoards serialization and cache isolation", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("serializes rapid same-group reorders and coalesces pending drags so older writes never overwrite newer order", async () => {
+    const a = makeBoardSummary({ id: "b-a", name: "A", sortOrder: 0 });
+    const b = makeBoardSummary({ id: "b-b", name: "B", sortOrder: 1 });
+    const c = makeBoardSummary({ id: "b-c", name: "C", sortOrder: 2 });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    qc.setQueryData<BoardGroupDetail>(["board-group", "team-1", "eng"], {
+      group: makeGroup("Eng"),
+      boards: [a, b, c],
+    });
+
+    const deferreds: Array<{ resolve: (v: BoardSummary[]) => void; reject: (e: unknown) => void }> = [];
+    mockReorderBoards.mockImplementation(() => new Promise<BoardSummary[]>((resolve, reject) => {
+      deferreds.push({ resolve, reject });
+    }));
+
+    const { result, unmount } = renderHook(() => useBoardMutations(), { wrapper });
+
+    // Drag 1: [b, a, c] starts HTTP #1 immediately.
+    let p1!: Promise<BoardSummary[]>;
+    let p2!: Promise<BoardSummary[]>;
+    let p3!: Promise<BoardSummary[]>;
+    await act(async () => {
+      p1 = result.current.reorderBoards.mutateAsync({ groupId: "group-1", boardIds: ["b-b", "b-a", "b-c"] });
+      // Drag 2 & Drag 3 while HTTP #1 is still in flight: coalesced, NO concurrent PUTs!
+      p2 = result.current.reorderBoards.mutateAsync({ groupId: "group-1", boardIds: ["b-c", "b-b", "b-a"] });
+      p3 = result.current.reorderBoards.mutateAsync({ groupId: "group-1", boardIds: ["b-c", "b-a", "b-b"] });
+      await Promise.resolve();
+    });
+
+    // Only ONE HTTP call in flight, and UI optimistically reflects Drag 3 immediately.
+    expect(mockReorderBoards).toHaveBeenCalledTimes(1);
+    expect(mockReorderBoards).toHaveBeenNthCalledWith(1, "group-1", ["b-b", "b-a", "b-c"], ["b-a", "b-b", "b-c"]);
+    expect(qc.getQueryData<BoardGroupDetail>(["board-group", "team-1", "eng"])?.boards.map((x) => x.id))
+      .toEqual(["b-c", "b-a", "b-b"]);
+
+    // Resolve HTTP #1 -> p1 resolves immediately with HTTP #1's committed order; coordinator sends coalesced Drag 3 with server #1 order as expectedBoardIds.
+    await act(async () => {
+      deferreds[0].resolve([{ ...b, sortOrder: 0 }, { ...a, sortOrder: 1 }, { ...c, sortOrder: 2 }]);
+      const r1 = await p1;
+      expect(r1.map((x) => x.id)).toEqual(["b-b", "b-a", "b-c"]);
+      await Promise.resolve();
+    });
+
+    expect(mockReorderBoards).toHaveBeenCalledTimes(2);
+    expect(mockReorderBoards).toHaveBeenNthCalledWith(2, "group-1", ["b-c", "b-a", "b-b"], ["b-b", "b-a", "b-c"]);
+
+    // Resolve HTTP #2 -> final persisted order [c, a, b] lands cleanly and coalesced waiters resolve with latest order.
+    const finalBoards = [{ ...c, sortOrder: 0 }, { ...a, sortOrder: 1 }, { ...b, sortOrder: 2 }];
+    await act(async () => {
+      deferreds[1].resolve(finalBoards);
+      const [r2, r3] = await Promise.all([p2, p3]);
+      expect(r2.map((x) => x.id)).toEqual(["b-c", "b-a", "b-b"]);
+      expect(r3.map((x) => x.id)).toEqual(["b-c", "b-a", "b-b"]);
+    });
+
+    expect(qc.getQueryData<BoardGroupDetail>(["board-group", "team-1", "eng"])?.boards.map((x) => x.id))
+      .toEqual(["b-c", "b-a", "b-b"]);
+    unmount();
+  });
+
+  it("never rolls back unrelated team caches, sibling groups, or fresher server responses on the same key when reorder fails", async () => {
+    const a = makeBoardSummary({ id: "b-a", name: "A", sortOrder: 0 });
+    const b = makeBoardSummary({ id: "b-b", name: "B", sortOrder: 1 });
+    const siblingBoard = makeBoardSummary({ id: "b-sib", groupId: "group-2", groupSlug: "ops", name: "Ops 1" });
+    const team2Old = makeBoardSummary({ id: "t2-old", teamId: "team-2", groupId: "group-t2", groupSlug: "t2", name: "Team 2 Old" });
+    const team2Fresh = makeBoardSummary({ id: "t2-fresh", teamId: "team-2", groupId: "group-t2", groupSlug: "t2", name: "Team 2 Fresh" });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    // Seed Team 1 Group 1, Team 1 Group 2, and Team 2 caches.
+    qc.setQueryData<BoardGroupDetail>(["board-group", "team-1", "eng"], {
+      group: makeGroup("Eng"),
+      boards: [a, b],
+    });
+    qc.setQueryData<BoardGroupDetail>(["board-group", "team-1", "ops"], {
+      group: { ...makeGroup("Ops"), id: "group-2", slug: "ops" },
+      boards: [siblingBoard],
+    });
+    qc.setQueryData<BoardGroupDetail>(["board-group", "team-2", "t2"], {
+      group: { ...makeGroup("Team 2"), id: "group-t2", teamId: "team-2", slug: "t2" },
+      boards: [team2Old],
+    });
+    qc.setQueryData<BoardSummary[]>(["boards", "team-2", "all"], [team2Old]);
+
+    let rejectReq!: (err: unknown) => void;
+    mockReorderBoards.mockImplementation(() => new Promise<BoardSummary[]>((_res, rej) => { rejectReq = rej; }));
+
+    const { result, unmount } = renderHook(() => useBoardMutations(), { wrapper });
+
+    let reqPromise!: Promise<BoardSummary[]>;
+    await act(async () => {
+      reqPromise = result.current.reorderBoards.mutateAsync({ groupId: "group-1", boardIds: ["b-b", "b-a"] });
+      await Promise.resolve();
+    });
+
+    // While Team 1 Group 1 reorder is in flight, Team 2 refreshes with newer server data AND Group 2 refreshes.
+    const siblingFresh = { ...siblingBoard, name: "Ops 1 Fresh" };
+    qc.setQueryData<BoardGroupDetail>(["board-group", "team-2", "t2"], {
+      group: { ...makeGroup("Team 2"), id: "group-t2", teamId: "team-2", slug: "t2" },
+      boards: [team2Fresh],
+    });
+    qc.setQueryData<BoardSummary[]>(["boards", "team-2", "all"], [team2Fresh]);
+    qc.setQueryData<BoardGroupDetail>(["board-group", "team-1", "ops"], {
+      group: { ...makeGroup("Ops"), id: "group-2", slug: "ops" },
+      boards: [siblingFresh],
+    });
+
+    // Now Team 1 Group 1 reorder fails!
+    await act(async () => {
+      rejectReq(new ApiError(500, "err", "Boom"));
+      await expect(reqPromise).rejects.toThrow("Boom");
+    });
+
+    // Target Group 1 rolled back cleanly to [a, b].
+    expect(qc.getQueryData<BoardGroupDetail>(["board-group", "team-1", "eng"])?.boards.map((x) => x.id))
+      .toEqual(["b-a", "b-b"]);
+    // Team 2 and sibling Group 2 caches MUST retain their fresh values (never overwritten with old snapshots!).
+    expect(qc.getQueryData<BoardGroupDetail>(["board-group", "team-2", "t2"])?.boards.map((x) => x.id))
+      .toEqual(["t2-fresh"]);
+    expect(qc.getQueryData<BoardSummary[]>(["boards", "team-2", "all"])?.map((x) => x.id))
+      .toEqual(["t2-fresh"]);
+    expect(qc.getQueryData<BoardGroupDetail>(["board-group", "team-1", "ops"])?.boards[0]?.name)
+      .toBe("Ops 1 Fresh");
+
+    // Case 2: even on the SAME key, if a fresher server result arrived before failure, rollback must NOT clobber it!
+    let rejectReq2!: (err: unknown) => void;
+    mockReorderBoards.mockImplementation(() => new Promise<BoardSummary[]>((_res, rej) => { rejectReq2 = rej; }));
+    let req2Promise!: Promise<BoardSummary[]>;
+    await act(async () => {
+      req2Promise = result.current.reorderBoards.mutateAsync({ groupId: "group-1", boardIds: ["b-b", "b-a"] });
+      await Promise.resolve();
+    });
+
+    const serverFresh = makeBoardSummary({ id: "b-server", name: "Server Added", sortOrder: 2 });
+    qc.setQueryData<BoardGroupDetail>(["board-group", "team-1", "eng"], {
+      group: makeGroup("Eng"),
+      boards: [a, b, serverFresh],
+    });
+
+    await act(async () => {
+      rejectReq2(new ApiError(409, "conflict", "Board order changed concurrently."));
+      await expect(req2Promise).rejects.toThrow("Board order changed concurrently.");
+    });
+
+    expect(qc.getQueryData<BoardGroupDetail>(["board-group", "team-1", "eng"])?.boards.map((x) => x.id))
+      .toEqual(["b-a", "b-b", "b-server"]);
+
+    unmount();
+  });
+
+  it("keeps committed first drag resolved when coalesced second drag fails, and drops deleted boards when splicing all-boards cache", async () => {
+    const a = makeBoardSummary({ id: "b-a", name: "A", sortOrder: 0 });
+    const b = makeBoardSummary({ id: "b-b", name: "B", sortOrder: 1 });
+    const c = makeBoardSummary({ id: "b-c", name: "C", sortOrder: 2 });
+    const otherGroup = makeBoardSummary({ id: "b-x", groupId: "group-2", groupSlug: "ops", name: "Ops", sortOrder: 0 });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    // Seed ["boards", "team-1", "all"] with a stale deleted board b-b alongside active boards and another group.
+    qc.setQueryData<BoardGroupDetail>(["board-group", "team-1", "eng"], {
+      group: makeGroup("Eng"),
+      boards: [a, b, c],
+    });
+    qc.setQueryData<BoardSummary[]>(["boards", "team-1", "all"], [a, b, c, otherGroup]);
+
+    const deferreds: Array<{ resolve: (v: BoardSummary[]) => void; reject: (e: unknown) => void }> = [];
+    mockReorderBoards.mockImplementation(() => new Promise<BoardSummary[]>((resolve, reject) => {
+      deferreds.push({ resolve, reject });
+    }));
+
+    const { result, unmount } = renderHook(() => useBoardMutations(), { wrapper });
+
+    let p1!: Promise<BoardSummary[]>;
+    let p2!: Promise<BoardSummary[]>;
+    await act(async () => {
+      p1 = result.current.reorderBoards.mutateAsync({ groupId: "group-1", boardIds: ["b-c", "b-a", "b-b"] });
+      p2 = result.current.reorderBoards.mutateAsync({ groupId: "group-1", boardIds: ["b-a", "b-c", "b-b"] });
+      await Promise.resolve();
+    });
+
+    // HTTP #1 commits with only [c, a] (server dropped deleted b-b); p1 resolves immediately and rollback baseline updates without duplicating c!
+    const committed1 = [{ ...c, sortOrder: 0 }, { ...a, sortOrder: 1 }];
+    await act(async () => {
+      deferreds[0].resolve(committed1);
+      const r1 = await p1;
+      expect(r1.map((x) => x.id)).toEqual(["b-c", "b-a"]);
+      await Promise.resolve();
+    });
+
+    // HTTP #2 fails -> ONLY p2 rejects, and both caches roll back cleanly to committed1 with zero duplicate/ghost board IDs.
+    await act(async () => {
+      deferreds[1].reject(new ApiError(500, "err", "Transient failure"));
+      await expect(p2).rejects.toThrow("Transient failure");
+    });
+
+    expect(qc.getQueryData<BoardGroupDetail>(["board-group", "team-1", "eng"])?.boards.map((x) => x.id))
+      .toEqual(["b-c", "b-a"]);
+    expect(qc.getQueryData<BoardSummary[]>(["boards", "team-1", "all"])?.map((x) => x.id))
+      .toEqual(["b-c", "b-a", "b-x"]);
 
     unmount();
   });

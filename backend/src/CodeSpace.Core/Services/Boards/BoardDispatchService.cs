@@ -131,10 +131,10 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
         });
 
         await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+        var cardDto = (await BoardCardHydrator.HydrateAsync(_db, teamId, [candidateCard], cancellationToken).ConfigureAwait(false))[0];
         if (claimTx != null)
             await claimTx.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        var cardDto = (await _boardService.GetCardAsync(teamId, candidateCard.Id, cancellationToken).ConfigureAwait(false))!;
         var leaseDto = cardDto.ActiveLease ?? new BoardCardLeaseDto
         {
             Id = lease.Id,
@@ -185,6 +185,20 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
 
     public async Task<BoardCardDto> ReleaseLeaseAsync(Guid teamId, Guid callerUserId, Guid leaseId, string leaseToken, string? reason, CancellationToken cancellationToken)
     {
+        await using var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (_db.Database.IsNpgsql())
+        {
+            var targetCardId = await _db.BoardCardLease.AsNoTracking()
+                .Where(l => l.Id == leaseId && l.TeamId == teamId && l.OwnerUserId == callerUserId)
+                .Select(l => (Guid?)l.CardId)
+                .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            if (targetCardId.HasValue)
+                await LockCardForUpdateAsync(teamId, targetCardId.Value, cancellationToken).ConfigureAwait(false);
+        }
+
         var lease = await LoadVerifiedActiveLeaseAsync(teamId, callerUserId, leaseId, leaseToken, cancellationToken).ConfigureAwait(false);
         var card = await _db.BoardCard
             .FirstOrDefaultAsync(c => c.Id == lease.CardId && c.TeamId == teamId && c.DeletedDate == null, cancellationToken)
@@ -221,87 +235,112 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
         });
 
         await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
-        return (await _boardService.GetCardAsync(teamId, card.Id, cancellationToken).ConfigureAwait(false))!;
+        var cardDto = (await BoardCardHydrator.HydrateAsync(_db, teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+        if (tx != null)
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return cardDto;
     }
 
     public async Task<DeliverBoardCardLeaseResult> DeliverLeaseAsync(Guid teamId, Guid callerUserId, Guid leaseId, DeliverBoardCardLeaseInput input, CancellationToken cancellationToken)
     {
-        var lease = await LoadVerifiedActiveLeaseAsync(teamId, callerUserId, leaseId, input.LeaseToken, cancellationToken).ConfigureAwait(false);
-        var card = await _db.BoardCard
-            .FirstOrDefaultAsync(c => c.Id == lease.CardId && c.TeamId == teamId && c.DeletedDate == null, cancellationToken)
-            .ConfigureAwait(false)
-            ?? throw BoardException.NotFound("Board card not found.");
+        BoardCardDto cardDto;
+        BoardCardLeaseDto leaseDto;
+        bool completedImmediately;
 
-        var now = DateTimeOffset.UtcNow;
-        if (lease.ExpiresAt <= now)
-            throw BoardException.Conflict("Lease has already expired and cannot be delivered.");
-        if (card.ActiveLeaseId != lease.Id)
-            throw BoardException.Conflict("This lease no longer owns the card and cannot deliver it.");
-
-        var summary = (input.Summary ?? string.Empty).Trim();
-        if (summary.Length == 0)
-            throw BoardException.Invalid("Delivery summary is required.");
-        var prUrl = BoardInputRules.OptionalHttpUrl(input.PrUrl, "prUrl");
-        var agentName = lease.AgentName ?? lease.ClientInstanceId;
-
-        lease.Status = BoardLeaseStatus.Delivered;
-        lease.ClosedAt = now;
-        lease.CloseReason = "Delivered by agent";
-
-        // Core rule: agent ONLY reports Delivered. CompletionPolicy decides PendingReview vs Done.
-        var nextStatus = BoardCardStateMachine.ResolveStatusOnDelivery(card.CompletionPolicy);
-        var completedImmediately = nextStatus == BoardCardStatus.Done && !card.CompletedAt.HasValue;
-
-        card.ActiveLeaseId = null;
-        card.DeliveredAt = now;
-        card.DeliverySummary = summary;
-        if (prUrl != null) card.PrUrl = prUrl;
-        card.Status = nextStatus;
-        if (completedImmediately) card.CompletedAt = now;
-        card.LastModifiedDate = now;
-
-        _db.BoardCardEvent.Add(new BoardCardEvent
+        await using (var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null)
         {
-            Id = Guid.NewGuid(),
-            TeamId = teamId,
-            CardId = card.Id,
-            EventType = "Delivered",
-            ActorType = BoardEventActorType.Agent,
-            ActorId = lease.OwnerUserId,
-            ActorNameSnapshot = agentName,
-            BodyMd = summary,
-            PayloadJson = JsonSerializer.Serialize(new
+            if (_db.Database.IsNpgsql())
             {
-                leaseId = lease.Id,
-                agentName,
-                clientInstanceId = lease.ClientInstanceId,
-                prUrl = card.PrUrl,
-                completionPolicy = card.CompletionPolicy.ToString(),
-                resultingStatus = nextStatus.ToString(),
-            }, JsonOptions),
-            CreatedDate = now,
-        });
+                var targetCardId = await _db.BoardCardLease.AsNoTracking()
+                    .Where(l => l.Id == leaseId && l.TeamId == teamId && l.OwnerUserId == callerUserId)
+                    .Select(l => (Guid?)l.CardId)
+                    .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+                if (targetCardId.HasValue)
+                    await LockCardForUpdateAsync(teamId, targetCardId.Value, cancellationToken).ConfigureAwait(false);
+            }
 
-        if (completedImmediately)
-        {
+            var lease = await LoadVerifiedActiveLeaseAsync(teamId, callerUserId, leaseId, input.LeaseToken, cancellationToken).ConfigureAwait(false);
+            var card = await _db.BoardCard
+                .FirstOrDefaultAsync(c => c.Id == lease.CardId && c.TeamId == teamId && c.DeletedDate == null, cancellationToken)
+                .ConfigureAwait(false)
+                ?? throw BoardException.NotFound("Board card not found.");
+
+            var now = DateTimeOffset.UtcNow;
+            if (lease.ExpiresAt <= now)
+                throw BoardException.Conflict("Lease has already expired and cannot be delivered.");
+            if (card.ActiveLeaseId != lease.Id)
+                throw BoardException.Conflict("This lease no longer owns the card and cannot deliver it.");
+
+            var summary = (input.Summary ?? string.Empty).Trim();
+            if (summary.Length == 0)
+                throw BoardException.Invalid("Delivery summary is required.");
+            var prUrl = BoardInputRules.OptionalHttpUrl(input.PrUrl, "prUrl");
+            var agentName = lease.AgentName ?? lease.ClientInstanceId;
+
+            lease.Status = BoardLeaseStatus.Delivered;
+            lease.ClosedAt = now;
+            lease.CloseReason = "Delivered by agent";
+
+            // Core rule: agent ONLY reports Delivered. CompletionPolicy decides PendingReview vs Done.
+            var nextStatus = BoardCardStateMachine.ResolveStatusOnDelivery(card.CompletionPolicy);
+            completedImmediately = nextStatus == BoardCardStatus.Done && !card.CompletedAt.HasValue;
+
+            card.ActiveLeaseId = null;
+            card.DeliveredAt = now;
+            card.DeliverySummary = summary;
+            if (prUrl != null) card.PrUrl = prUrl;
+            card.Status = nextStatus;
+            if (completedImmediately) card.CompletedAt = now;
+            card.LastModifiedDate = now;
+
             _db.BoardCardEvent.Add(new BoardCardEvent
             {
                 Id = Guid.NewGuid(),
                 TeamId = teamId,
                 CardId = card.Id,
-                EventType = "Completed",
-                ActorType = BoardEventActorType.System,
-                ActorNameSnapshot = "BoardService",
-                BodyMd = "Auto-completed on delivery (CompletionPolicy = OnDelivery).",
-                PayloadJson = JsonSerializer.Serialize(new { leaseId = lease.Id, policy = card.CompletionPolicy.ToString() }, JsonOptions),
+                EventType = "Delivered",
+                ActorType = BoardEventActorType.Agent,
+                ActorId = lease.OwnerUserId,
+                ActorNameSnapshot = agentName,
+                BodyMd = summary,
+                PayloadJson = JsonSerializer.Serialize(new
+                {
+                    leaseId = lease.Id,
+                    agentName,
+                    clientInstanceId = lease.ClientInstanceId,
+                    prUrl = card.PrUrl,
+                    completionPolicy = card.CompletionPolicy.ToString(),
+                    resultingStatus = nextStatus.ToString(),
+                }, JsonOptions),
                 CreatedDate = now,
             });
+
+            if (completedImmediately)
+            {
+                _db.BoardCardEvent.Add(new BoardCardEvent
+                {
+                    Id = Guid.NewGuid(),
+                    TeamId = teamId,
+                    CardId = card.Id,
+                    EventType = "Completed",
+                    ActorType = BoardEventActorType.System,
+                    ActorNameSnapshot = "BoardService",
+                    BodyMd = "Auto-completed on delivery (CompletionPolicy = OnDelivery).",
+                    PayloadJson = JsonSerializer.Serialize(new { leaseId = lease.Id, policy = card.CompletionPolicy.ToString() }, JsonOptions),
+                    CreatedDate = now,
+                });
+            }
+
+            await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+
+            cardDto = (await BoardCardHydrator.HydrateAsync(_db, teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+            leaseDto = await MapLeaseDtoAsync(teamId, lease, cancellationToken).ConfigureAwait(false);
+
+            if (tx != null)
+                await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
-
-        await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
-
-        var cardDto = (await _boardService.GetCardAsync(teamId, card.Id, cancellationToken).ConfigureAwait(false))!;
-        var leaseDto = await MapLeaseDtoAsync(teamId, lease, cancellationToken).ConfigureAwait(false);
 
         await _postCommit.RunAfterCommitAsync(ct => _waitNotifier.NotifyCardChangedAsync(cardDto, ct), cancellationToken).ConfigureAwait(false);
 
@@ -320,20 +359,31 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
             .Where(l => l.Status == BoardLeaseStatus.Active && l.ExpiresAt <= now)
             .OrderBy(l => l.ExpiresAt)
             .Take(100)
-            .Select(l => l.Id)
+            .Select(l => new { l.Id, l.TeamId, l.CardId })
             .ToListAsync(cancellationToken).ConfigureAwait(false);
 
         if (expiredIds.Count == 0) return 0;
 
         var reaped = 0;
-        foreach (var leaseId in expiredIds)
+        foreach (var candidate in expiredIds)
         {
             try
             {
+                await using var tx = _db.Database.IsNpgsql()
+                    ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+                    : null;
+
+                if (_db.Database.IsNpgsql())
+                    await LockCardForUpdateAsync(candidate.TeamId, candidate.CardId, cancellationToken).ConfigureAwait(false);
+
                 var lease = await _db.BoardCardLease
-                    .FirstOrDefaultAsync(l => l.Id == leaseId && l.Status == BoardLeaseStatus.Active && l.ExpiresAt <= now, cancellationToken)
+                    .FirstOrDefaultAsync(l => l.Id == candidate.Id && l.Status == BoardLeaseStatus.Active && l.ExpiresAt <= now, cancellationToken)
                     .ConfigureAwait(false);
-                if (lease == null) continue;
+                if (lease == null)
+                {
+                    if (tx != null) await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
 
                 var card = await _db.BoardCard
                     .FirstOrDefaultAsync(c => c.Id == lease.CardId, cancellationToken)
@@ -365,6 +415,8 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
                 });
 
                 await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                if (tx != null)
+                    await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
                 reaped++;
             }
             catch (DbUpdateConcurrencyException)
@@ -373,7 +425,7 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger.LogWarning(ex, "BoardLeaseReaper: failed to reclaim expired lease {LeaseId}; skipping", leaseId);
+                _logger.LogWarning(ex, "BoardLeaseReaper: failed to reclaim expired lease {LeaseId}; skipping", candidate.Id);
             }
             finally
             {
@@ -386,6 +438,13 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
 
         return reaped;
     }
+
+    private Task LockCardForUpdateAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken) =>
+        _db.Database.SqlQuery<Guid>($"""
+            SELECT id AS "Value" FROM board_card
+            WHERE id = {cardId} AND team_id = {teamId} AND deleted_date IS NULL
+            FOR NO KEY UPDATE
+            """).ToListAsync(cancellationToken);
 
     // ── Candidate selection ────────────────────────────────────────────────────
 

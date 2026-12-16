@@ -52,13 +52,20 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
                     && w.Status == WorkflowWaitStatuses.Pending
                     && r.TeamId == card.TeamId
                     && !TerminalRunStatuses.Contains(r.Status)
-                select new { w.Id, w.RunId, w.PayloadJson })
+                select new { w.Id, w.RunId, w.PayloadJson, w.WakeAt })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
         if (pendingWaits.Count == 0) return;
 
+        var needsEvents = pendingWaits.Any(w => w.WakeAt.HasValue);
+        var eventsByCard = needsEvents
+            ? await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, [card.Id], cancellationToken).ConfigureAwait(false)
+            : null;
+        var cardEvents = eventsByCard != null && eventsByCard.TryGetValue(card.Id, out var foundEvents) ? foundEvents : null;
+
         var resumePayloadJson = BoardCardWaitPayload.Serialize(card, timedOut: false);
+        var now = DateTimeOffset.UtcNow;
 
         foreach (var wait in pendingWaits)
         {
@@ -72,8 +79,22 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
                 continue;
             }
 
-            if (!BoardCardStateMachine.SatisfiesWaitCondition(card.Status, card.DeliveredAt, waitFor))
+            var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
+                card.Status, card.DeliveredAt, card.CompletedAt, card.LastModifiedDate, cardEvents, waitFor);
+            if (!satisfiedAt.HasValue)
                 continue;
+
+            if (!BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
+            {
+                // Card satisfied waitFor only AFTER the wait's deadline; honor deadline semantics instead of
+                // returning timedOut=false when a Hangfire timeout job is delayed.
+                if (wait.WakeAt.HasValue && wait.WakeAt.Value <= now)
+                {
+                    var timeoutPayload = BoardCardWaitPayload.Serialize(card, timedOut: true, deadlineAt: wait.WakeAt);
+                    await TryResumeByDeadlineAsync(wait.RunId, wait.Id, card.Id, timeoutPayload, cancellationToken).ConfigureAwait(false);
+                }
+                continue;
+            }
 
             await TryResumeWaitAsync(wait.RunId, wait.Id, card.Id, resumePayloadJson, card.Status.ToString(), cancellationToken).ConfigureAwait(false);
         }
@@ -90,11 +111,18 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
                     && w.Status == WorkflowWaitStatuses.Pending
                     && r.TeamId == card.TeamId
                     && !TerminalRunStatuses.Contains(r.Status)
-                select new { w.Id, w.RunId, w.PayloadJson })
+                select new { w.Id, w.RunId, w.PayloadJson, w.WakeAt })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
         if (pendingWaits.Count == 0) return;
+
+        var needsEvents = pendingWaits.Any(w => w.WakeAt.HasValue);
+        var eventsByCard = needsEvents
+            ? await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, [card.Id], cancellationToken).ConfigureAwait(false)
+            : null;
+        var cardEvents = eventsByCard != null && eventsByCard.TryGetValue(card.Id, out var foundEvents) ? foundEvents : null;
+        var now = DateTimeOffset.UtcNow;
 
         string? satisfiedPayloadJson = null;
 
@@ -110,10 +138,19 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
                 continue;
             }
 
-            if (BoardCardStateMachine.SatisfiesWaitCondition(card.Status, card.DeliveredAt, waitFor))
+            var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
+                card.Status, card.DeliveredAt, card.CompletedAt, card.LastModifiedDate, cardEvents, waitFor);
+            if (BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
             {
                 satisfiedPayloadJson ??= BoardCardWaitPayload.Serialize(card, timedOut: false);
                 await TryResumeWaitAsync(wait.RunId, wait.Id, card.Id, satisfiedPayloadJson, card.Status.ToString(), cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            if (wait.WakeAt.HasValue && wait.WakeAt.Value <= now && (!card.ArchivedAt.HasValue || wait.WakeAt.Value < card.ArchivedAt.Value))
+            {
+                var timeoutPayload = BoardCardWaitPayload.Serialize(card, timedOut: true, deadlineAt: wait.WakeAt);
+                await TryResumeByDeadlineAsync(wait.RunId, wait.Id, card.Id, timeoutPayload, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
@@ -138,7 +175,7 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
                     && w.Status == WorkflowWaitStatuses.Pending
                     && r.TeamId == teamId
                     && !TerminalRunStatuses.Contains(r.Status)
-                select new { w.Id, w.RunId, w.Token, w.PayloadJson })
+                select new { w.Id, w.RunId, w.Token, w.PayloadJson, w.WakeAt })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
@@ -163,6 +200,18 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
         var cardsById = affectedEntities.ToDictionary(c => c.Id);
         var hydratedById = (await BoardCardHydrator.HydrateAsync(_db, teamId, affectedEntities, cancellationToken).ConfigureAwait(false))
             .ToDictionary(c => c.Id);
+        var eventsByCard = teamWaits.Any(w => w.WakeAt.HasValue)
+            ? await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, cardsById.Keys, cancellationToken).ConfigureAwait(false)
+            : null;
+        var boardDeletionTimes = teamWaits.Any(w => w.WakeAt.HasValue)
+            ? await (
+                    from b in _db.Board.AsNoTracking()
+                    join g in _db.BoardGroup.AsNoTracking() on b.GroupId equals g.Id
+                    where boardIds.Contains(b.Id)
+                    select new { b.Id, b.DeletedDate, GroupDeletedDate = g.DeletedDate })
+                .ToDictionaryAsync(x => x.Id, cancellationToken).ConfigureAwait(false)
+            : null;
+        var now = DateTimeOffset.UtcNow;
 
         var terminalCode = string.Equals(reason, "group_deleted", StringComparison.OrdinalIgnoreCase)
             ? "group_deleted"
@@ -185,10 +234,30 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
                 continue;
             }
 
-            if (BoardCardStateMachine.SatisfiesWaitCondition(entity.Status, entity.DeliveredAt, waitFor) && cardDto != null)
+            var cardEvents = eventsByCard != null && eventsByCard.TryGetValue(entity.Id, out var evs) ? evs : null;
+            var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
+                entity.Status, entity.DeliveredAt, entity.CompletedAt, entity.LastModifiedDate, cardEvents, waitFor);
+            if (cardDto != null && BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
             {
                 var satisfiedPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
                 await TryResumeWaitAsync(wait.RunId, wait.Id, entity.Id, satisfiedPayload, entity.Status.ToString(), cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            DateTimeOffset? unavailableAt = entity.ArchivedAt;
+            if (boardDeletionTimes != null && boardDeletionTimes.TryGetValue(entity.BoardId, out var del))
+            {
+                if (del.DeletedDate.HasValue && (!unavailableAt.HasValue || del.DeletedDate.Value < unavailableAt.Value))
+                    unavailableAt = del.DeletedDate.Value;
+                if (del.GroupDeletedDate.HasValue && (!unavailableAt.HasValue || del.GroupDeletedDate.Value < unavailableAt.Value))
+                    unavailableAt = del.GroupDeletedDate.Value;
+            }
+
+            if (wait.WakeAt.HasValue && wait.WakeAt.Value <= now
+                && unavailableAt.HasValue && wait.WakeAt.Value < unavailableAt.Value)
+            {
+                var timeoutPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: true, deadlineAt: wait.WakeAt);
+                await TryResumeByDeadlineAsync(wait.RunId, wait.Id, entity.Id, timeoutPayload, cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
@@ -216,6 +285,25 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
             _logger.LogWarning(ex,
                 "BoardCardWaitNotifier: failed to wake workflow run {RunId} wait {WaitId} on card {CardId} ({Outcome}); reconciler will retry",
                 runId, waitId, cardId, outcome);
+        }
+    }
+
+    private async Task TryResumeByDeadlineAsync(Guid runId, Guid waitId, Guid cardId, string payloadJson, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var resumed = await _resumeService.Value.ResumeByDeadlineAsync(waitId, payloadJson, cancellationToken).ConfigureAwait(false);
+            if (resumed)
+            {
+                _logger.LogInformation("BoardCardWaitNotifier: resolved expired workflow run {RunId} wait {WaitId} on card {CardId} as timed out",
+                    runId, waitId, cardId);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex,
+                "BoardCardWaitNotifier: failed to resolve expired workflow run {RunId} wait {WaitId} on card {CardId}; reconciler will retry",
+                runId, waitId, cardId);
         }
     }
 

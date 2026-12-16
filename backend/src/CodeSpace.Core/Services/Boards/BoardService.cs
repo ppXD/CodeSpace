@@ -139,6 +139,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
     {
         var name = ValidateName(input.Name, "Group name");
         var description = TrimOrNull(input.Description);
+        var sortOrder = ValidateSortOrder(input.SortOrder);
 
         for (var attempt = 0; attempt < MaxSlugAllocationAttempts; attempt++)
         {
@@ -152,7 +153,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 Slug = slug,
                 Name = name,
                 Description = description,
-                SortOrder = input.SortOrder,
+                SortOrder = sortOrder,
                 CreatedDate = now,
                 CreatedBy = actorUserId,
                 LastModifiedDate = now,
@@ -211,24 +212,73 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
     public async Task<BoardGroupSummary> UpdateGroupAsync(Guid teamId, Guid groupId, UpdateBoardGroupInput input, Guid actorUserId, CancellationToken cancellationToken)
     {
-        var name = ValidateName(input.Name, "Group name");
-        var description = TrimOrNull(input.Description);
+        if (input.NameProvided && input.Name == null)
+            throw BoardException.Invalid("Group name is required.");
+        var name = input.NameProvided ? ValidateName(input.Name!, "Group name") : null;
+        var description = input.DescriptionProvided ? TrimOrNull(input.Description) : null;
+        int? validatedSortOrder = input.SortOrder.HasValue ? ValidateSortOrder(input.SortOrder.Value) : null;
+
+        await using var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (_db.Database.IsNpgsql())
+        {
+            if (!await LockLiveGroupAsync(teamId, groupId, forUpdate: true, cancellationToken).ConfigureAwait(false))
+                throw BoardException.NotFound("Board group not found.");
+        }
 
         var group = await _db.BoardGroup
             .FirstOrDefaultAsync(g => g.Id == groupId && g.TeamId == teamId && g.DeletedDate == null, cancellationToken)
             .ConfigureAwait(false)
             ?? throw BoardException.NotFound("Board group not found.");
 
-        group.Name = name;
-        group.Description = description;
-        if (input.SortOrder.HasValue) group.SortOrder = input.SortOrder.Value;
-        group.LastModifiedDate = DateTimeOffset.UtcNow;
-        group.LastModifiedBy = actorUserId;
+        var changed = false;
+        if (name != null && !string.Equals(group.Name, name, StringComparison.Ordinal))
+        {
+            group.Name = name;
+            changed = true;
+        }
+        if (input.DescriptionProvided && !string.Equals(group.Description, description, StringComparison.Ordinal))
+        {
+            group.Description = description;
+            changed = true;
+        }
+        if (validatedSortOrder.HasValue && group.SortOrder != validatedSortOrder.Value)
+        {
+            group.SortOrder = validatedSortOrder.Value;
+            changed = true;
+        }
 
-        await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+        if (changed)
+        {
+            group.LastModifiedDate = DateTimeOffset.UtcNow;
+            group.LastModifiedBy = actorUserId;
+            await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
 
+        // Read the summary BEFORE committing while still holding the group FOR NO KEY UPDATE lock so a
+        // concurrent DeleteGroupAsync cannot hide the row between save and response hydration.
         var detail = await GetGroupByRefAsync(teamId, group.Id.ToString(), cancellationToken).ConfigureAwait(false);
-        return detail!.Group;
+
+        if (tx != null)
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        return detail?.Group ?? new BoardGroupSummary
+        {
+            Id = group.Id,
+            TeamId = group.TeamId,
+            Slug = group.Slug,
+            Name = group.Name,
+            Description = group.Description,
+            SortOrder = group.SortOrder,
+            BoardCount = 0,
+            PendingDispatchCount = 0,
+            InProgressCount = 0,
+            PendingReviewCount = 0,
+            DoneCount = 0,
+            CreatedDate = group.CreatedDate,
+        };
     }
 
     public async Task DeleteGroupAsync(Guid teamId, Guid groupId, Guid actorUserId, CancellationToken cancellationToken)
@@ -300,7 +350,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
             query = query.Where(x => x.Board.GroupId == groupId.Value);
 
         var rows = await query
-            .OrderBy(x => x.Board.SortOrder).ThenBy(x => x.Board.CreatedDate)
+            .OrderBy(x => x.Board.SortOrder).ThenBy(x => x.Board.CreatedDate).ThenBy(x => x.Board.Id)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
 
         if (rows.Count == 0) return Array.Empty<BoardSummary>();
@@ -370,14 +420,16 @@ public sealed class BoardService : IBoardService, IScopedDependency
         var ttl = ValidateLeaseTtl(input.DefaultLeaseTtlSeconds);
         if (!Enum.IsDefined(input.DefaultCompletionPolicy))
             throw BoardException.Invalid("Invalid defaultCompletionPolicy.");
+        int? explicitSortOrder = input.SortOrder.HasValue ? ValidateSortOrder(input.SortOrder.Value) : null;
 
-        // Hold a FOR SHARE lock on the parent group across board creation so concurrent DeleteGroupAsync
-        // (FOR NO KEY UPDATE) either commits first (causing NotFound here) or waits and deletes the new board too.
+        // Hold a FOR NO KEY UPDATE lock on the parent group across board creation so concurrent
+        // ReorderBoardsAsync, CreateBoardAsync, SortOrder updates, and DeleteGroupAsync serialize
+        // strictly per group in top-down (board_group -> board) lock order.
         await using var tx = _db.Database.IsNpgsql()
             ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
             : null;
 
-        if (_db.Database.IsNpgsql() && !await LockLiveGroupAsync(teamId, input.GroupId, forUpdate: false, cancellationToken).ConfigureAwait(false))
+        if (_db.Database.IsNpgsql() && !await LockLiveGroupAsync(teamId, input.GroupId, forUpdate: true, cancellationToken).ConfigureAwait(false))
             throw BoardException.NotFound("Target board group not found.");
 
         var group = await _db.BoardGroup.AsNoTracking()
@@ -386,9 +438,9 @@ public sealed class BoardService : IBoardService, IScopedDependency
             ?? throw BoardException.NotFound("Target board group not found.");
 
         int sortOrder;
-        if (input.SortOrder.HasValue)
+        if (explicitSortOrder.HasValue)
         {
-            sortOrder = input.SortOrder.Value;
+            sortOrder = explicitSortOrder.Value;
         }
         else
         {
@@ -397,7 +449,44 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 .Select(b => (int?)b.SortOrder)
                 .MaxAsync(cancellationToken)
                 .ConfigureAwait(false);
-            sortOrder = maxSortOrder.HasValue ? maxSortOrder.Value + 1 : 0;
+
+            if (!maxSortOrder.HasValue)
+            {
+                sortOrder = 0;
+            }
+            else if (maxSortOrder.Value >= BoardInputRules.MaxSortOrder)
+            {
+                // Defense-in-depth against int overflow or legacy extreme sort orders: renumber
+                // live boards in this locked group contiguously 0..N-1 and append at N.
+                if (_db.Database.IsNpgsql())
+                    await LockLiveGroupBoardsForUpdateAsync(teamId, group.Id, cancellationToken).ConfigureAwait(false);
+
+                var liveBoards = await _db.Board
+                    .Where(b => b.GroupId == group.Id && b.TeamId == teamId && b.DeletedDate == null)
+                    .OrderBy(b => b.SortOrder).ThenBy(b => b.CreatedDate).ThenBy(b => b.Id)
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                var compactNow = DateTimeOffset.UtcNow;
+                var compactedAny = false;
+                for (var i = 0; i < liveBoards.Count; i++)
+                {
+                    if (liveBoards[i].SortOrder != i)
+                    {
+                        liveBoards[i].SortOrder = i;
+                        liveBoards[i].LastModifiedDate = compactNow;
+                        liveBoards[i].LastModifiedBy = actorUserId;
+                        compactedAny = true;
+                    }
+                }
+                if (compactedAny)
+                    await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                sortOrder = liveBoards.Count;
+            }
+            else
+            {
+                sortOrder = maxSortOrder.Value + 1;
+            }
         }
 
         for (var attempt = 0; attempt < MaxSlugAllocationAttempts; attempt++)
@@ -478,36 +567,105 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
     public async Task<BoardSummary> UpdateBoardAsync(Guid teamId, Guid boardId, UpdateBoardInput input, Guid actorUserId, CancellationToken cancellationToken)
     {
-        var name = ValidateName(input.Name, "Board name");
-        var description = TrimOrNull(input.Description);
+        if (input.NameProvided && input.Name == null)
+            throw BoardException.Invalid("Board name is required.");
+        var name = input.NameProvided ? ValidateName(input.Name!, "Board name") : null;
+        var description = input.DescriptionProvided ? TrimOrNull(input.Description) : null;
         int? validatedLeaseTtl = input.DefaultLeaseTtlSeconds.HasValue
             ? ValidateLeaseTtl(input.DefaultLeaseTtlSeconds.Value)
+            : null;
+        int? validatedSortOrder = input.SortOrder.HasValue
+            ? ValidateSortOrder(input.SortOrder.Value)
             : null;
         if (input.DefaultCompletionPolicy.HasValue && !Enum.IsDefined(input.DefaultCompletionPolicy.Value))
             throw BoardException.Invalid("Invalid defaultCompletionPolicy.");
 
-        var board = await (
+        // Serialize order-changing updates with CreateBoardAsync / ReorderBoardsAsync via the parent
+        // group's FOR NO KEY UPDATE lock; serialize non-order updates against concurrent soft-delete
+        // via board_group FOR SHARE -> board FOR NO KEY UPDATE (strict top-down lock order).
+        await using var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (_db.Database.IsNpgsql())
+        {
+            var locked = validatedSortOrder.HasValue
+                ? await LockLiveBoardWithGroupExclusiveAsync(teamId, boardId, cancellationToken).ConfigureAwait(false)
+                : await LockLiveBoardForUpdateAsync(teamId, boardId, cancellationToken).ConfigureAwait(false);
+            if (!locked)
+                throw BoardException.NotFound("Board not found.");
+        }
+
+        var row = await (
                 from b in _db.Board
                 join g in _db.BoardGroup on b.GroupId equals g.Id
                 where b.Id == boardId && b.TeamId == teamId && b.DeletedDate == null && g.DeletedDate == null
-                select b)
+                select new { Board = b, GroupSlug = g.Slug, GroupName = g.Name })
             .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false)
             ?? throw BoardException.NotFound("Board not found.");
 
-        board.Name = name;
-        board.Description = description;
-        if (input.DefaultCompletionPolicy.HasValue) board.DefaultCompletionPolicy = input.DefaultCompletionPolicy.Value;
-        if (validatedLeaseTtl.HasValue) board.DefaultLeaseTtlSeconds = validatedLeaseTtl.Value;
-        if (input.SortOrder.HasValue) board.SortOrder = input.SortOrder.Value;
-        board.LastModifiedDate = DateTimeOffset.UtcNow;
-        board.LastModifiedBy = actorUserId;
+        var board = row.Board;
+        var changed = false;
+        if (name != null && !string.Equals(board.Name, name, StringComparison.Ordinal))
+        {
+            board.Name = name;
+            changed = true;
+        }
+        if (input.DescriptionProvided && !string.Equals(board.Description, description, StringComparison.Ordinal))
+        {
+            board.Description = description;
+            changed = true;
+        }
+        if (input.DefaultCompletionPolicy.HasValue && board.DefaultCompletionPolicy != input.DefaultCompletionPolicy.Value)
+        {
+            board.DefaultCompletionPolicy = input.DefaultCompletionPolicy.Value;
+            changed = true;
+        }
+        if (validatedLeaseTtl.HasValue && board.DefaultLeaseTtlSeconds != validatedLeaseTtl.Value)
+        {
+            board.DefaultLeaseTtlSeconds = validatedLeaseTtl.Value;
+            changed = true;
+        }
+        if (validatedSortOrder.HasValue && board.SortOrder != validatedSortOrder.Value)
+        {
+            board.SortOrder = validatedSortOrder.Value;
+            changed = true;
+        }
 
-        await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
-        return (await GetBoardAsync(teamId, board.Id, cancellationToken).ConfigureAwait(false))!;
+        if (changed)
+        {
+            board.LastModifiedDate = DateTimeOffset.UtcNow;
+            board.LastModifiedBy = actorUserId;
+            await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var cardCount = await _db.BoardCard.AsNoTracking()
+            .CountAsync(c => c.BoardId == board.Id && c.TeamId == teamId && c.DeletedDate == null && c.ArchivedAt == null, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (tx != null)
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        return new BoardSummary
+        {
+            Id = board.Id,
+            TeamId = board.TeamId,
+            GroupId = board.GroupId,
+            GroupSlug = row.GroupSlug,
+            GroupName = row.GroupName,
+            Slug = board.Slug,
+            Name = board.Name,
+            Description = board.Description,
+            DefaultCompletionPolicy = board.DefaultCompletionPolicy,
+            DefaultLeaseTtlSeconds = board.DefaultLeaseTtlSeconds,
+            SortOrder = board.SortOrder,
+            CardCount = cardCount,
+            CreatedDate = board.CreatedDate,
+        };
     }
 
-    public async Task<IReadOnlyList<BoardSummary>> ReorderBoardsAsync(Guid teamId, Guid groupId, IReadOnlyList<Guid> boardIds, Guid actorUserId, CancellationToken cancellationToken)
+    public async Task<IReadOnlyList<BoardSummary>> ReorderBoardsAsync(Guid teamId, Guid groupId, IReadOnlyList<Guid> boardIds, Guid actorUserId, CancellationToken cancellationToken, IReadOnlyList<Guid>? expectedBoardIds = null)
     {
         if (boardIds == null || boardIds.Count == 0)
             throw BoardException.Invalid("boardIds must contain at least one board.");
@@ -521,14 +679,15 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 throw BoardException.Invalid("boardIds cannot contain duplicates.");
         }
 
-        // Hold parent group FOR SHARE -> child boards FOR NO KEY UPDATE (ORDER BY id ASC) matching DeleteGroupAsync lock order.
+        // Hold parent group FOR NO KEY UPDATE -> child boards FOR NO KEY UPDATE (ORDER BY id ASC)
+        // matching DeleteGroupAsync and CreateBoardAsync lock order so concurrent creates/reorders/deletes serialize.
         await using var tx = _db.Database.IsNpgsql()
             ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
             : null;
 
         if (_db.Database.IsNpgsql())
         {
-            if (!await LockLiveGroupAsync(teamId, groupId, forUpdate: false, cancellationToken).ConfigureAwait(false))
+            if (!await LockLiveGroupAsync(teamId, groupId, forUpdate: true, cancellationToken).ConfigureAwait(false))
                 throw BoardException.NotFound("Board group not found.");
 
             await LockLiveGroupBoardsForUpdateAsync(teamId, groupId, cancellationToken).ConfigureAwait(false);
@@ -542,9 +701,16 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
         var liveBoards = await _db.Board
             .Where(b => b.GroupId == groupId && b.TeamId == teamId && b.DeletedDate == null)
-            .OrderBy(b => b.SortOrder).ThenBy(b => b.CreatedDate)
+            .OrderBy(b => b.SortOrder).ThenBy(b => b.CreatedDate).ThenBy(b => b.Id)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
+
+        if (expectedBoardIds != null)
+        {
+            var currentOrder = liveBoards.Select(b => b.Id).ToList();
+            if (!currentOrder.SequenceEqual(expectedBoardIds))
+                throw BoardException.Conflict("Board order changed concurrently. Refresh and try again.");
+        }
 
         var byId = liveBoards.ToDictionary(b => b.Id);
         foreach (var id in boardIds)
@@ -573,10 +739,11 @@ public sealed class BoardService : IBoardService, IScopedDependency
         }
 
         await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+        var result = await ListBoardsAsync(teamId, groupId, cancellationToken).ConfigureAwait(false);
         if (tx != null)
             await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
 
-        return await ListBoardsAsync(teamId, groupId, cancellationToken).ConfigureAwait(false);
+        return result;
     }
 
     public async Task DeleteBoardAsync(Guid teamId, Guid boardId, Guid actorUserId, CancellationToken cancellationToken)
@@ -624,8 +791,20 @@ public sealed class BoardService : IBoardService, IScopedDependency
     {
         if (boardIds.Count == 0) return;
 
+        if (_db.Database.IsNpgsql())
+        {
+            var boardIdArray = boardIds.ToArray();
+            await _db.Database.SqlQuery<Guid>($"""
+                SELECT id AS "Value" FROM board_card
+                WHERE team_id = {teamId} AND board_id = ANY({boardIdArray}) AND deleted_date IS NULL AND archived_at IS NULL
+                ORDER BY id ASC
+                FOR NO KEY UPDATE
+                """).ToListAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         var cards = await _db.BoardCard
             .Where(c => c.TeamId == teamId && boardIds.Contains(c.BoardId) && c.DeletedDate == null && c.ArchivedAt == null)
+            .OrderBy(c => c.Id)
             .ToListAsync(cancellationToken).ConfigureAwait(false);
         if (cards.Count == 0) return;
 
@@ -889,6 +1068,29 @@ public sealed class BoardService : IBoardService, IScopedDependency
             .ToListAsync(cancellationToken).ConfigureAwait(false);
 
         return new BoardCardDetailDto { Card = card, Timeline = events };
+    }
+
+    public async Task<(BoardCardDto Card, IReadOnlyList<BoardCardWaitTransitionEvent> TransitionEvents, bool BoardLive)?> GetCardForWaitEvaluationAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken)
+    {
+        var entity = await _db.BoardCard.AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Id == cardId && c.TeamId == teamId && c.DeletedDate == null, cancellationToken)
+            .ConfigureAwait(false);
+        if (entity == null) return null;
+
+        var boardLive = await (
+                from b in _db.Board.AsNoTracking()
+                join g in _db.BoardGroup.AsNoTracking() on b.GroupId equals g.Id
+                where b.Id == entity.BoardId && b.TeamId == teamId && b.DeletedDate == null && g.DeletedDate == null
+                select b.Id)
+            .AnyAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var hydrated = await HydrateCardsAsync(teamId, [entity], cancellationToken).ConfigureAwait(false);
+        var eventsByCard = await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, [cardId], cancellationToken).ConfigureAwait(false);
+        var transitionEvents = eventsByCard.TryGetValue(cardId, out var evs)
+            ? evs
+            : Array.Empty<BoardCardWaitTransitionEvent>();
+        return (hydrated[0], transitionEvents, boardLive);
     }
 
     public async Task<CreateBoardCardResult> CreateCardAsync(Guid teamId, CreateBoardCardInput input, BoardActor actor, CancellationToken cancellationToken)
@@ -1192,7 +1394,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
             await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        return (await GetCardAsync(teamId, card.Id, cancellationToken).ConfigureAwait(false))!;
+        return (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
     }
 
     public async Task<BoardCardDto> AssignCardAsync(Guid teamId, Guid cardId, Guid? assigneeUserId, BoardActor actor, CancellationToken cancellationToken)
@@ -1225,7 +1427,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
         });
 
         await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
-        return (await GetCardAsync(teamId, card.Id, cancellationToken).ConfigureAwait(false))!;
+        return (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
     }
 
     public async Task<BoardCardEventDto> CommentCardAsync(Guid teamId, Guid cardId, string bodyMd, BoardActor actor, CancellationToken cancellationToken)
@@ -1288,147 +1490,165 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
         var normalizedExpectedPrUrl = BoardInputRules.OptionalHttpUrl(expectedPrUrl, "expectedPrUrl");
 
-        var card = await LoadCardOnLiveBoardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false)
-            ?? throw BoardException.NotFound("Board card not found.");
-        if (card.ArchivedAt.HasValue)
-            throw BoardException.Conflict("Archived cards cannot be modified.");
+        BoardCardDto dto;
+        BoardCardStatus previous;
+        bool leaseRevoked;
 
-        var previous = card.Status;
-        var decision = BoardCardStateMachine.EvaluateManualOrWorkflowTransition(card.Status, card.CompletedAt, targetStatus);
-
-        if (decision.Kind == StatusTransitionKind.Rejected)
-            throw BoardException.Conflict(decision.ErrorMessage ?? "Invalid card status transition.");
-
-        if (normalizedExpectedPrUrl != null)
+        await using (var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null)
         {
-            // PR-guarded transition (e.g. automated PR merge workflow after board.list_cards):
-            // Validate against the xmin-tracked card BEFORE revoking any lease so a stale merge event
-            // cannot complete a reworked card or revoke a rework worker's active lease.
-            if (!string.Equals(card.PrUrl, normalizedExpectedPrUrl, StringComparison.Ordinal))
-                throw BoardException.Conflict("Card is no longer bound to the expected PR URL.");
+            if (_db.Database.IsNpgsql())
+                await LockCardForUpdateAsync(teamId, cardId, cancellationToken).ConfigureAwait(false);
 
-            if (decision.Kind != StatusTransitionKind.AlreadyCompletedNoOp)
+            var card = await LoadCardOnLiveBoardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false)
+                ?? throw BoardException.NotFound("Board card not found.");
+            if (card.ArchivedAt.HasValue)
+                throw BoardException.Conflict("Archived cards cannot be modified.");
+
+            previous = card.Status;
+            var decision = BoardCardStateMachine.EvaluateManualOrWorkflowTransition(card.Status, card.CompletedAt, targetStatus);
+
+            if (decision.Kind == StatusTransitionKind.Rejected)
+                throw BoardException.Conflict(decision.ErrorMessage ?? "Invalid card status transition.");
+
+            if (normalizedExpectedPrUrl != null)
             {
-                if (card.ActiveLeaseId.HasValue)
-                    throw BoardException.Conflict("Card currently holds an active lease and cannot be transitioned by a PR-guarded status update.");
-                if (targetStatus == BoardCardStatus.Done && card.Status != BoardCardStatus.PendingReview)
-                    throw BoardException.Conflict("PR-guarded completion requires the card to be in Pending review for the expected PR.");
+                // PR-guarded transition (e.g. automated PR merge workflow after board.list_cards):
+                // Validate against the xmin-tracked card BEFORE revoking any lease so a stale merge event
+                // cannot complete a reworked card or revoke a rework worker's active lease.
+                if (!string.Equals(card.PrUrl, normalizedExpectedPrUrl, StringComparison.Ordinal))
+                    throw BoardException.Conflict("Card is no longer bound to the expected PR URL.");
+
+                if (decision.Kind != StatusTransitionKind.AlreadyCompletedNoOp)
+                {
+                    if (card.ActiveLeaseId.HasValue)
+                        throw BoardException.Conflict("Card currently holds an active lease and cannot be transitioned by a PR-guarded status update.");
+                    if (targetStatus == BoardCardStatus.Done && card.Status != BoardCardStatus.PendingReview)
+                        throw BoardException.Conflict("PR-guarded completion requires the card to be in Pending review for the expected PR.");
+                }
             }
-        }
 
-        if (decision.Kind == StatusTransitionKind.AlreadyCompletedNoOp)
-        {
-            var existingDto = (await GetCardAsync(teamId, card.Id, cancellationToken).ConfigureAwait(false))!;
-            return new SetBoardCardStatusResult
+            if (decision.Kind == StatusTransitionKind.AlreadyCompletedNoOp)
             {
-                Card = existingDto,
-                PreviousStatus = previous,
-                AlreadyCompleted = true,
-                LeaseRevoked = false,
-            };
-        }
-
-        if (decision.Kind == StatusTransitionKind.NoChange)
-        {
-            var existingDto = (await GetCardAsync(teamId, card.Id, cancellationToken).ConfigureAwait(false))!;
-            return new SetBoardCardStatusResult
-            {
-                Card = existingDto,
-                PreviousStatus = previous,
-                AlreadyCompleted = false,
-                LeaseRevoked = false,
-            };
-        }
-
-        var now = DateTimeOffset.UtcNow;
-        var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
-
-        // Rule: if the card currently holds an Active lease, revoke it BEFORE applying the status change.
-        var leaseRevoked = await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? $"Status changed to {targetStatus}", cancellationToken).ConfigureAwait(false);
-
-        card.Status = targetStatus;
-        if (targetStatus == BoardCardStatus.Done && !card.CompletedAt.HasValue)
-            card.CompletedAt = now;
-        if (targetStatus == BoardCardStatus.PendingDispatch)
-        {
-            // Sent back for rework: clear the previous delivery and stale PR binding so neither
-            // board.wait_card(Delivered) wakes early nor a late merge webhook for the rejected PR
-            // matches this card by prUrl and revokes the rework worker's active lease. The prior PR
-            // link remains preserved permanently in the card's Delivered timeline event.
-            card.DeliveredAt = null;
-            card.DeliverySummary = null;
-            card.PrUrl = null;
-        }
-        card.LastModifiedDate = now;
-        if (actor.Type == BoardEventActorType.User && actor.Id.HasValue) card.LastModifiedBy = actor.Id.Value;
-
-        _db.BoardCardEvent.Add(new BoardCardEvent
-        {
-            Id = Guid.NewGuid(),
-            TeamId = teamId,
-            CardId = card.Id,
-            EventType = targetStatus == BoardCardStatus.Done ? "Completed" : "StatusChanged",
-            ActorType = actor.Type,
-            ActorId = actor.Id,
-            ActorNameSnapshot = actorName,
-            BodyMd = TrimOrNull(reason),
-            PayloadJson = JsonSerializer.Serialize(new
-            {
-                from = previous.ToString(),
-                to = targetStatus.ToString(),
-                leaseRevoked,
-                expectedPrUrl = normalizedExpectedPrUrl,
-            }, JsonOptions),
-            CreatedDate = now,
-        });
-
-        string? savepoint = null;
-        if (_db.Database.CurrentTransaction != null && _db.Database.IsNpgsql())
-        {
-            savepoint = $"board_status_{Guid.NewGuid():N}";
-            await _db.Database.CurrentTransaction.CreateSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);
-        }
-
-        try
-        {
-            await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            if (savepoint != null)
-                await _db.Database.CurrentTransaction!.ReleaseSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            if (savepoint != null)
-                await _db.Database.CurrentTransaction!.RollbackToSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);
-            // Lost a race (concurrent set_status, agent delivery, reaper...). Re-read the committed state:
-            // a concurrent completion makes a repeated Done an idempotent no-op (when expectedPrUrl still
-            // matches if guarded); anything else is a 409.
-            _db.DiscardPendingBoardChanges();
-            var freshDto = await GetCardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false);
-            if (freshDto != null
-                && !freshDto.ArchivedAt.HasValue
-                && targetStatus == BoardCardStatus.Done
-                && (freshDto.Status == BoardCardStatus.Done || freshDto.CompletedAt.HasValue)
-                && (normalizedExpectedPrUrl == null || string.Equals(freshDto.PrUrl, normalizedExpectedPrUrl, StringComparison.Ordinal)))
-            {
+                var existingDto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+                if (tx != null) await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
                 return new SetBoardCardStatusResult
                 {
-                    Card = freshDto,
+                    Card = existingDto,
                     PreviousStatus = previous,
                     AlreadyCompleted = true,
                     LeaseRevoked = false,
                 };
             }
-            throw BoardException.Conflict(BoardPersistence.ConcurrentModificationMessage);
-        }
-        catch (DbUpdateException)
-        {
-            if (savepoint != null)
-                await _db.Database.CurrentTransaction!.RollbackToSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);
-            _db.DiscardPendingBoardChanges();
-            throw;
+
+            if (decision.Kind == StatusTransitionKind.NoChange)
+            {
+                var existingDto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+                if (tx != null) await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return new SetBoardCardStatusResult
+                {
+                    Card = existingDto,
+                    PreviousStatus = previous,
+                    AlreadyCompleted = false,
+                    LeaseRevoked = false,
+                };
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
+
+            // Rule: if the card currently holds an Active lease, revoke it BEFORE applying the status change.
+            leaseRevoked = await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? $"Status changed to {targetStatus}", cancellationToken).ConfigureAwait(false);
+
+            card.Status = targetStatus;
+            if (targetStatus == BoardCardStatus.Done && !card.CompletedAt.HasValue)
+                card.CompletedAt = now;
+            if (targetStatus == BoardCardStatus.PendingDispatch)
+            {
+                // Sent back for rework: clear the previous delivery and stale PR binding so neither
+                // board.wait_card(Delivered) wakes early nor a late merge webhook for the rejected PR
+                // matches this card by prUrl and revokes the rework worker's active lease. The prior PR
+                // link remains preserved permanently in the card's Delivered timeline event.
+                card.DeliveredAt = null;
+                card.DeliverySummary = null;
+                card.PrUrl = null;
+            }
+            card.LastModifiedDate = now;
+            if (actor.Type == BoardEventActorType.User && actor.Id.HasValue) card.LastModifiedBy = actor.Id.Value;
+
+            _db.BoardCardEvent.Add(new BoardCardEvent
+            {
+                Id = Guid.NewGuid(),
+                TeamId = teamId,
+                CardId = card.Id,
+                EventType = targetStatus == BoardCardStatus.Done ? "Completed" : "StatusChanged",
+                ActorType = actor.Type,
+                ActorId = actor.Id,
+                ActorNameSnapshot = actorName,
+                BodyMd = TrimOrNull(reason),
+                PayloadJson = JsonSerializer.Serialize(new
+                {
+                    from = previous.ToString(),
+                    to = targetStatus.ToString(),
+                    leaseRevoked,
+                    expectedPrUrl = normalizedExpectedPrUrl,
+                }, JsonOptions),
+                CreatedDate = now,
+            });
+
+            string? savepoint = null;
+            if (_db.Database.CurrentTransaction != null && _db.Database.IsNpgsql())
+            {
+                savepoint = $"board_status_{Guid.NewGuid():N}";
+                await _db.Database.CurrentTransaction.CreateSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                if (savepoint != null)
+                    await _db.Database.CurrentTransaction!.ReleaseSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);
+            }
+            catch (DbUpdateConcurrencyException)
+            {
+                if (savepoint != null)
+                    await _db.Database.CurrentTransaction!.RollbackToSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);
+                // Lost a race (concurrent set_status, agent delivery, reaper...). Re-read the committed state:
+                // a concurrent completion makes a repeated Done an idempotent no-op (when expectedPrUrl still
+                // matches if guarded); anything else is a 409.
+                _db.DiscardPendingBoardChanges();
+                var freshDto = await GetCardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false);
+                if (freshDto != null
+                    && !freshDto.ArchivedAt.HasValue
+                    && targetStatus == BoardCardStatus.Done
+                    && (freshDto.Status == BoardCardStatus.Done || freshDto.CompletedAt.HasValue)
+                    && (normalizedExpectedPrUrl == null || string.Equals(freshDto.PrUrl, normalizedExpectedPrUrl, StringComparison.Ordinal)))
+                {
+                    if (tx != null) await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    return new SetBoardCardStatusResult
+                    {
+                        Card = freshDto,
+                        PreviousStatus = previous,
+                        AlreadyCompleted = true,
+                        LeaseRevoked = false,
+                    };
+                }
+                throw BoardException.Conflict(BoardPersistence.ConcurrentModificationMessage);
+            }
+            catch (DbUpdateException)
+            {
+                if (savepoint != null)
+                    await _db.Database.CurrentTransaction!.RollbackToSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);
+                _db.DiscardPendingBoardChanges();
+                throw;
+            }
+
+            dto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+            if (tx != null)
+                await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        var dto = (await GetCardAsync(teamId, card.Id, cancellationToken).ConfigureAwait(false))!;
         await _postCommit.RunAfterCommitAsync(ct => _waitNotifier.NotifyCardChangedAsync(dto, ct), cancellationToken).ConfigureAwait(false);
 
         return new SetBoardCardStatusResult
@@ -1442,37 +1662,53 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
     public async Task<BoardCardDto> ArchiveCardAsync(Guid teamId, Guid cardId, string? reason, BoardActor actor, CancellationToken cancellationToken)
     {
-        var card = await LoadCardOnLiveBoardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false)
-            ?? throw BoardException.NotFound("Board card not found.");
-
-        if (card.ArchivedAt.HasValue)
-            return (await GetCardAsync(teamId, card.Id, cancellationToken).ConfigureAwait(false))!;
-
-        var now = DateTimeOffset.UtcNow;
-        var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
-
-        await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? "Card archived", cancellationToken).ConfigureAwait(false);
-
-        card.ArchivedAt = now;
-        card.LastModifiedDate = now;
-        if (actor.Type == BoardEventActorType.User && actor.Id.HasValue) card.LastModifiedBy = actor.Id.Value;
-
-        _db.BoardCardEvent.Add(new BoardCardEvent
+        BoardCardDto dto;
+        await using (var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null)
         {
-            Id = Guid.NewGuid(),
-            TeamId = teamId,
-            CardId = card.Id,
-            EventType = "Archived",
-            ActorType = actor.Type,
-            ActorId = actor.Id,
-            ActorNameSnapshot = actorName,
-            BodyMd = TrimOrNull(reason),
-            PayloadJson = "{}",
-            CreatedDate = now,
-        });
+            if (_db.Database.IsNpgsql())
+                await LockCardForUpdateAsync(teamId, cardId, cancellationToken).ConfigureAwait(false);
 
-        await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
-        var dto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+            var card = await LoadCardOnLiveBoardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false)
+                ?? throw BoardException.NotFound("Board card not found.");
+
+            if (card.ArchivedAt.HasValue)
+            {
+                var existingDto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+                if (tx != null) await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                return existingDto;
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
+
+            await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? "Card archived", cancellationToken).ConfigureAwait(false);
+
+            card.ArchivedAt = now;
+            card.LastModifiedDate = now;
+            if (actor.Type == BoardEventActorType.User && actor.Id.HasValue) card.LastModifiedBy = actor.Id.Value;
+
+            _db.BoardCardEvent.Add(new BoardCardEvent
+            {
+                Id = Guid.NewGuid(),
+                TeamId = teamId,
+                CardId = card.Id,
+                EventType = "Archived",
+                ActorType = actor.Type,
+                ActorId = actor.Id,
+                ActorNameSnapshot = actorName,
+                BodyMd = TrimOrNull(reason),
+                PayloadJson = "{}",
+                CreatedDate = now,
+            });
+
+            await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+            dto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+            if (tx != null)
+                await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         await _postCommit.RunAfterCommitAsync(ct => _waitNotifier.NotifyCardArchivedAsync(dto, ct), cancellationToken).ConfigureAwait(false);
         return dto;
     }
@@ -1536,6 +1772,32 @@ public sealed class BoardService : IBoardService, IScopedDependency
             """).ToListAsync(cancellationToken).ConfigureAwait(false);
         return locked.Count > 0;
     }
+
+    private async Task<bool> LockLiveBoardWithGroupExclusiveAsync(Guid teamId, Guid boardId, CancellationToken cancellationToken)
+    {
+        var groupId = await _db.Board.AsNoTracking()
+            .Where(b => b.Id == boardId && b.TeamId == teamId && b.DeletedDate == null)
+            .Select(b => (Guid?)b.GroupId)
+            .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (!groupId.HasValue) return false;
+
+        if (!await LockLiveGroupAsync(teamId, groupId.Value, forUpdate: true, cancellationToken).ConfigureAwait(false))
+            return false;
+
+        var locked = await _db.Database.SqlQuery<Guid>($"""
+            SELECT id AS "Value" FROM board
+            WHERE id = {boardId} AND team_id = {teamId} AND group_id = {groupId.Value} AND deleted_date IS NULL
+            FOR NO KEY UPDATE
+            """).ToListAsync(cancellationToken).ConfigureAwait(false);
+        return locked.Count > 0;
+    }
+
+    private Task LockCardForUpdateAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken) =>
+        _db.Database.SqlQuery<Guid>($"""
+            SELECT id AS "Value" FROM board_card
+            WHERE id = {cardId} AND team_id = {teamId} AND deleted_date IS NULL
+            FOR NO KEY UPDATE
+            """).ToListAsync(cancellationToken);
 
     private static string EscapeLikePattern(string value) =>
         value.Replace("\\", "\\\\", StringComparison.Ordinal)
@@ -1692,6 +1954,13 @@ public sealed class BoardService : IBoardService, IScopedDependency
         if (ttlSeconds is < 60 or > 86400)
             throw BoardException.Invalid("Default lease TTL must be between 60 and 86400 seconds.");
         return ttlSeconds;
+    }
+
+    private static int ValidateSortOrder(int sortOrder)
+    {
+        if (sortOrder is < BoardInputRules.MinSortOrder or > BoardInputRules.MaxSortOrder)
+            throw BoardException.Invalid($"SortOrder must be between {BoardInputRules.MinSortOrder} and {BoardInputRules.MaxSortOrder}.");
+        return sortOrder;
     }
 
     private static string? TrimOrNull(string? value)

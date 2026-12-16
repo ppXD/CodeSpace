@@ -23,7 +23,14 @@ public sealed class UpdateBoardGroupCommandHandler : IRequestHandler<UpdateBoard
     private readonly ICurrentUser _user;
     public UpdateBoardGroupCommandHandler(IBoardService service, ICurrentTeam team, ICurrentUser user) { _service = service; _team = team; _user = user; }
     public Task<BoardGroupSummary> Handle(UpdateBoardGroupCommand request, CancellationToken ct) =>
-        _service.UpdateGroupAsync(_team.Id!.Value, request.GroupId, new UpdateBoardGroupInput { Name = request.Name, Description = request.Description, SortOrder = request.SortOrder }, _user.Id!.Value, ct);
+        _service.UpdateGroupAsync(_team.Id!.Value, request.GroupId, new UpdateBoardGroupInput
+        {
+            Name = request.Name,
+            NameProvided = request.NameProvided,
+            Description = request.Description,
+            DescriptionProvided = request.DescriptionProvided,
+            SortOrder = request.SortOrder,
+        }, _user.Id!.Value, ct);
 }
 
 public sealed class DeleteBoardGroupCommandHandler : IRequestHandler<DeleteBoardGroupCommand, Unit>
@@ -67,7 +74,9 @@ public sealed class UpdateBoardCommandHandler : IRequestHandler<UpdateBoardComma
         _service.UpdateBoardAsync(_team.Id!.Value, request.BoardId, new UpdateBoardInput
         {
             Name = request.Name,
+            NameProvided = request.NameProvided,
             Description = request.Description,
+            DescriptionProvided = request.DescriptionProvided,
             DefaultCompletionPolicy = request.DefaultCompletionPolicy,
             DefaultLeaseTtlSeconds = request.DefaultLeaseTtlSeconds,
             SortOrder = request.SortOrder,
@@ -94,7 +103,7 @@ public sealed class ReorderBoardsCommandHandler : IRequestHandler<ReorderBoardsC
     private readonly ICurrentUser _user;
     public ReorderBoardsCommandHandler(IBoardService service, ICurrentTeam team, ICurrentUser user) { _service = service; _team = team; _user = user; }
     public Task<IReadOnlyList<BoardSummary>> Handle(ReorderBoardsCommand request, CancellationToken ct) =>
-        _service.ReorderBoardsAsync(_team.Id!.Value, request.GroupId, request.BoardIds, _user.Id!.Value, ct);
+        _service.ReorderBoardsAsync(_team.Id!.Value, request.GroupId, request.BoardIds, _user.Id!.Value, ct, request.ExpectedBoardIds);
 }
 
 public sealed class ClaimBoardCardLeaseCommandHandler : IRequestHandler<ClaimBoardCardLeaseCommand, ClaimBoardCardLeaseResult?>

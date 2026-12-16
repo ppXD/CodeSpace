@@ -1,3 +1,4 @@
+using System.Text.Json;
 using CodeSpace.Core.Middlewares.Transactional;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
@@ -1110,5 +1111,132 @@ public class BoardServiceAndDispatchTests
             .Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
         (await Should.ThrowAsync<BoardException>(() => f.Boards.ReorderBoardsAsync(Guid.NewGuid(), group.Id, [a.Id], f.AliceId, CancellationToken.None)))
             .Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.NotFound);
+
+        // Stale ExpectedBoardIds optimistic concurrency check -> 409 Conflict.
+        (await Should.ThrowAsync<BoardException>(() => f.Boards.ReorderBoardsAsync(
+                f.TeamId,
+                group.Id,
+                [a.Id, b.Id, c.Id, d.Id, e.Id],
+                f.AliceId,
+                CancellationToken.None,
+                expectedBoardIds: [a.Id, b.Id, c.Id, d.Id, e.Id])))
+            .Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Conflict);
+    }
+
+    [Fact]
+    public async Task UpdateBoard_partial_patch_preserves_concurrent_changes_and_distinguishes_omitted_vs_cleared_description()
+    {
+        var f = await CreateFixtureAsync();
+        await using var _ = f.Db;
+
+        var group = await f.Boards.CreateGroupAsync(f.TeamId, new CreateBoardGroupInput { Name = "Settings Group", Description = "Group desc" }, f.AliceId, CancellationToken.None);
+        var board = await f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput
+        {
+            GroupId = group.Id,
+            Name = "Original",
+            Description = "Keep me",
+            DefaultCompletionPolicy = BoardCompletionPolicy.ExternalConfirm,
+            DefaultLeaseTtlSeconds = 1800,
+        }, f.AliceId, CancellationToken.None);
+
+        // Client A switches completion policy to OnDelivery.
+        await f.Boards.UpdateBoardAsync(f.TeamId, board.Id, new UpdateBoardInput
+        {
+            DefaultCompletionPolicy = BoardCompletionPolicy.OnDelivery,
+        }, f.AliceId, CancellationToken.None);
+
+        // Client B renames the board ONLY (omitting Description & DefaultCompletionPolicy).
+        var afterRename = await f.Boards.UpdateBoardAsync(f.TeamId, board.Id, new UpdateBoardInput
+        {
+            Name = "Renamed",
+        }, f.BobId, CancellationToken.None);
+
+        afterRename.Name.ShouldBe("Renamed");
+        afterRename.DefaultCompletionPolicy.ShouldBe(BoardCompletionPolicy.OnDelivery);
+        afterRename.Description.ShouldBe("Keep me");
+        afterRename.DefaultLeaseTtlSeconds.ShouldBe(1800);
+
+        // Explicit Description = null clears it without touching Name or DefaultCompletionPolicy.
+        var afterClear = await f.Boards.UpdateBoardAsync(f.TeamId, board.Id, new UpdateBoardInput
+        {
+            Description = null,
+        }, f.BobId, CancellationToken.None);
+
+        afterClear.Name.ShouldBe("Renamed");
+        afterClear.DefaultCompletionPolicy.ShouldBe(BoardCompletionPolicy.OnDelivery);
+        afterClear.Description.ShouldBeNull();
+
+        // Same partial semantics via JSON deserialization of UpdateBoardCommand (omitted vs explicit null).
+        var renameCmd = JsonSerializer.Deserialize<CodeSpace.Messages.Commands.Boards.UpdateBoardCommand>("""{"name":"JsonRenamed"}""", new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        renameCmd.NameProvided.ShouldBeTrue();
+        renameCmd.DescriptionProvided.ShouldBeFalse();
+        var clearCmd = JsonSerializer.Deserialize<CodeSpace.Messages.Commands.Boards.UpdateBoardCommand>("""{"description":null}""", new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        clearCmd.NameProvided.ShouldBeFalse();
+        clearCmd.DescriptionProvided.ShouldBeTrue();
+        clearCmd.Description.ShouldBeNull();
+        var nullNameCmd = JsonSerializer.Deserialize<CodeSpace.Messages.Commands.Boards.UpdateBoardCommand>("""{"name":null}""", new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        nullNameCmd.NameProvided.ShouldBeTrue();
+        nullNameCmd.Name.ShouldBeNull();
+
+        // Explicit Name = null is rejected as Invalid; initializer order for DescriptionProvided is respected.
+        (await Should.ThrowAsync<BoardException>(() => f.Boards.UpdateBoardAsync(f.TeamId, board.Id, new UpdateBoardInput
+        {
+            Name = null,
+            NameProvided = true,
+        }, f.BobId, CancellationToken.None))).Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+
+        var orderIndependent = new UpdateBoardInput { DescriptionProvided = false, Description = null };
+        orderIndependent.DescriptionProvided.ShouldBeFalse();
+
+        // No-op patch preserves LastModifiedDate without writing an unnecessary update.
+        var beforeNoOp = (await f.Db.Board.AsNoTracking().SingleAsync(b => b.Id == board.Id)).LastModifiedDate;
+        await Task.Delay(15);
+        await f.Boards.UpdateBoardAsync(f.TeamId, board.Id, new UpdateBoardInput(), f.BobId, CancellationToken.None);
+        var afterNoOp = (await f.Db.Board.AsNoTracking().SingleAsync(b => b.Id == board.Id)).LastModifiedDate;
+        afterNoOp.ShouldBe(beforeNoOp);
+    }
+
+    [Fact]
+    public async Task SortOrder_bounds_reject_extreme_inputs_and_compacts_legacy_int_max_without_overflow()
+    {
+        var f = await CreateFixtureAsync();
+        await using var _ = f.Db;
+
+        var group = await f.Boards.CreateGroupAsync(f.TeamId, new CreateBoardGroupInput { Name = "Bounds Group" }, f.AliceId, CancellationToken.None);
+
+        // Create and Update reject out-of-range sort orders (< 0 or > MaxSortOrder, including int.MaxValue).
+        (await Should.ThrowAsync<BoardException>(() => f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput
+        {
+            GroupId = group.Id,
+            Name = "Overflow",
+            SortOrder = int.MaxValue,
+        }, f.AliceId, CancellationToken.None))).Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+
+        (await Should.ThrowAsync<BoardException>(() => f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput
+        {
+            GroupId = group.Id,
+            Name = "Negative",
+            SortOrder = -1,
+        }, f.AliceId, CancellationToken.None))).Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+
+        var b1 = await f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput { GroupId = group.Id, Name = "B1", SortOrder = 0 }, f.AliceId, CancellationToken.None);
+        var b2 = await f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput { GroupId = group.Id, Name = "B2", SortOrder = 1 }, f.AliceId, CancellationToken.None);
+
+        (await Should.ThrowAsync<BoardException>(() => f.Boards.UpdateBoardAsync(f.TeamId, b2.Id, new UpdateBoardInput
+        {
+            SortOrder = int.MaxValue,
+        }, f.AliceId, CancellationToken.None))).Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+
+        // Simulate a legacy row already at int.MaxValue in DB: creating a new board compacts 0..N-1 instead of overflowing!
+        var b2Entity = await f.Db.Board.SingleAsync(b => b.Id == b2.Id);
+        b2Entity.SortOrder = int.MaxValue;
+        await f.Db.SaveChangesAsync();
+
+        var b3 = await f.Boards.CreateBoardAsync(f.TeamId, new CreateBoardInput { GroupId = group.Id, Name = "B3" }, f.AliceId, CancellationToken.None);
+        b3.SortOrder.ShouldBe(2);
+
+        var listed = await f.Boards.ListBoardsAsync(f.TeamId, group.Id, CancellationToken.None);
+        listed.Select(x => x.Name).ShouldBe(["B1", "B2", "B3"]);
+        listed.Select(x => x.SortOrder).ShouldBe([0, 1, 2]);
     }
 }

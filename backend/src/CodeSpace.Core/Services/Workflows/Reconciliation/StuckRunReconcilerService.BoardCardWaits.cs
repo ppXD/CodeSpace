@@ -4,6 +4,7 @@ using CodeSpace.Messages.Dtos.Boards;
 using CodeSpace.Messages.Enums;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using Npgsql;
 
 namespace CodeSpace.Core.Services.Workflows.Reconciliation;
 
@@ -38,156 +39,259 @@ public sealed partial class StuckRunReconcilerService
         var recovered = 0;
         var resolvedWaitIds = new HashSet<Guid>();
 
-        // 1. Satisfied waits (card already reached a valid waitFor) — evaluated first so a delivered/completed card always wins.
-        var satisfiedWaits = await SelectSatisfiedBoardCardWaitsAsync(cancellationToken).ConfigureAwait(false);
-        if (satisfiedWaits.Count > 0)
+        // 1. Satisfied waits (card already reached a valid waitFor on or before any deadline) — evaluated first so a pre-deadline completion always wins.
+        try
         {
-            var cardDtos = await LoadHydratedCardsByTokenAsync(satisfiedWaits, cancellationToken).ConfigureAwait(false);
-            foreach (var wait in satisfiedWaits)
+            var satisfiedWaits = await SelectSatisfiedBoardCardWaitsAsync(cancellationToken).ConfigureAwait(false);
+            if (satisfiedWaits.Count > 0)
             {
-                if (!Guid.TryParse(wait.Token, out var cardId)
-                    || !cardDtos.TryGetValue(cardId, out var cardDto)
-                    || cardDto.TeamId != wait.TeamId)
-                    continue;
+                var cardDtos = await LoadHydratedCardsByTokenAsync(satisfiedWaits, cancellationToken).ConfigureAwait(false);
+                var eventsByCard = satisfiedWaits.Any(w => w.WakeAt.HasValue)
+                    ? await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, cardDtos.Keys, cancellationToken).ConfigureAwait(false)
+                    : null;
 
-                if (!BoardCardWaitNotifier.TryParseWaitCondition(wait.PayloadJson, out var condition, out _))
-                    continue;
-
-                if (!BoardCardStateMachine.SatisfiesWaitCondition(cardDto.Status, cardDto.DeliveredAt, condition))
-                    continue;
-
-                try
+                foreach (var wait in satisfiedWaits)
                 {
-                    var payload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
-                    if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, payload, cancellationToken).ConfigureAwait(false))
+                    if (!Guid.TryParse(wait.Token, out var cardId)
+                        || !cardDtos.TryGetValue(cardId, out var cardDto)
+                        || cardDto.TeamId != wait.TeamId)
+                        continue;
+
+                    if (!BoardCardWaitNotifier.TryParseWaitCondition(wait.PayloadJson, out var condition, out _))
+                        continue;
+
+                    var cardEvents = eventsByCard != null && eventsByCard.TryGetValue(cardId, out var evs) ? evs : null;
+                    var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
+                        cardDto.Status, cardDto.DeliveredAt, cardDto.CompletedAt, cardDto.LastModifiedDate, cardEvents, condition);
+                    if (!BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
                     {
-                        resolvedWaitIds.Add(wait.Id);
-                        recovered++;
+                        // Safety belt: if a post-deadline wait slipped past the SQL pre-filter and is past grace,
+                        // resolve it as timed out immediately so it can never starve subsequent Sweep 1 batches.
+                        if (wait.WakeAt.HasValue && wait.WakeAt.Value <= DateTimeOffset.UtcNow - BoardCardDeadlineLostAfter)
+                        {
+                            try
+                            {
+                                var timeoutPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: true, deadlineAt: wait.WakeAt);
+                                if (await _resumeService.ResumeByDeadlineAsync(wait.Id, timeoutPayload, cancellationToken).ConfigureAwait(false))
+                                {
+                                    resolvedWaitIds.Add(wait.Id);
+                                    recovered++;
+                                }
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException)
+                            {
+                                _logger.LogWarning(ex, "StuckRunReconciler: post-deadline BoardCard wait {WaitId} fallback resolution failed; will retry next tick", wait.Id);
+                            }
+                        }
+                        continue;
                     }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "StuckRunReconciler: stranded BoardCard wait {WaitId} recovery failed; will retry next tick", wait.Id);
-                }
-            }
-        }
 
-        // 2. Unresolvable waits (archived card, deleted board/group, missing card, or invalid persisted waitFor).
-        var unresolvableWaits = await SelectUnresolvableBoardCardWaitsAsync(cancellationToken).ConfigureAwait(false);
-        if (unresolvableWaits.Count > 0)
-        {
-            var remainingUnresolvable = unresolvableWaits.Where(w => !resolvedWaitIds.Contains(w.Id)).ToList();
-            if (remainingUnresolvable.Count > 0)
-            {
-                var cardDtos = await LoadHydratedCardsByTokenAsync(remainingUnresolvable, cancellationToken).ConfigureAwait(false);
-                var cardLiveness = await LoadCardLivenessAsync(remainingUnresolvable, cancellationToken).ConfigureAwait(false);
-
-                foreach (var wait in remainingUnresolvable)
-                {
                     try
                     {
-                        BoardCardDto? cardDto = Guid.TryParse(wait.Token, out var cardId)
-                            && cardDtos.TryGetValue(cardId, out var found)
-                            && found.TeamId == wait.TeamId
-                                ? found
-                                : null;
-
-                        if (!BoardCardWaitNotifier.TryParseWaitCondition(wait.PayloadJson, out var condition, out var invalidRaw))
-                        {
-                            var invalidPayload = BoardCardWaitPayload.SerializeTerminalFailure(
-                                cardDto,
-                                "invalid_wait_condition",
-                                $"Invalid waitFor condition '{invalidRaw}'. Expected Delivered, PendingReview, or Done.");
-                            if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, invalidPayload, cancellationToken).ConfigureAwait(false))
-                            {
-                                resolvedWaitIds.Add(wait.Id);
-                                recovered++;
-                            }
-                            continue;
-                        }
-
-                        // Safety belt: if the card actually satisfied the condition, wake as success instead of failing.
-                        if (cardDto != null && BoardCardStateMachine.SatisfiesWaitCondition(cardDto.Status, cardDto.DeliveredAt, condition))
-                        {
-                            var satisfiedPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
-                            if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, satisfiedPayload, cancellationToken).ConfigureAwait(false))
-                            {
-                                resolvedWaitIds.Add(wait.Id);
-                                recovered++;
-                            }
-                            continue;
-                        }
-
-                        var (reasonCode, message) = DescribeUnresolvableWait(wait.Token, cardDto, cardId, cardLiveness, condition);
-                        var failurePayload = BoardCardWaitPayload.SerializeTerminalFailure(cardDto, reasonCode, message);
-                        if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, failurePayload, cancellationToken).ConfigureAwait(false))
+                        var payload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
+                        if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, payload, cancellationToken).ConfigureAwait(false))
                         {
                             resolvedWaitIds.Add(wait.Id);
                             recovered++;
                         }
                     }
-                    catch (Exception ex)
+                    catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        _logger.LogWarning(ex, "StuckRunReconciler: unresolvable BoardCard wait {WaitId} recovery failed; will retry next tick", wait.Id);
+                        _logger.LogWarning(ex, "StuckRunReconciler: stranded BoardCard wait {WaitId} recovery failed; will retry next tick", wait.Id);
                     }
                 }
             }
         }
-
-        // 3. Expired bounded waits (WakeAt past grace, card still unsatisfied, Hangfire deadline job lost/failed).
-        var expiredWaits = await SelectExpiredBoardCardWaitsAsync(cancellationToken).ConfigureAwait(false);
-        if (expiredWaits.Count > 0)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            var remainingExpired = expiredWaits.Where(w => !resolvedWaitIds.Contains(w.Id)).ToList();
-            if (remainingExpired.Count > 0)
+            // Sweep isolation: a board-specific query failure must never abort the remaining sweeps (including CancelUnwaitedChildRunsAsync).
+            _logger.LogWarning(ex, "StuckRunReconciler: satisfied BoardCard wait sweep failed; will retry next tick");
+        }
+
+        // 2. Unresolvable waits (archived card, deleted board/group, missing card, or invalid persisted waitFor).
+        try
+        {
+            var unresolvableWaits = await SelectUnresolvableBoardCardWaitsAsync(cancellationToken).ConfigureAwait(false);
+            if (unresolvableWaits.Count > 0)
             {
-                var cardDtos = await LoadHydratedCardsByTokenAsync(remainingExpired, cancellationToken).ConfigureAwait(false);
-                foreach (var wait in remainingExpired)
+                var remainingUnresolvable = unresolvableWaits.Where(w => !resolvedWaitIds.Contains(w.Id)).ToList();
+                if (remainingUnresolvable.Count > 0)
                 {
-                    try
+                    var cardDtos = await LoadHydratedCardsByTokenAsync(remainingUnresolvable, cancellationToken).ConfigureAwait(false);
+                    var cardLiveness = await LoadCardLivenessAsync(remainingUnresolvable, cancellationToken).ConfigureAwait(false);
+                    var eventsByCard = remainingUnresolvable.Any(w => w.WakeAt.HasValue)
+                        ? await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, cardDtos.Keys, cancellationToken).ConfigureAwait(false)
+                        : null;
+                    var now = DateTimeOffset.UtcNow;
+
+                    foreach (var wait in remainingUnresolvable)
                     {
-                        BoardCardDto? cardDto = Guid.TryParse(wait.Token, out var cardId)
-                            && cardDtos.TryGetValue(cardId, out var found)
-                            && found.TeamId == wait.TeamId
-                                ? found
-                                : null;
-
-                        if (!BoardCardWaitNotifier.TryParseWaitCondition(wait.PayloadJson, out var condition, out var invalidRaw))
+                        try
                         {
-                            var invalidPayload = BoardCardWaitPayload.SerializeTerminalFailure(
-                                cardDto,
-                                "invalid_wait_condition",
-                                $"Invalid waitFor condition '{invalidRaw}'. Expected Delivered, PendingReview, or Done.");
-                            if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, invalidPayload, cancellationToken).ConfigureAwait(false))
-                                recovered++;
-                            continue;
-                        }
+                            BoardCardDto? cardDto = Guid.TryParse(wait.Token, out var cardId)
+                                && cardDtos.TryGetValue(cardId, out var found)
+                                && found.TeamId == wait.TeamId
+                                    ? found
+                                    : null;
 
-                        // If the card actually satisfied the wait before we timed it out, wake as satisfied instead.
-                        if (cardDto != null && BoardCardStateMachine.SatisfiesWaitCondition(cardDto.Status, cardDto.DeliveredAt, condition))
+                            if (!BoardCardWaitNotifier.TryParseWaitCondition(wait.PayloadJson, out var condition, out var invalidRaw))
+                            {
+                                var invalidPayload = BoardCardWaitPayload.SerializeTerminalFailure(
+                                    cardDto,
+                                    "invalid_wait_condition",
+                                    $"Invalid waitFor condition '{invalidRaw}'. Expected Delivered, PendingReview, or Done.");
+                                if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, invalidPayload, cancellationToken).ConfigureAwait(false))
+                                {
+                                    resolvedWaitIds.Add(wait.Id);
+                                    recovered++;
+                                }
+                                continue;
+                            }
+
+                            // Safety belt: if the card actually satisfied the condition on or before the deadline, wake as success instead of failing.
+                            if (cardDto != null)
+                            {
+                                var cardEvents = eventsByCard != null && eventsByCard.TryGetValue(cardId, out var evs) ? evs : null;
+                                var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
+                                    cardDto.Status, cardDto.DeliveredAt, cardDto.CompletedAt, cardDto.LastModifiedDate, cardEvents, condition);
+                                if (BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
+                                {
+                                    var satisfiedPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
+                                    if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, satisfiedPayload, cancellationToken).ConfigureAwait(false))
+                                    {
+                                        resolvedWaitIds.Add(wait.Id);
+                                        recovered++;
+                                    }
+                                    continue;
+                                }
+                            }
+
+                            // If the wait's deadline genuinely elapsed BEFORE an existing card was archived or its
+                            // board/group was deleted, resolve as timed out. Missing/soft-deleted cards (cardDto == null)
+                            // must always fail with card_not_found instead of reporting a silent timeout.
+                            if (cardDto != null
+                                && wait.WakeAt.HasValue && wait.WakeAt.Value <= now
+                                && cardLiveness.TryGetValue(cardId, out var livenessInfo)
+                                && livenessInfo.UnavailableAt.HasValue
+                                && wait.WakeAt.Value < livenessInfo.UnavailableAt.Value)
+                            {
+                                var timeoutPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: true, deadlineAt: wait.WakeAt);
+                                if (await _resumeService.ResumeByDeadlineAsync(wait.Id, timeoutPayload, cancellationToken).ConfigureAwait(false))
+                                {
+                                    resolvedWaitIds.Add(wait.Id);
+                                    recovered++;
+                                }
+                                continue;
+                            }
+
+                            var (reasonCode, message) = DescribeUnresolvableWait(wait.Token, cardDto, cardId, cardLiveness, condition);
+                            var failurePayload = BoardCardWaitPayload.SerializeTerminalFailure(cardDto, reasonCode, message);
+                            if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, failurePayload, cancellationToken).ConfigureAwait(false))
+                            {
+                                resolvedWaitIds.Add(wait.Id);
+                                recovered++;
+                            }
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
                         {
-                            var satisfiedPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
-                            if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, satisfiedPayload, cancellationToken).ConfigureAwait(false))
-                                recovered++;
-                            continue;
+                            _logger.LogWarning(ex, "StuckRunReconciler: unresolvable BoardCard wait {WaitId} recovery failed; will retry next tick", wait.Id);
                         }
-
-                        var timeoutPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: true);
-                        if (await _resumeService.ResumeByDeadlineAsync(wait.Id, timeoutPayload, cancellationToken).ConfigureAwait(false))
-                            recovered++;
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "StuckRunReconciler: expired BoardCard wait {WaitId} recovery failed; will retry next tick", wait.Id);
                     }
                 }
             }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "StuckRunReconciler: unresolvable BoardCard wait sweep failed; will retry next tick");
+        }
+
+        // 3. Expired bounded waits (WakeAt past grace, card not satisfied before deadline, Hangfire deadline job lost/failed).
+        try
+        {
+            var expiredWaits = await SelectExpiredBoardCardWaitsAsync(cancellationToken).ConfigureAwait(false);
+            if (expiredWaits.Count > 0)
+            {
+                var remainingExpired = expiredWaits.Where(w => !resolvedWaitIds.Contains(w.Id)).ToList();
+                if (remainingExpired.Count > 0)
+                {
+                    var cardDtos = await LoadHydratedCardsByTokenAsync(remainingExpired, cancellationToken).ConfigureAwait(false);
+                    var cardLiveness = await LoadCardLivenessAsync(remainingExpired, cancellationToken).ConfigureAwait(false);
+                    var eventsByCard = await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, cardDtos.Keys, cancellationToken).ConfigureAwait(false);
+
+                    foreach (var wait in remainingExpired)
+                    {
+                        try
+                        {
+                            BoardCardDto? cardDto = Guid.TryParse(wait.Token, out var cardId)
+                                && cardDtos.TryGetValue(cardId, out var found)
+                                && found.TeamId == wait.TeamId
+                                    ? found
+                                    : null;
+
+                            if (!BoardCardWaitNotifier.TryParseWaitCondition(wait.PayloadJson, out var condition, out var invalidRaw))
+                            {
+                                var invalidPayload = BoardCardWaitPayload.SerializeTerminalFailure(
+                                    cardDto,
+                                    "invalid_wait_condition",
+                                    $"Invalid waitFor condition '{invalidRaw}'. Expected Delivered, PendingReview, or Done.");
+                                if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, invalidPayload, cancellationToken).ConfigureAwait(false))
+                                    recovered++;
+                                continue;
+                            }
+
+                            // Only wake as satisfied if the card actually reached the condition on or before WakeAt.
+                            if (cardDto != null)
+                            {
+                                var cardEvents = eventsByCard.TryGetValue(cardId, out var evs) ? evs : null;
+                                var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
+                                    cardDto.Status, cardDto.DeliveredAt, cardDto.CompletedAt, cardDto.LastModifiedDate, cardEvents, condition);
+                                if (BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
+                                {
+                                    var satisfiedPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
+                                    if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, satisfiedPayload, cancellationToken).ConfigureAwait(false))
+                                        recovered++;
+                                    continue;
+                                }
+                            }
+
+                            // Even if Sweep 2 was saturated or threw transiently, missing cards and cards that became
+                            // unavailable (archived / board deleted / group deleted) on or before WakeAt must fail
+                            // terminally instead of silently resolving as timedOut=true.
+                            var becameUnavailableBeforeOrAtDeadline = cardDto == null
+                                || (wait.WakeAt.HasValue
+                                    && cardLiveness.TryGetValue(cardId, out var livenessInfo)
+                                    && livenessInfo.UnavailableAt.HasValue
+                                    && livenessInfo.UnavailableAt.Value <= wait.WakeAt.Value);
+                            if (becameUnavailableBeforeOrAtDeadline)
+                            {
+                                var (reasonCode, message) = DescribeUnresolvableWait(wait.Token, cardDto, cardId, cardLiveness, condition);
+                                var failurePayload = BoardCardWaitPayload.SerializeTerminalFailure(cardDto, reasonCode, message);
+                                if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, failurePayload, cancellationToken).ConfigureAwait(false))
+                                    recovered++;
+                                continue;
+                            }
+
+                            var timeoutPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: true, deadlineAt: wait.WakeAt);
+                            if (await _resumeService.ResumeByDeadlineAsync(wait.Id, timeoutPayload, cancellationToken).ConfigureAwait(false))
+                                recovered++;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            _logger.LogWarning(ex, "StuckRunReconciler: expired BoardCard wait {WaitId} recovery failed; will retry next tick", wait.Id);
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "StuckRunReconciler: expired BoardCard wait sweep failed; will retry next tick");
         }
 
         return recovered;
     }
 
-    private sealed record CardLivenessInfo(bool BoardDeleted, bool GroupDeleted, bool Archived);
+    private sealed record CardLivenessInfo(bool BoardDeleted, bool GroupDeleted, bool Archived, DateTimeOffset? UnavailableAt);
 
     private static (string ReasonCode, string ErrorMessage) DescribeUnresolvableWait(
         string token,
@@ -225,7 +329,7 @@ public sealed partial class StuckRunReconcilerService
 
         var cards = await _db.BoardCard.AsNoTracking()
             .Where(c => cardIds.Contains(c.Id) && c.DeletedDate == null)
-            .Select(c => new { c.Id, c.BoardId, Archived = c.ArchivedAt != null })
+            .Select(c => new { c.Id, c.BoardId, c.ArchivedAt })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
@@ -234,14 +338,14 @@ public sealed partial class StuckRunReconcilerService
         var boardIds = cards.Select(c => c.BoardId).Distinct().ToList();
         var boards = await _db.Board.AsNoTracking()
             .Where(b => boardIds.Contains(b.Id))
-            .Select(b => new { b.Id, b.GroupId, Deleted = b.DeletedDate != null })
+            .Select(b => new { b.Id, b.GroupId, b.DeletedDate })
             .ToDictionaryAsync(b => b.Id, cancellationToken)
             .ConfigureAwait(false);
 
         var groupIds = boards.Values.Select(b => b.GroupId).Distinct().ToList();
         var groups = await _db.BoardGroup.AsNoTracking()
             .Where(g => groupIds.Contains(g.Id))
-            .Select(g => new { g.Id, Deleted = g.DeletedDate != null })
+            .Select(g => new { g.Id, g.DeletedDate })
             .ToDictionaryAsync(g => g.Id, cancellationToken)
             .ConfigureAwait(false);
 
@@ -249,9 +353,24 @@ public sealed partial class StuckRunReconcilerService
         foreach (var c in cards)
         {
             var boardFound = boards.TryGetValue(c.BoardId, out var b);
-            var boardDeleted = !boardFound || b!.Deleted;
-            var groupDeleted = !boardFound || !groups.TryGetValue(b!.GroupId, out var g) || g.Deleted;
-            result[c.Id] = new CardLivenessInfo(boardDeleted, groupDeleted, c.Archived);
+            DateTimeOffset? groupDeletedDate = null;
+            var groupFound = false;
+            if (boardFound && groups.TryGetValue(b!.GroupId, out var g))
+            {
+                groupFound = true;
+                groupDeletedDate = g.DeletedDate;
+            }
+
+            var boardDeleted = !boardFound || b!.DeletedDate.HasValue;
+            var groupDeleted = !groupFound || groupDeletedDate.HasValue;
+
+            DateTimeOffset? unavailableAt = c.ArchivedAt;
+            if (boardFound && b!.DeletedDate.HasValue && (!unavailableAt.HasValue || b.DeletedDate.Value < unavailableAt.Value))
+                unavailableAt = b.DeletedDate.Value;
+            if (groupDeletedDate.HasValue && (!unavailableAt.HasValue || groupDeletedDate.Value < unavailableAt.Value))
+                unavailableAt = groupDeletedDate.Value;
+
+            result[c.Id] = new CardLivenessInfo(boardDeleted, groupDeleted, c.ArchivedAt.HasValue, unavailableAt);
         }
         return result;
     }
@@ -284,14 +403,185 @@ public sealed partial class StuckRunReconcilerService
         return result;
     }
 
-    private sealed record StrandedBoardCardWaitRow(Guid Id, Guid RunId, Guid TeamId, string Token, string? PayloadJson);
+    private sealed record StrandedBoardCardWaitRow(Guid Id, Guid RunId, Guid TeamId, string Token, string? PayloadJson, DateTimeOffset? WakeAt);
 
     private static readonly string[] TerminalRunStatusNames =
         Enum.GetValues<WorkflowRunStatus>().Where(WorkflowRunState.IsTerminal).Select(s => s.ToString()).ToArray();
 
+    private const string ValidWaitForSqlPredicate = """
+        (
+            w.payload_jsonb IS NULL
+         OR w.payload_jsonb->'waitFor' IS NULL
+         OR jsonb_typeof(w.payload_jsonb->'waitFor') = 'null'
+         OR (jsonb_typeof(w.payload_jsonb->'waitFor') = 'string'
+             AND (btrim(w.payload_jsonb->>'waitFor') = ''
+                  OR lower(btrim(w.payload_jsonb->>'waitFor')) IN ('delivered', 'pendingreview', 'done', '0', '1', '2')))
+        )
+        """;
+
+    private const string UnreworkedDoneEventConditionSql = """
+        (
+            e.event_type = 'Completed'
+         OR (e.event_type = 'StatusChanged' AND lower(COALESCE(e.payload_jsonb->>'to', '')) = 'done')
+         OR (e.event_type = 'Delivered' AND lower(COALESCE(e.payload_jsonb->>'resultingStatus', '')) = 'done')
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM board_card_event rwk
+            WHERE rwk.card_id = c.id
+              AND rwk.team_id = c.team_id
+              AND rwk.event_type = 'StatusChanged'
+              AND lower(COALESCE(rwk.payload_jsonb->>'to', '')) = 'pendingdispatch'
+              AND (rwk.sequence > e.sequence OR (rwk.sequence = e.sequence AND rwk.created_date > e.created_date))
+        )
+        """;
+
+    private const string UnreworkedPendingReviewOrDoneEventConditionSql = """
+        (
+            e.event_type IN ('Delivered', 'Completed')
+         OR (e.event_type = 'StatusChanged'
+             AND lower(COALESCE(e.payload_jsonb->>'to', '')) IN ('pendingreview', 'done'))
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM board_card_event rwk
+            WHERE rwk.card_id = c.id
+              AND rwk.team_id = c.team_id
+              AND rwk.event_type = 'StatusChanged'
+              AND lower(COALESCE(rwk.payload_jsonb->>'to', '')) = 'pendingdispatch'
+              AND (rwk.sequence > e.sequence OR (rwk.sequence = e.sequence AND rwk.created_date > e.created_date))
+        )
+        """;
+
     /// <summary>
-    /// Selects only the BoardCard waits whose card ALREADY satisfies a valid <c>waitFor</c>, oldest first.
-    /// Filtering on the card's state in SQL ensures long-lived unsatisfied waits never starve actionable ones.
+    /// Shared PostgreSQL predicate mirroring <see cref="BoardCardWaitEvaluator.ResolveSatisfiedAt"/> and
+    /// <see cref="BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline"/> so Sweep 1 (positive) and Sweep 2
+    /// (negated) stay in strict parity with each other and with the C# evaluator.
+    /// </summary>
+    private static readonly string SatisfiedBeforeDeadlineSqlPredicate = $"""
+        (
+              (
+                c.status = 'Done'
+             OR (c.status = 'PendingReview'
+                 AND lower(btrim(COALESCE(NULLIF(btrim(w.payload_jsonb->>'waitFor'), ''), 'Delivered'))) IN ('delivered', 'pendingreview', '0', '1'))
+             OR (c.delivered_at IS NOT NULL
+                 AND lower(btrim(COALESCE(NULLIF(btrim(w.payload_jsonb->>'waitFor'), ''), 'Delivered'))) IN ('delivered', '0'))
+              )
+          AND (
+                w.wake_at IS NULL
+             OR (c.status = 'Done'
+                 AND (
+                       c.completed_at <= w.wake_at
+                    OR (c.completed_at IS NULL
+                        AND (
+                              EXISTS (
+                                    SELECT 1
+                                    FROM board_card_event e
+                                    WHERE e.card_id = c.id
+                                      AND e.team_id = c.team_id
+                                      AND e.created_date <= w.wake_at
+                                      AND {UnreworkedDoneEventConditionSql}
+                              )
+                           OR (NOT EXISTS (
+                                    SELECT 1
+                                    FROM board_card_event e
+                                    WHERE e.card_id = c.id
+                                      AND e.team_id = c.team_id
+                                      AND {UnreworkedDoneEventConditionSql}
+                              ) AND c.last_modified_date <= w.wake_at)
+                        ))
+                 ))
+             OR (c.delivered_at IS NOT NULL
+                 AND c.delivered_at <= w.wake_at
+                 AND lower(btrim(COALESCE(NULLIF(btrim(w.payload_jsonb->>'waitFor'), ''), 'Delivered'))) IN ('delivered', 'pendingreview', '0', '1'))
+             OR (c.status IN ('PendingReview', 'Done')
+                 AND lower(btrim(COALESCE(NULLIF(btrim(w.payload_jsonb->>'waitFor'), ''), 'Delivered'))) IN ('delivered', 'pendingreview', '0', '1')
+                 AND (
+                       EXISTS (
+                             SELECT 1
+                             FROM board_card_event e
+                             WHERE e.card_id = c.id
+                               AND e.team_id = c.team_id
+                               AND e.created_date <= w.wake_at
+                               AND {UnreworkedPendingReviewOrDoneEventConditionSql}
+                       )
+                    OR (NOT EXISTS (
+                             SELECT 1
+                             FROM board_card_event e
+                             WHERE e.card_id = c.id
+                               AND e.team_id = c.team_id
+                               AND {UnreworkedPendingReviewOrDoneEventConditionSql}
+                       ) AND c.last_modified_date <= w.wake_at)
+                 ))
+          )
+        )
+        """;
+
+    private static readonly string SelectSatisfiedBoardCardWaitsSql = $"""
+        SELECT w.id, w.run_id, r.team_id, w.token, w.payload_jsonb::text AS payload_json, w.wake_at
+        FROM workflow_run_wait w
+        JOIN workflow_run r ON r.id = w.run_id AND r.status = 'Suspended'
+        JOIN board_card c ON c.id::text = w.token AND c.team_id = r.team_id AND c.deleted_date IS NULL
+        WHERE w.wait_kind = @waitKind
+          AND w.status = @waitStatus
+          AND NOT (
+                r.source_type = @childSourceType
+            AND EXISTS (
+                  SELECT 1
+                  FROM workflow_run p
+                  WHERE p.id = r.parent_run_id
+                    AND p.status = ANY(@terminalStatuses)
+                )
+          )
+          AND {ValidWaitForSqlPredicate}
+          AND {SatisfiedBeforeDeadlineSqlPredicate}
+        ORDER BY w.created_at
+        LIMIT @batchSize
+        """;
+
+    private static readonly string SelectUnresolvableBoardCardWaitsSql = $"""
+        SELECT w.id, w.run_id, r.team_id, w.token, w.payload_jsonb::text AS payload_json, w.wake_at
+        FROM workflow_run_wait w
+        JOIN workflow_run r ON r.id = w.run_id AND r.status = 'Suspended'
+        LEFT JOIN board_card c ON c.id::text = w.token AND c.team_id = r.team_id AND c.deleted_date IS NULL
+        LEFT JOIN board b ON b.id = c.board_id AND b.deleted_date IS NULL
+        LEFT JOIN board_group g ON g.id = b.group_id AND g.deleted_date IS NULL
+        WHERE w.wait_kind = @waitKind
+          AND w.status = @waitStatus
+          AND NOT (
+                r.source_type = @childSourceType
+            AND EXISTS (
+                  SELECT 1
+                  FROM workflow_run p
+                  WHERE p.id = r.parent_run_id
+                    AND p.status = ANY(@terminalStatuses)
+                )
+          )
+          AND (
+                NOT {ValidWaitForSqlPredicate}
+             OR c.id IS NULL
+             OR (
+                    (c.archived_at IS NOT NULL OR b.id IS NULL OR g.id IS NULL)
+                AND NOT {SatisfiedBeforeDeadlineSqlPredicate}
+                )
+          )
+        ORDER BY w.created_at
+        LIMIT @batchSize
+        """;
+
+    private static object[] BuildBoardCardSweepSqlParameters() =>
+    [
+        new NpgsqlParameter("waitKind", WorkflowWaitKinds.BoardCard),
+        new NpgsqlParameter("waitStatus", WorkflowWaitStatuses.Pending),
+        new NpgsqlParameter("childSourceType", WorkflowRunSourceTypes.ChildWorkflow),
+        new NpgsqlParameter("terminalStatuses", TerminalRunStatusNames),
+        new NpgsqlParameter("batchSize", BatchSize),
+    ];
+
+    /// <summary>
+    /// Selects only the BoardCard waits whose card ALREADY satisfies a valid <c>waitFor</c> on or before any
+    /// <c>wake_at</c> deadline, oldest first. Filtering on the card's state and deadline in SQL ensures long-lived
+    /// unsatisfied or post-deadline waits never starve actionable ones.
     /// Mirrors <see cref="RunsWithNoFinishedParent"/> so an orphaned child whose parent already terminated is
     /// skipped here and left for <c>CancelUnwaitedChildRunsAsync</c>.
     /// </summary>
@@ -299,44 +589,13 @@ public sealed partial class StuckRunReconcilerService
     {
         if (_db.Database.IsNpgsql())
         {
-            return await _db.Database.SqlQuery<StrandedBoardCardWaitRow>($"""
-                SELECT w.id, w.run_id, r.team_id, w.token, w.payload_jsonb::text AS payload_json
-                FROM workflow_run_wait w
-                JOIN workflow_run r ON r.id = w.run_id AND r.status = 'Suspended'
-                JOIN board_card c ON c.id::text = w.token AND c.team_id = r.team_id AND c.deleted_date IS NULL
-                WHERE w.wait_kind = {WorkflowWaitKinds.BoardCard}
-                  AND w.status = {WorkflowWaitStatuses.Pending}
-                  AND NOT (
-                        r.source_type = {WorkflowRunSourceTypes.ChildWorkflow}
-                    AND EXISTS (
-                          SELECT 1
-                          FROM workflow_run p
-                          WHERE p.id = r.parent_run_id
-                            AND p.status = ANY({TerminalRunStatusNames})
-                        )
-                  )
-                  AND (
-                        w.payload_jsonb IS NULL
-                     OR w.payload_jsonb->'waitFor' IS NULL
-                     OR jsonb_typeof(w.payload_jsonb->'waitFor') = 'null'
-                     OR (jsonb_typeof(w.payload_jsonb->'waitFor') = 'string'
-                         AND (btrim(w.payload_jsonb->>'waitFor') = ''
-                              OR lower(btrim(w.payload_jsonb->>'waitFor')) IN ('delivered', 'pendingreview', 'done', '0', '1', '2')))
-                  )
-                  AND (
-                        c.status = 'Done'
-                     OR (c.status = 'PendingReview'
-                         AND lower(btrim(COALESCE(NULLIF(btrim(w.payload_jsonb->>'waitFor'), ''), 'Delivered'))) IN ('delivered', 'pendingreview', '0', '1'))
-                     OR (c.delivered_at IS NOT NULL
-                         AND lower(btrim(COALESCE(NULLIF(btrim(w.payload_jsonb->>'waitFor'), ''), 'Delivered'))) IN ('delivered', '0'))
-                  )
-                ORDER BY w.created_at
-                LIMIT {BatchSize}
-                """)
+            return await _db.Database.SqlQueryRaw<StrandedBoardCardWaitRow>(
+                    SelectSatisfiedBoardCardWaitsSql,
+                    BuildBoardCardSweepSqlParameters())
                 .ToListAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        // Non-Postgres providers (unit tests): same intent, evaluated in memory, oldest first.
+        // Non-Postgres providers (unit tests): same intent, evaluated via the shared BoardCardWaitEvaluator, oldest first.
         var pending = await (
                 from w in _db.WorkflowRunWait.AsNoTracking()
                 join r in RunsWithNoFinishedParent.AsNoTracking() on w.RunId equals r.Id
@@ -344,20 +603,31 @@ public sealed partial class StuckRunReconcilerService
                     && w.Status == WorkflowWaitStatuses.Pending
                     && r.Status == WorkflowRunStatus.Suspended
                 orderby w.CreatedAt
-                select new StrandedBoardCardWaitRow(w.Id, w.RunId, r.TeamId, w.Token, w.PayloadJson))
+                select new StrandedBoardCardWaitRow(w.Id, w.RunId, r.TeamId, w.Token, w.PayloadJson, w.WakeAt))
             .ToListAsync(cancellationToken).ConfigureAwait(false);
 
         var ids = pending.Select(w => Guid.TryParse(w.Token, out var id) ? id : Guid.Empty).Where(id => id != Guid.Empty).Distinct().ToList();
         var cardsById = await _db.BoardCard.AsNoTracking()
             .Where(c => ids.Contains(c.Id) && c.DeletedDate == null)
             .ToDictionaryAsync(c => c.Id, cancellationToken).ConfigureAwait(false);
+        var eventsByCard = pending.Any(w => w.WakeAt.HasValue)
+            ? await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, cardsById.Keys, cancellationToken).ConfigureAwait(false)
+            : null;
 
         return pending
-            .Where(w => Guid.TryParse(w.Token, out var id)
-                && cardsById.TryGetValue(id, out var card)
-                && card.TeamId == w.TeamId
-                && BoardCardWaitNotifier.TryParseWaitCondition(w.PayloadJson, out var condition, out _)
-                && BoardCardStateMachine.SatisfiesWaitCondition(card.Status, card.DeliveredAt, condition))
+            .Where(w =>
+            {
+                if (!Guid.TryParse(w.Token, out var id)
+                    || !cardsById.TryGetValue(id, out var card)
+                    || card.TeamId != w.TeamId
+                    || !BoardCardWaitNotifier.TryParseWaitCondition(w.PayloadJson, out var condition, out _))
+                    return false;
+
+                var cardEvents = eventsByCard != null && eventsByCard.TryGetValue(id, out var evs) ? evs : null;
+                var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
+                    card.Status, card.DeliveredAt, card.CompletedAt, card.LastModifiedDate, cardEvents, condition);
+                return BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, w.WakeAt);
+            })
             .Take(BatchSize)
             .ToList();
     }
@@ -372,48 +642,9 @@ public sealed partial class StuckRunReconcilerService
     {
         if (_db.Database.IsNpgsql())
         {
-            return await _db.Database.SqlQuery<StrandedBoardCardWaitRow>($"""
-                SELECT w.id, w.run_id, r.team_id, w.token, w.payload_jsonb::text AS payload_json
-                FROM workflow_run_wait w
-                JOIN workflow_run r ON r.id = w.run_id AND r.status = 'Suspended'
-                LEFT JOIN board_card c ON c.id::text = w.token AND c.team_id = r.team_id AND c.deleted_date IS NULL
-                LEFT JOIN board b ON b.id = c.board_id AND b.deleted_date IS NULL
-                LEFT JOIN board_group g ON g.id = b.group_id AND g.deleted_date IS NULL
-                WHERE w.wait_kind = {WorkflowWaitKinds.BoardCard}
-                  AND w.status = {WorkflowWaitStatuses.Pending}
-                  AND NOT (
-                        r.source_type = {WorkflowRunSourceTypes.ChildWorkflow}
-                    AND EXISTS (
-                          SELECT 1
-                          FROM workflow_run p
-                          WHERE p.id = r.parent_run_id
-                            AND p.status = ANY({TerminalRunStatusNames})
-                        )
-                  )
-                  AND (
-                        NOT (
-                            w.payload_jsonb IS NULL
-                         OR w.payload_jsonb->'waitFor' IS NULL
-                         OR jsonb_typeof(w.payload_jsonb->'waitFor') = 'null'
-                         OR (jsonb_typeof(w.payload_jsonb->'waitFor') = 'string'
-                             AND (btrim(w.payload_jsonb->>'waitFor') = ''
-                                  OR lower(btrim(w.payload_jsonb->>'waitFor')) IN ('delivered', 'pendingreview', 'done', '0', '1', '2')))
-                        )
-                     OR c.id IS NULL
-                     OR (
-                            (c.archived_at IS NOT NULL OR b.id IS NULL OR g.id IS NULL)
-                        AND NOT (
-                                c.status = 'Done'
-                             OR (c.status = 'PendingReview'
-                                 AND lower(btrim(COALESCE(NULLIF(btrim(w.payload_jsonb->>'waitFor'), ''), 'Delivered'))) IN ('delivered', 'pendingreview', '0', '1'))
-                             OR (c.delivered_at IS NOT NULL
-                                 AND lower(btrim(COALESCE(NULLIF(btrim(w.payload_jsonb->>'waitFor'), ''), 'Delivered'))) IN ('delivered', '0'))
-                            )
-                        )
-                  )
-                ORDER BY w.created_at
-                LIMIT {BatchSize}
-                """)
+            return await _db.Database.SqlQueryRaw<StrandedBoardCardWaitRow>(
+                    SelectUnresolvableBoardCardWaitsSql,
+                    BuildBoardCardSweepSqlParameters())
                 .ToListAsync(cancellationToken).ConfigureAwait(false);
         }
 
@@ -425,7 +656,7 @@ public sealed partial class StuckRunReconcilerService
                     && w.Status == WorkflowWaitStatuses.Pending
                     && r.Status == WorkflowRunStatus.Suspended
                 orderby w.CreatedAt
-                select new StrandedBoardCardWaitRow(w.Id, w.RunId, r.TeamId, w.Token, w.PayloadJson))
+                select new StrandedBoardCardWaitRow(w.Id, w.RunId, r.TeamId, w.Token, w.PayloadJson, w.WakeAt))
             .ToListAsync(cancellationToken).ConfigureAwait(false);
 
         if (pending.Count == 0) return Array.Empty<StrandedBoardCardWaitRow>();
@@ -441,6 +672,9 @@ public sealed partial class StuckRunReconcilerService
                 where boardIds.Contains(b.Id) && b.DeletedDate == null && g.DeletedDate == null
                 select b.Id)
             .ToHashSetAsync(cancellationToken).ConfigureAwait(false);
+        var eventsByCard = pending.Any(w => w.WakeAt.HasValue)
+            ? await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, cardsById.Keys, cancellationToken).ConfigureAwait(false)
+            : null;
 
         return pending
             .Where(w =>
@@ -450,7 +684,11 @@ public sealed partial class StuckRunReconcilerService
                 if (!Guid.TryParse(w.Token, out var id) || !cardsById.TryGetValue(id, out var card) || card.TeamId != w.TeamId)
                     return true;
                 var unavailable = card.ArchivedAt.HasValue || !liveBoards.Contains(card.BoardId);
-                return unavailable && !BoardCardStateMachine.SatisfiesWaitCondition(card.Status, card.DeliveredAt, condition);
+                if (!unavailable) return false;
+                var cardEvents = eventsByCard != null && eventsByCard.TryGetValue(id, out var evs) ? evs : null;
+                var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
+                    card.Status, card.DeliveredAt, card.CompletedAt, card.LastModifiedDate, cardEvents, condition);
+                return !BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, w.WakeAt);
             })
             .Take(BatchSize)
             .ToList();
@@ -474,7 +712,7 @@ public sealed partial class StuckRunReconcilerService
                     && w.WakeAt < threshold
                     && r.Status == WorkflowRunStatus.Suspended
                 orderby w.WakeAt
-                select new StrandedBoardCardWaitRow(w.Id, w.RunId, r.TeamId, w.Token, w.PayloadJson))
+                select new StrandedBoardCardWaitRow(w.Id, w.RunId, r.TeamId, w.Token, w.PayloadJson, w.WakeAt))
             .Take(BatchSize)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);

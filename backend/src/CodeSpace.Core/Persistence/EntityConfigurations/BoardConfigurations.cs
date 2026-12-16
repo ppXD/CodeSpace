@@ -51,6 +51,7 @@ public class BoardCardLeaseConfiguration : IEntityTypeConfiguration<BoardCardLea
     public void Configure(EntityTypeBuilder<BoardCardLease> builder)
     {
         builder.HasKey(l => l.Id);
+        builder.HasOne<BoardCard>().WithMany().HasForeignKey(l => l.CardId);
         builder.Property(l => l.AgentName).HasMaxLength(128);
         builder.Property(l => l.ClientInstanceId).HasMaxLength(128);
         builder.Property(l => l.LeaseTokenDigest).HasColumnName("lease_token_digest").HasMaxLength(64).IsFixedLength();

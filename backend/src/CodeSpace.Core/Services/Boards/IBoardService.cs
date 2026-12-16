@@ -12,8 +12,41 @@ public sealed record CreateBoardGroupInput
 
 public sealed record UpdateBoardGroupInput
 {
-    public required string Name { get; init; }
-    public string? Description { get; init; }
+    private string? _name;
+    private bool _nameAssigned;
+    private bool? _nameProvided;
+    private string? _description;
+    private bool _descriptionAssigned;
+    private bool? _descriptionProvided;
+
+    public string? Name
+    {
+        get => _name;
+        init
+        {
+            _name = value;
+            _nameAssigned = true;
+        }
+    }
+    public bool NameProvided
+    {
+        get => _nameProvided ?? _nameAssigned;
+        init => _nameProvided = value;
+    }
+    public string? Description
+    {
+        get => _description;
+        init
+        {
+            _description = value;
+            _descriptionAssigned = true;
+        }
+    }
+    public bool DescriptionProvided
+    {
+        get => _descriptionProvided ?? _descriptionAssigned;
+        init => _descriptionProvided = value;
+    }
     public int? SortOrder { get; init; }
 }
 
@@ -29,8 +62,41 @@ public sealed record CreateBoardInput
 
 public sealed record UpdateBoardInput
 {
-    public required string Name { get; init; }
-    public string? Description { get; init; }
+    private string? _name;
+    private bool _nameAssigned;
+    private bool? _nameProvided;
+    private string? _description;
+    private bool _descriptionAssigned;
+    private bool? _descriptionProvided;
+
+    public string? Name
+    {
+        get => _name;
+        init
+        {
+            _name = value;
+            _nameAssigned = true;
+        }
+    }
+    public bool NameProvided
+    {
+        get => _nameProvided ?? _nameAssigned;
+        init => _nameProvided = value;
+    }
+    public string? Description
+    {
+        get => _description;
+        init
+        {
+            _description = value;
+            _descriptionAssigned = true;
+        }
+    }
+    public bool DescriptionProvided
+    {
+        get => _descriptionProvided ?? _descriptionAssigned;
+        init => _descriptionProvided = value;
+    }
     public BoardCompletionPolicy? DefaultCompletionPolicy { get; init; }
     public int? DefaultLeaseTtlSeconds { get; init; }
     public int? SortOrder { get; init; }
@@ -105,13 +171,14 @@ public interface IBoardService
     Task<BoardSummary?> GetBoardAsync(Guid teamId, Guid boardId, CancellationToken cancellationToken);
     Task<BoardSummary> CreateBoardAsync(Guid teamId, CreateBoardInput input, Guid actorUserId, CancellationToken cancellationToken);
     Task<BoardSummary> UpdateBoardAsync(Guid teamId, Guid boardId, UpdateBoardInput input, Guid actorUserId, CancellationToken cancellationToken);
-    Task<IReadOnlyList<BoardSummary>> ReorderBoardsAsync(Guid teamId, Guid groupId, IReadOnlyList<Guid> boardIds, Guid actorUserId, CancellationToken cancellationToken);
+    Task<IReadOnlyList<BoardSummary>> ReorderBoardsAsync(Guid teamId, Guid groupId, IReadOnlyList<Guid> boardIds, Guid actorUserId, CancellationToken cancellationToken, IReadOnlyList<Guid>? expectedBoardIds = null);
     Task DeleteBoardAsync(Guid teamId, Guid boardId, Guid actorUserId, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<BoardCardDto>> ListCardsAsync(Guid teamId, ListBoardCardsFilter filter, CancellationToken cancellationToken);
     Task<BoardCardPage> ListCardsPageAsync(Guid teamId, ListBoardCardsFilter filter, CancellationToken cancellationToken);
     Task<BoardCardDto?> GetCardAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken);
     Task<BoardCardDetailDto?> GetCardDetailAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken);
+    Task<(BoardCardDto Card, IReadOnlyList<BoardCardWaitTransitionEvent> TransitionEvents, bool BoardLive)?> GetCardForWaitEvaluationAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken);
     Task<CreateBoardCardResult> CreateCardAsync(Guid teamId, CreateBoardCardInput input, BoardActor actor, CancellationToken cancellationToken);
     Task<BoardCardDto> UpdateCardAsync(Guid teamId, Guid cardId, UpdateBoardCardInput input, BoardActor actor, CancellationToken cancellationToken);
     Task<BoardCardDto> AssignCardAsync(Guid teamId, Guid cardId, Guid? assigneeUserId, BoardActor actor, CancellationToken cancellationToken);

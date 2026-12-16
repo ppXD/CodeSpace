@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { Ic } from "@/_imported/ai-code-space/icons";
 import type { BoardCardDto, BoardCardStatus, BoardGroupSummary, BoardSummary } from "@/api/boards";
@@ -128,6 +128,8 @@ export function BoardGroupPage() {
   const [createBoardOpen, setCreateBoardOpen] = useState(false);
   const [editingBoardTarget, setEditingBoardTarget] = useState<BoardSummary | null>(null);
 
+  const [reorderError, setReorderError] = useState<{ message: string; boardIds: string[]; retryable: boolean } | null>(null);
+
   // Close open settings/create modals whenever the route target changes (tab switch, group switch,
   // or browser back/forward) so a draft for one target can never linger onto another.
   const routeTargetScope = `${teamSlug}|${groupSlug}|${boardSlugParam ?? ""}`;
@@ -138,6 +140,13 @@ export function BoardGroupPage() {
     setEditingGroupTarget(null);
     setCreateBoardOpen(false);
     setCreateGroupOpen(false);
+  }
+
+  const groupErrorScope = `${teamSlug}|${groupSlug}`;
+  const [prevGroupErrorScope, setPrevGroupErrorScope] = useState(groupErrorScope);
+  if (groupErrorScope !== prevGroupErrorScope) {
+    setPrevGroupErrorScope(groupErrorScope);
+    setReorderError(null);
   }
 
   useEffect(() => {
@@ -218,12 +227,26 @@ export function BoardGroupPage() {
 
   const handleReorderBoards = (boardIds: string[]) => {
     if (!group) return;
+    setReorderError(null);
     if (activeBoard && !boardSlugParam) {
       // Lock active tab synchronously so moving index 0 (or inserting before it) never jumps focus to the new boards[0].
       setPinnedBoardId(activeBoard.id);
       setSearch({ board: activeBoard.slug }, { replace: true });
     }
-    reorderBoards.mutate({ groupId: group.id, boardIds });
+    const expectedBoardIds = boards.map((b) => b.id);
+    reorderBoards.mutate(
+      { groupId: group.id, boardIds, expectedBoardIds },
+      {
+        onError: (err) => {
+          const isClientError = err instanceof ApiError && err.status >= 400 && err.status < 500;
+          setReorderError({
+            message: err instanceof ApiError ? err.message : "Something went wrong while saving the board order.",
+            boardIds,
+            retryable: !isClientError,
+          });
+        },
+      },
+    );
   };
 
   if (groupDeleted) return null;
@@ -410,6 +433,34 @@ export function BoardGroupPage() {
         </div>
       )}
 
+      {reorderError && (() => {
+        const currentIds = new Set(boards.map((b) => b.id));
+        const canRetryReorder = reorderError.retryable
+          && reorderError.boardIds.length === boards.length
+          && reorderError.boardIds.every((id) => currentIds.has(id));
+        return (
+          <div className="cn-banner cn-banner-err" role="alert" style={{ margin: "12px 24px 0" }}>
+            <div className="cn-banner-h">Couldn't save board order</div>
+            <div className="cn-banner-p">{reorderError.message}</div>
+            <div style={{ marginTop: 8, display: "flex", gap: 8 }}>
+              {canRetryReorder && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => handleReorderBoards(reorderError.boardIds)}
+                  disabled={reorderBoards.isPending}
+                >
+                  Retry
+                </button>
+              )}
+              <button type="button" className="btn btn-ghost" onClick={() => setReorderError(null)}>
+                Dismiss
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
       {!activeBoard ? (
         <div className="ct-empty" style={{ margin: "auto", textAlign: "center", maxWidth: 420 }}>
           <div className="ct-empty-h">No boards in this group yet</div>
@@ -571,7 +622,7 @@ export function BoardGroupPage() {
         <BoardGroupModal
           key={editingGroupTarget.id}
           mode="edit"
-          group={editingGroupTarget}
+          group={group.id === editingGroupTarget.id ? group : editingGroupTarget}
           targetDeleted={editingGroupDeleted}
           onClose={() => setEditingGroupTarget(null)}
           onDeleted={() => {
@@ -595,7 +646,7 @@ export function BoardGroupPage() {
           key={editingBoardTarget.id}
           mode="edit"
           groupId={editingBoardTarget.groupId}
-          board={editingBoardTarget}
+          board={boards.find((b) => b.id === editingBoardTarget.id) ?? editingBoardTarget}
           targetDeleted={editingBoardDeleted}
           onClose={() => setEditingBoardTarget(null)}
           onDeleted={() => setSearch({ board: undefined, card: undefined })}
@@ -651,6 +702,8 @@ function BoardTabsBar({ boards, activeBoardId, canWrite, onSelectBoard, onNewBoa
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const activeTabRef = useRef<HTMLButtonElement>(null);
+  const tabRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const pendingFocusBoardIdRef = useRef<string | null>(null);
   const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dragRef = useRef<{ startX: number; startScrollLeft: number } | null>(null);
   const draggedBoardIdRef = useRef<string | null>(null);
@@ -667,6 +720,14 @@ function BoardTabsBar({ boards, activeBoardId, canWrite, onSelectBoard, onNewBoa
   });
 
   const canReorder = Boolean(canWrite && onReorderBoards && boards.length > 1);
+
+  // Restore focus after React commits a keyboard-triggered DOM reorder (moving a focused tab via insertBefore blurs it in real browsers).
+  useLayoutEffect(() => {
+    const targetId = pendingFocusBoardIdRef.current;
+    if (!targetId) return;
+    pendingFocusBoardIdRef.current = null;
+    tabRefs.current.get(targetId)?.focus();
+  }, [boards]);
 
   const clearTabDrag = () => {
     draggedBoardIdRef.current = null;
@@ -755,6 +816,40 @@ function BoardTabsBar({ boards, activeBoardId, canWrite, onSelectBoard, onNewBoa
     );
     clearTabDrag();
     if (nextIds) onReorderBoards(nextIds);
+  };
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, boardId: string, index: number) => {
+    if (e.altKey && canReorder && onReorderBoards && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      e.preventDefault();
+      const targetIndex = e.key === "ArrowLeft" ? index - 1 : index + 1;
+      if (targetIndex < 0 || targetIndex >= boards.length) return;
+      const targetBoard = boards[targetIndex];
+      const nextIds = computeReorderedBoardIds(
+        boards.map((b) => b.id),
+        boardId,
+        targetBoard.id,
+        e.key === "ArrowLeft" ? "before" : "after",
+      );
+      if (nextIds) {
+        pendingFocusBoardIdRef.current = boardId;
+        onReorderBoards(nextIds);
+      }
+      return;
+    }
+
+    if (e.altKey || e.ctrlKey || e.metaKey || boards.length <= 1) return;
+
+    let focusIndex: number | null = null;
+    if (e.key === "ArrowRight") focusIndex = (index + 1) % boards.length;
+    else if (e.key === "ArrowLeft") focusIndex = (index - 1 + boards.length) % boards.length;
+    else if (e.key === "Home") focusIndex = 0;
+    else if (e.key === "End") focusIndex = boards.length - 1;
+
+    if (focusIndex !== null) {
+      e.preventDefault();
+      const target = boards[focusIndex];
+      if (target) tabRefs.current.get(target.id)?.focus();
+    }
   };
 
   useEffect(() => {
@@ -912,23 +1007,30 @@ function BoardTabsBar({ boards, activeBoardId, canWrite, onSelectBoard, onNewBoa
           role="tablist"
           aria-label="Boards in group"
         >
-          {boards.map((b) => {
+          {boards.map((b, index) => {
             const selected = activeBoardId === b.id;
             const isDragged = draggedBoardId === b.id;
             const dropPos = dropTarget?.boardId === b.id ? dropTarget.position : undefined;
             return (
               <button
                 key={b.id}
-                ref={selected ? activeTabRef : undefined}
+                ref={(el) => {
+                  if (el) tabRefs.current.set(b.id, el);
+                  else tabRefs.current.delete(b.id);
+                  if (selected) activeTabRef.current = el;
+                }}
                 type="button"
                 role="tab"
                 aria-selected={selected}
+                aria-keyshortcuts={canReorder ? "Alt+ArrowLeft Alt+ArrowRight" : undefined}
+                title={canReorder ? "Drag or press Alt+Left / Alt+Right to reorder" : undefined}
                 draggable={canReorder}
                 className="brd-tab"
                 data-active={selected || undefined}
                 data-dragging={isDragged || undefined}
                 data-drop-position={dropPos}
                 onClick={() => onSelectBoard(b.slug)}
+                onKeyDown={(e) => handleTabKeyDown(e, b.id, index)}
                 onDragStart={(e) => handleTabDragStart(e, b.id)}
                 onDragOver={(e) => handleTabDragOver(e, b.id)}
                 onDrop={(e) => handleTabDrop(e, b.id)}
@@ -991,6 +1093,21 @@ function StatusFilterSelect({ value, onChange }: {
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const [focusedIndex, setFocusedIndex] = useState(0);
+
+  const selectedIndex = Math.max(0, CARD_STATUS_OPTIONS.findIndex((opt) => opt.value === value));
+
+  const closeAndRestoreFocus = () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    optionRefs.current[focusedIndex]?.focus();
+  }, [open, focusedIndex]);
 
   useEffect(() => {
     if (!open) return;
@@ -998,7 +1115,11 @@ function StatusFilterSelect({ value, onChange }: {
       if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -1008,18 +1129,56 @@ function StatusFilterSelect({ value, onChange }: {
     };
   }, [open]);
 
+  const openMenu = (initialIndex = selectedIndex) => {
+    setFocusedIndex(initialIndex);
+    setOpen(true);
+  };
+
+  const handleTriggerKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!open) {
+        openMenu(selectedIndex);
+      } else {
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        setFocusedIndex((selectedIndex + delta + CARD_STATUS_OPTIONS.length) % CARD_STATUS_OPTIONS.length);
+      }
+    }
+  };
+
+  const handleOptionKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
+    const count = CARD_STATUS_OPTIONS.length;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setFocusedIndex((index + 1) % count);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setFocusedIndex((index - 1 + count) % count);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      setFocusedIndex(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      setFocusedIndex(count - 1);
+    } else if (e.key === "Tab") {
+      setOpen(false);
+    }
+  };
+
   const active = CARD_STATUS_OPTIONS.find((opt) => opt.value === value);
 
   return (
     <div className="filterpill-root" ref={rootRef}>
       <div className="filterpill" data-armed={value ? true : undefined}>
         <button
+          ref={triggerRef}
           type="button"
           className="filterpill-main"
           aria-label="Filter by status"
           aria-haspopup="listbox"
           aria-expanded={open}
-          onClick={() => setOpen((o) => !o)}
+          onClick={() => (open ? setOpen(false) : openMenu(selectedIndex))}
+          onKeyDown={handleTriggerKeyDown}
         >
           {value && <span className="brd-status-dot" data-status={value} aria-hidden="true" />}
           <span className="filterpill-label">{value && active ? active.label : "Status"}</span>
@@ -1037,7 +1196,7 @@ function StatusFilterSelect({ value, onChange }: {
                 className="filterpop-head-clear"
                 onClick={() => {
                   onChange("");
-                  setOpen(false);
+                  closeAndRestoreFocus();
                 }}
               >
                 Clear
@@ -1045,19 +1204,23 @@ function StatusFilterSelect({ value, onChange }: {
             )}
           </div>
           <div className="filterpop-list" role="listbox" aria-label="Status">
-            {CARD_STATUS_OPTIONS.map((opt) => {
+            {CARD_STATUS_OPTIONS.map((opt, index) => {
               const selected = opt.value === value;
               return (
                 <button
                   key={opt.value || "all"}
+                  ref={(el) => { optionRefs.current[index] = el; }}
                   type="button"
                   role="option"
                   aria-selected={selected}
+                  tabIndex={focusedIndex === index ? 0 : -1}
                   className="filterpop-opt"
                   data-selected={selected || undefined}
+                  onFocus={() => setFocusedIndex(index)}
+                  onKeyDown={(e) => handleOptionKeyDown(e, index)}
                   onClick={() => {
                     onChange(opt.value);
-                    setOpen(false);
+                    closeAndRestoreFocus();
                   }}
                 >
                   <span className="brd-status-dot" data-status={opt.value || "All"} aria-hidden="true" />

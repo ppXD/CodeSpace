@@ -422,6 +422,113 @@ public sealed class BoardsApiE2ETests : IClassFixture<TaskLaunchApiFactory>
         }
     }
 
+    [Fact]
+    public async Task Reorder_boards_and_partial_board_update_enforce_rbac_tenancy_conflict_and_persistence_over_http()
+    {
+        var ownerA = await _tenants.AccountAsync();
+        var viewerA = await _tenants.AccountAsync();
+        var ownerB = await _tenants.AccountAsync();
+        var teamA = await _tenants.TeamAsync((ownerA, TeamRole.Owner), (viewerA, TeamRole.Viewer));
+        var teamB = await _tenants.TeamAsync((ownerB, TeamRole.Owner));
+
+        var g1Res = await _tenants.SendAsync(HttpMethod.Post, "/api/board-groups", ownerA, teamA, new { name = "Group 1" });
+        g1Res.StatusCode.ShouldBe(HttpStatusCode.Created, await TenantHarness.DescribeAsync(g1Res));
+        var group1Id = ReadGuid(await g1Res.Content.ReadAsStringAsync(), "id");
+
+        var g2Res = await _tenants.SendAsync(HttpMethod.Post, "/api/board-groups", ownerA, teamA, new { name = "Group 2" });
+        g2Res.StatusCode.ShouldBe(HttpStatusCode.Created);
+        var group2Id = ReadGuid(await g2Res.Content.ReadAsStringAsync(), "id");
+
+        var b1Id = ReadGuid(await (await _tenants.SendAsync(HttpMethod.Post, $"/api/board-groups/{group1Id}/boards", ownerA, teamA, new { name = "B1", description = "Initial desc" })).Content.ReadAsStringAsync(), "id");
+        var b2Id = ReadGuid(await (await _tenants.SendAsync(HttpMethod.Post, $"/api/board-groups/{group1Id}/boards", ownerA, teamA, new { name = "B2" })).Content.ReadAsStringAsync(), "id");
+        var b3Id = ReadGuid(await (await _tenants.SendAsync(HttpMethod.Post, $"/api/board-groups/{group1Id}/boards", ownerA, teamA, new { name = "B3" })).Content.ReadAsStringAsync(), "id");
+        var otherGroupBoardId = ReadGuid(await (await _tenants.SendAsync(HttpMethod.Post, $"/api/board-groups/{group2Id}/boards", ownerA, teamA, new { name = "Other" })).Content.ReadAsStringAsync(), "id");
+
+        // 1. Viewer cannot reorder -> 403 Forbidden.
+        (await _tenants.SendAsync(HttpMethod.Put, $"/api/board-groups/{group1Id}/boards/order", viewerA, teamA, new { boardIds = new[] { b3Id, b1Id, b2Id } }))
+            .StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+
+        // 2. Cross-team caller cannot reorder Group 1 -> 404 NotFound.
+        (await _tenants.SendAsync(HttpMethod.Put, $"/api/board-groups/{group1Id}/boards/order", ownerB, teamB, new { boardIds = new[] { b3Id, b1Id, b2Id } }))
+            .StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        // 3. Same-team cross-group board ID rejected -> 400 BadRequest.
+        (await _tenants.SendAsync(HttpMethod.Put, $"/api/board-groups/{group1Id}/boards/order", ownerA, teamA, new { boardIds = new[] { b1Id, otherGroupBoardId } }))
+            .StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        // 4. Valid reorder with matching expectedBoardIds -> 200 OK and persists on reload.
+        var okRes = await _tenants.SendAsync(HttpMethod.Put, $"/api/board-groups/{group1Id}/boards/order", ownerA, teamA, new
+        {
+            boardIds = new[] { b3Id, b1Id, b2Id },
+            expectedBoardIds = new[] { b1Id, b2Id, b3Id },
+        });
+        okRes.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(okRes));
+        using (var doc = JsonDocument.Parse(await okRes.Content.ReadAsStringAsync()))
+            doc.RootElement.EnumerateArray().Select(e => e.GetProperty("id").GetGuid()).ShouldBe([b3Id, b1Id, b2Id]);
+
+        var reloadRes = await _tenants.SendAsync(HttpMethod.Get, $"/api/board-groups/{group1Id}", viewerA, teamA);
+        reloadRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using (var doc = JsonDocument.Parse(await reloadRes.Content.ReadAsStringAsync()))
+            doc.RootElement.GetProperty("boards").EnumerateArray().Select(e => e.GetProperty("id").GetGuid()).ShouldBe([b3Id, b1Id, b2Id]);
+
+        // 5. Stale expectedBoardIds -> 409 Conflict.
+        (await _tenants.SendAsync(HttpMethod.Put, $"/api/board-groups/{group1Id}/boards/order", ownerA, teamA, new
+        {
+            boardIds = new[] { b2Id, b1Id, b3Id },
+            expectedBoardIds = new[] { b1Id, b2Id, b3Id },
+        })).StatusCode.ShouldBe(HttpStatusCode.Conflict);
+
+        // 6. Partial PUT /api/boards/{boardId}: Client A updates policy -> Client B renames without sending policy/description -> both preserved; explicit null clears description.
+        (await _tenants.SendAsync(HttpMethod.Put, $"/api/boards/{b1Id}", ownerA, teamA, new { defaultCompletionPolicy = "OnDelivery" }))
+            .StatusCode.ShouldBe(HttpStatusCode.OK);
+
+        var renameRes = await _tenants.SendAsync(HttpMethod.Put, $"/api/boards/{b1Id}", ownerA, teamA, new { name = "B1 Renamed" });
+        renameRes.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(renameRes));
+        using (var doc = JsonDocument.Parse(await renameRes.Content.ReadAsStringAsync()))
+        {
+            doc.RootElement.GetProperty("name").GetString().ShouldBe("B1 Renamed");
+            doc.RootElement.GetProperty("defaultCompletionPolicy").GetString().ShouldBe("OnDelivery");
+            doc.RootElement.GetProperty("description").GetString().ShouldBe("Initial desc");
+        }
+
+        var clearDescRes = await _tenants.SendAsync(HttpMethod.Put, $"/api/boards/{b1Id}", ownerA, teamA, new { description = (string?)null });
+        clearDescRes.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(clearDescRes));
+        using (var doc = JsonDocument.Parse(await clearDescRes.Content.ReadAsStringAsync()))
+        {
+            doc.RootElement.GetProperty("name").GetString().ShouldBe("B1 Renamed");
+            doc.RootElement.GetProperty("defaultCompletionPolicy").GetString().ShouldBe("OnDelivery");
+            doc.RootElement.GetProperty("description").ValueKind.ShouldBe(JsonValueKind.Null);
+        }
+
+        // Explicit "name": null is rejected -> 400 BadRequest.
+        (await _tenants.SendAsync(HttpMethod.Put, $"/api/boards/{b1Id}", ownerA, teamA, new { name = (string?)null }))
+            .StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        // Partial PUT /api/board-groups/{groupId}: rename preserves description, explicit null clears description, explicit null name -> 400.
+        (await _tenants.SendAsync(HttpMethod.Put, $"/api/board-groups/{group1Id}", ownerA, teamA, new { description = "Group desc" }))
+            .StatusCode.ShouldBe(HttpStatusCode.OK);
+        var groupRenameRes = await _tenants.SendAsync(HttpMethod.Put, $"/api/board-groups/{group1Id}", ownerA, teamA, new { name = "Group 1 Renamed" });
+        groupRenameRes.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(groupRenameRes));
+        using (var doc = JsonDocument.Parse(await groupRenameRes.Content.ReadAsStringAsync()))
+        {
+            doc.RootElement.GetProperty("name").GetString().ShouldBe("Group 1 Renamed");
+            doc.RootElement.GetProperty("description").GetString().ShouldBe("Group desc");
+        }
+        var groupClearRes = await _tenants.SendAsync(HttpMethod.Put, $"/api/board-groups/{group1Id}", ownerA, teamA, new { description = (string?)null });
+        groupClearRes.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(groupClearRes));
+        using (var doc = JsonDocument.Parse(await groupClearRes.Content.ReadAsStringAsync()))
+        {
+            doc.RootElement.GetProperty("name").GetString().ShouldBe("Group 1 Renamed");
+            doc.RootElement.GetProperty("description").ValueKind.ShouldBe(JsonValueKind.Null);
+        }
+        (await _tenants.SendAsync(HttpMethod.Put, $"/api/board-groups/{group1Id}", ownerA, teamA, new { name = (string?)null }))
+            .StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        // 7. Extreme sortOrder rejected over HTTP -> 400 BadRequest.
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/board-groups/{group1Id}/boards", ownerA, teamA, new { name = "BadOrder", sortOrder = int.MaxValue }))
+            .StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+    }
+
     private async Task<Guid> SeedCardAsync(Guid teamId, Guid boardId, string title, string[] labels, Guid? assigneeUserId)
     {
         using var scope = _factory.Services.CreateScope();

@@ -2,7 +2,13 @@ import { useEffect, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { Ic } from "@/_imported/ai-code-space/icons";
-import type { BoardCompletionPolicy, BoardGroupSummary, BoardSummary } from "@/api/boards";
+import type {
+  BoardCompletionPolicy,
+  BoardGroupSummary,
+  BoardSummary,
+  UpdateBoardGroupInput,
+  UpdateBoardInput,
+} from "@/api/boards";
 import { ApiError } from "@/api/request";
 import { Combo, type Option } from "@/components/common/Combo";
 import { useConfirm } from "@/components/dialog";
@@ -74,19 +80,27 @@ export function BoardGroupModal({
 }) {
   const { createGroup, updateGroup, deleteGroup } = useBoardMutations();
   const confirm = useConfirm();
-  const [boundGroupId, setBoundGroupId] = useState(group?.id);
+  const [syncedGroup, setSyncedGroup] = useState(group);
   const [name, setName] = useState(group?.name ?? "");
   const [description, setDescription] = useState(group?.description ?? "");
+  const [nameDirty, setNameDirty] = useState(false);
+  const [descriptionDirty, setDescriptionDirty] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
 
-  // Defense-in-depth: if a caller swaps the edited group ID without remounting, reset the
-  // draft immediately so an old group's fields can never be submitted to a different group.
-  if (mode === "edit" && group?.id !== boundGroupId) {
-    setBoundGroupId(group?.id);
-    setName(group?.name ?? "");
-    setDescription(group?.description ?? "");
-    setError(null);
+  // Sync live updates for untouched fields, and reset the entire draft if the edited group ID changes.
+  if (mode === "edit" && group !== syncedGroup) {
+    setSyncedGroup(group);
+    if (group?.id !== syncedGroup?.id) {
+      setName(group?.name ?? "");
+      setDescription(group?.description ?? "");
+      setNameDirty(false);
+      setDescriptionDirty(false);
+      setError(null);
+    } else if (group) {
+      if (!nameDirty) setName(group.name);
+      if (!descriptionDirty) setDescription(group.description ?? "");
+    }
   }
 
   const saving = createGroup.isPending || updateGroup.isPending;
@@ -96,9 +110,24 @@ export function BoardGroupModal({
     if (blocked) return;
     setError(null);
     try {
-      const saved = mode === "create"
-        ? await createGroup.mutateAsync({ name: name.trim(), description: description.trim() || null })
-        : await updateGroup.mutateAsync({ groupId: group!.id, input: { name: name.trim(), description: description.trim() || null } });
+      if (mode === "create") {
+        const saved = await createGroup.mutateAsync({ name: name.trim(), description: description.trim() || null });
+        onSaved?.(saved);
+        onClose();
+        return;
+      }
+
+      const patch: UpdateBoardGroupInput = {};
+      if (nameDirty && name.trim() !== group!.name) patch.name = name.trim();
+      const nextDesc = description.trim() || null;
+      if (descriptionDirty && nextDesc !== (group!.description ?? null)) patch.description = nextDesc;
+
+      if (Object.keys(patch).length === 0) {
+        onClose();
+        return;
+      }
+
+      const saved = await updateGroup.mutateAsync({ groupId: group!.id, input: patch });
       onSaved?.(saved);
       onClose();
     } catch (e) {
@@ -166,11 +195,11 @@ export function BoardGroupModal({
       <div className="wf-form">
         <div className="wf-form-row">
           <label className="wf-form-label" htmlFor="bg-name">Group name<span className="wf-form-required">*</span></label>
-          <input id="bg-name" className="wf-form-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Frontend, Backend, QA" autoFocus disabled={blocked} />
+          <input id="bg-name" className="wf-form-input" value={name} onChange={(e) => { setName(e.target.value); setNameDirty(true); }} placeholder="e.g. Frontend, Backend, QA" autoFocus disabled={blocked} />
         </div>
         <div className="wf-form-row">
           <label className="wf-form-label" htmlFor="bg-desc">Description</label>
-          <input id="bg-desc" className="wf-form-input" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional description for this group" disabled={blocked} />
+          <input id="bg-desc" className="wf-form-input" value={description} onChange={(e) => { setDescription(e.target.value); setDescriptionDirty(true); }} placeholder="Optional description for this group" disabled={blocked} />
         </div>
       </div>
     </ModalShell>
@@ -208,28 +237,45 @@ export function BoardModal({
   const initialTtlSeconds = board?.defaultLeaseTtlSeconds ?? 1800;
   const initialTtl = initialTtlDraft(initialTtlSeconds);
 
-  const [boundBoardId, setBoundBoardId] = useState(board?.id);
+  const [syncedBoard, setSyncedBoard] = useState(board);
   const [name, setName] = useState(board?.name ?? "");
   const [description, setDescription] = useState(board?.description ?? "");
   const [policy, setPolicy] = useState<BoardCompletionPolicy>(board?.defaultCompletionPolicy ?? "ExternalConfirm");
   const [ttlUnit, setTtlUnit] = useState<LeaseTtlUnit>(initialTtl.unit);
   const [leaseValue, setLeaseValue] = useState(initialTtl.value);
+  const [nameDirty, setNameDirty] = useState(false);
+  const [descriptionDirty, setDescriptionDirty] = useState(false);
+  const [policyDirty, setPolicyDirty] = useState(false);
   const [ttlDirty, setTtlDirty] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
 
-  // Defense-in-depth: if a caller swaps the edited board ID without remounting, rebind the
-  // entire form to the new board so a stale draft can never be submitted against another board.
-  if (mode === "edit" && board?.id !== boundBoardId) {
-    const nextTtl = initialTtlDraft(board?.defaultLeaseTtlSeconds ?? 1800);
-    setBoundBoardId(board?.id);
-    setName(board?.name ?? "");
-    setDescription(board?.description ?? "");
-    setPolicy(board?.defaultCompletionPolicy ?? "ExternalConfirm");
-    setTtlUnit(nextTtl.unit);
-    setLeaseValue(nextTtl.value);
-    setTtlDirty(false);
-    setError(null);
+  // Sync live updates for untouched fields (preventing stale form snapshots from overwriting concurrent
+  // teammate edits) and reset the entire draft if the edited board ID swaps without remounting.
+  if (mode === "edit" && board !== syncedBoard) {
+    setSyncedBoard(board);
+    if (board?.id !== syncedBoard?.id) {
+      const nextTtl = initialTtlDraft(board?.defaultLeaseTtlSeconds ?? 1800);
+      setName(board?.name ?? "");
+      setDescription(board?.description ?? "");
+      setPolicy(board?.defaultCompletionPolicy ?? "ExternalConfirm");
+      setTtlUnit(nextTtl.unit);
+      setLeaseValue(nextTtl.value);
+      setNameDirty(false);
+      setDescriptionDirty(false);
+      setPolicyDirty(false);
+      setTtlDirty(false);
+      setError(null);
+    } else if (board) {
+      if (!nameDirty) setName(board.name);
+      if (!descriptionDirty) setDescription(board.description ?? "");
+      if (!policyDirty) setPolicy(board.defaultCompletionPolicy);
+      if (!ttlDirty) {
+        const nextTtl = initialTtlDraft(board.defaultLeaseTtlSeconds);
+        setTtlUnit(nextTtl.unit);
+        setLeaseValue(nextTtl.value);
+      }
+    }
   }
 
   const saving = createBoard.isPending || updateBoard.isPending;
@@ -276,8 +322,8 @@ export function BoardModal({
     }
 
     try {
-      const saved = mode === "create"
-        ? await createBoard.mutateAsync({
+      if (mode === "create") {
+        const saved = await createBoard.mutateAsync({
           groupId,
           input: {
             name: name.trim(),
@@ -285,16 +331,30 @@ export function BoardModal({
             defaultCompletionPolicy: policy,
             defaultLeaseTtlSeconds: ttlSeconds,
           },
-        })
-        : await updateBoard.mutateAsync({
-          boardId: board!.id,
-          input: {
-            name: name.trim(),
-            description: description.trim() || null,
-            defaultCompletionPolicy: policy,
-            defaultLeaseTtlSeconds: ttlSeconds,
-          },
         });
+        onSaved?.(saved);
+        onClose();
+        return;
+      }
+
+      // Send only fields the user actually modified so concurrent changes to other settings
+      // (e.g. a teammate switching defaultCompletionPolicy to OnDelivery) are preserved.
+      const patch: UpdateBoardInput = {};
+      if (nameDirty && name.trim() !== board!.name) patch.name = name.trim();
+      const nextDesc = description.trim() || null;
+      if (descriptionDirty && nextDesc !== (board!.description ?? null)) patch.description = nextDesc;
+      if (policyDirty && policy !== board!.defaultCompletionPolicy) patch.defaultCompletionPolicy = policy;
+      if (ttlDirty && ttlSeconds !== initialTtlSeconds) patch.defaultLeaseTtlSeconds = ttlSeconds;
+
+      if (Object.keys(patch).length === 0) {
+        onClose();
+        return;
+      }
+
+      const saved = await updateBoard.mutateAsync({
+        boardId: board!.id,
+        input: patch,
+      });
       onSaved?.(saved);
       onClose();
     } catch (e) {
@@ -362,15 +422,15 @@ export function BoardModal({
       <div className="wf-form">
         <div className="wf-form-row">
           <label className="wf-form-label" htmlFor="b-name">Board name<span className="wf-form-required">*</span></label>
-          <input id="b-name" className="wf-form-input" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Feature backlog, Bug triage, Sprint 12" autoFocus disabled={blocked} />
+          <input id="b-name" className="wf-form-input" value={name} onChange={(e) => { setName(e.target.value); setNameDirty(true); }} placeholder="e.g. Feature backlog, Bug triage, Sprint 12" autoFocus disabled={blocked} />
         </div>
         <div className="wf-form-row">
           <label className="wf-form-label" htmlFor="b-desc">Description</label>
-          <input id="b-desc" className="wf-form-input" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional board description" disabled={blocked} />
+          <input id="b-desc" className="wf-form-input" value={description} onChange={(e) => { setDescription(e.target.value); setDescriptionDirty(true); }} placeholder="Optional board description" disabled={blocked} />
         </div>
         <div className="wf-form-row">
           <span className="wf-form-label">Default completion policy</span>
-          <Combo value={policy} options={COMPLETION_POLICY_OPTIONS} onChange={(v) => setPolicy(v as BoardCompletionPolicy)} />
+          <Combo value={policy} options={COMPLETION_POLICY_OPTIONS} disabled={blocked} onChange={(v) => { setPolicy(v as BoardCompletionPolicy); setPolicyDirty(true); }} />
           <span className="wf-form-help">{COMPLETION_POLICY_OPTIONS.find((o) => o.value === policy)?.desc}</span>
         </div>
         <div className="wf-form-row">

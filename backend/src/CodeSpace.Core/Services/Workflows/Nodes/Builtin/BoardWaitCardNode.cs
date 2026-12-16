@@ -78,20 +78,28 @@ public sealed class BoardWaitCardNode : INodeRuntime
             if (timedOut)
             {
                 // Re-hydrate the live card state at timeout so the workflow never observes a stale t=0
-                // park-time snapshot, and so a card that was actually delivered before the deadline (e.g.
-                // after a lost post-commit notification) still resolves with timedOut=false.
+                // park-time snapshot. Flip timedOut to false ONLY when the card actually satisfied waitFor
+                // on or before the persisted deadline (e.g. a lost post-commit notification before deadline);
+                // a delivery or status transition that happened AFTER deadlineAt stays timedOut=true.
                 if (NodeScopeReader.TryReadTeamId(context, out var resumeTeamId)
                     && TryResolveResumeCardId(context, payload, out var resumeCardId))
                 {
                     if (!TryResolveResumeWaitCondition(context, payload, out var resumeWaitFor, out var invalidWaitRaw))
                         return NodeResult.Fail($"Invalid waitFor '{invalidWaitRaw}'. Expected Delivered, PendingReview, or Done.");
 
-                    var liveCard = await _boardService.GetCardAsync(resumeTeamId, resumeCardId, cancellationToken).ConfigureAwait(false);
-                    if (liveCard != null && BoardCardStateMachine.SatisfiesWaitCondition(liveCard.Status, liveCard.DeliveredAt, resumeWaitFor))
+                    var eval = await _boardService.GetCardForWaitEvaluationAsync(resumeTeamId, resumeCardId, cancellationToken).ConfigureAwait(false);
+                    if (eval != null && BoardCardWaitPayload.TryReadDeadlineAt(payload, out var persistedDeadline))
                     {
-                        return NodeResult.Ok(BoardCardWaitPayload.ToNodeOutputs(liveCard, timedOut: false));
+                        var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
+                            eval.Value.Card.Status, eval.Value.Card.DeliveredAt, eval.Value.Card.CompletedAt, eval.Value.Card.LastModifiedDate,
+                            eval.Value.TransitionEvents, resumeWaitFor);
+                        if (BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, persistedDeadline))
+                        {
+                            return NodeResult.Ok(BoardCardWaitPayload.ToNodeOutputs(eval.Value.Card, timedOut: false));
+                        }
                     }
 
+                    var liveCard = eval is { BoardLive: true } ? eval.Value.Card : null;
                     return NodeResult.Ok(BoardCardWaitPayload.ToNodeOutputs(liveCard, timedOut: true));
                 }
             }
@@ -138,12 +146,14 @@ public sealed class BoardWaitCardNode : INodeRuntime
         if (timeoutMinutes.HasValue)
         {
             deadlineAt = DateTimeOffset.UtcNow.AddMinutes(timeoutMinutes.Value);
-            // Store only a lightweight timeout marker; the resumed pass re-hydrates live card state.
+            // Store only a lightweight timeout marker plus the authoritative deadline; the resumed pass
+            // re-hydrates live card state and checks satisfaction timestamps against deadlineAt.
             timeoutPayload = BoardNodeHelpers.ToElement(new
             {
                 cardId = card.Id,
                 waitFor = waitFor.ToString(),
                 timedOut = true,
+                deadlineAt = deadlineAt.Value,
             });
         }
 
@@ -160,6 +170,7 @@ public sealed class BoardWaitCardNode : INodeRuntime
                 boardId = card.BoardId,
                 title = card.Title,
                 waitFor = waitFor.ToString(),
+                deadlineAt,
             }),
         });
     }

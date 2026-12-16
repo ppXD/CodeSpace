@@ -18,20 +18,49 @@ public static class BoardCardWaitPayload
         Converters = { new JsonStringEnumConverter() },
     };
 
-    public static object Build(BoardCardDto? card, bool timedOut) => new
+    public static object Build(BoardCardDto? card, bool timedOut, DateTimeOffset? deadlineAt = null)
     {
-        card,
-        status = card?.Status.ToString(),
-        prUrl = card?.PrUrl,
-        deliverySummary = card?.DeliverySummary,
-        timedOut,
-    };
+        if (deadlineAt.HasValue)
+        {
+            return new
+            {
+                card,
+                status = card?.Status.ToString(),
+                prUrl = card?.PrUrl,
+                deliverySummary = card?.DeliverySummary,
+                timedOut,
+                deadlineAt = deadlineAt.Value,
+            };
+        }
 
-    public static string Serialize(BoardCardDto? card, bool timedOut) =>
-        JsonSerializer.Serialize(Build(card, timedOut), JsonOptions);
+        return new
+        {
+            card,
+            status = card?.Status.ToString(),
+            prUrl = card?.PrUrl,
+            deliverySummary = card?.DeliverySummary,
+            timedOut,
+        };
+    }
 
-    public static JsonElement ToElement(BoardCardDto? card, bool timedOut) =>
-        JsonSerializer.SerializeToElement(Build(card, timedOut), JsonOptions);
+    public static string Serialize(BoardCardDto? card, bool timedOut, DateTimeOffset? deadlineAt = null) =>
+        JsonSerializer.Serialize(Build(card, timedOut, deadlineAt), JsonOptions);
+
+    public static JsonElement ToElement(BoardCardDto? card, bool timedOut, DateTimeOffset? deadlineAt = null) =>
+        JsonSerializer.SerializeToElement(Build(card, timedOut, deadlineAt), JsonOptions);
+
+    public static bool TryReadDeadlineAt(JsonElement payload, out DateTimeOffset deadlineAt)
+    {
+        if (payload.ValueKind == JsonValueKind.Object
+            && payload.TryGetProperty("deadlineAt", out var el)
+            && el.ValueKind == JsonValueKind.String
+            && DateTimeOffset.TryParse(el.GetString(), out deadlineAt))
+        {
+            return true;
+        }
+        deadlineAt = default;
+        return false;
+    }
 
     public static Dictionary<string, JsonElement> ToNodeOutputs(BoardCardDto? card, bool timedOut) =>
         new()

@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using CodeSpace.Messages.Authorization;
 using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Dtos.Boards;
@@ -19,10 +20,45 @@ public sealed record CreateBoardGroupCommand : ICommand<BoardGroupSummary>, IReq
 
 public sealed record UpdateBoardGroupCommand : ICommand<BoardGroupSummary>, IRequireTeamPermission
 {
+    private string? _name;
+    private bool _nameAssigned;
+    private bool? _nameProvided;
+    private string? _description;
+    private bool _descriptionAssigned;
+    private bool? _descriptionProvided;
+
     public string RequiredPermission => TeamPermissions.BoardsWrite;
     public Guid GroupId { get; init; }
-    public required string Name { get; init; }
-    public string? Description { get; init; }
+    public string? Name
+    {
+        get => _name;
+        init
+        {
+            _name = value;
+            _nameAssigned = true;
+        }
+    }
+    [JsonIgnore]
+    public bool NameProvided
+    {
+        get => _nameProvided ?? _nameAssigned;
+        init => _nameProvided = value;
+    }
+    public string? Description
+    {
+        get => _description;
+        init
+        {
+            _description = value;
+            _descriptionAssigned = true;
+        }
+    }
+    [JsonIgnore]
+    public bool DescriptionProvided
+    {
+        get => _descriptionProvided ?? _descriptionAssigned;
+        init => _descriptionProvided = value;
+    }
     public int? SortOrder { get; init; }
 }
 
@@ -47,10 +83,45 @@ public sealed record CreateBoardCommand : ICommand<BoardSummary>, IRequireTeamPe
 
 public sealed record UpdateBoardCommand : ICommand<BoardSummary>, IRequireTeamPermission
 {
+    private string? _name;
+    private bool _nameAssigned;
+    private bool? _nameProvided;
+    private string? _description;
+    private bool _descriptionAssigned;
+    private bool? _descriptionProvided;
+
     public string RequiredPermission => TeamPermissions.BoardsWrite;
     public Guid BoardId { get; init; }
-    public required string Name { get; init; }
-    public string? Description { get; init; }
+    public string? Name
+    {
+        get => _name;
+        init
+        {
+            _name = value;
+            _nameAssigned = true;
+        }
+    }
+    [JsonIgnore]
+    public bool NameProvided
+    {
+        get => _nameProvided ?? _nameAssigned;
+        init => _nameProvided = value;
+    }
+    public string? Description
+    {
+        get => _description;
+        init
+        {
+            _description = value;
+            _descriptionAssigned = true;
+        }
+    }
+    [JsonIgnore]
+    public bool DescriptionProvided
+    {
+        get => _descriptionProvided ?? _descriptionAssigned;
+        init => _descriptionProvided = value;
+    }
     public BoardCompletionPolicy? DefaultCompletionPolicy { get; init; }
     public int? DefaultLeaseTtlSeconds { get; init; }
     public int? SortOrder { get; init; }
@@ -67,6 +138,11 @@ public sealed record ReorderBoardsCommand : ICommand<IReadOnlyList<BoardSummary>
     public string RequiredPermission => TeamPermissions.BoardsWrite;
     public Guid GroupId { get; init; }
     public required IReadOnlyList<Guid> BoardIds { get; init; }
+    /// <summary>
+    /// Optional optimistic-concurrency precondition: the board ID order the caller observed before
+    /// reordering. When provided, the server returns 409 Conflict if the group's live order changed.
+    /// </summary>
+    public IReadOnlyList<Guid>? ExpectedBoardIds { get; init; }
 }
 
 // ── Dispatch / Leases (Local Plugin) ───────────────────────────────────────────
