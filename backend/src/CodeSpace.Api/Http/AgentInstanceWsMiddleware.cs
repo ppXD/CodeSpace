@@ -145,7 +145,13 @@ public sealed class AgentInstanceWsMiddleware
 
         var ack = WsEnvelope.Create("AuthenticateAck", requestId, new { error = (string?)null });
         var acknowledging = SendAsync(ack, stopped);
-        var registration = _registry.Register(instance.AgentInstanceId, SendAsync, Disconnect);
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task SendLiveAsync(WsEnvelope frame, CancellationToken ct)
+        {
+            if (frame.Type == "WorkAvailable") await recovered.Task.WaitAsync(ct);
+            await SendAsync(frame, ct);
+        }
+        var registration = _registry.Register(instance.AgentInstanceId, SendLiveAsync, Disconnect);
 
         async Task CloseOutputSafeAsync(WebSocketCloseStatus? status)
         {
@@ -196,7 +202,11 @@ public sealed class AgentInstanceWsMiddleware
                     .Select(row => row.AgentRunId).ToListAsync(stopped);
                 foreach (var runId in pending)
                     await SendAsync(WsEnvelope.Create("CancelRequested", Guid.NewGuid().ToString(), new CancelRequestedNotice(runId)), stopped);
+
+                var trials = scope.ServiceProvider.GetRequiredService<AgentInstanceTrialStore>();
+                await trials.ReplayAsync(instance, SendAsync, stopped);
             }
+            recovered.SetResult();
 
             var buffer = new byte[MaxMessageBytes];
             while (socket.State == WebSocketState.Open && !stopped.IsCancellationRequested)
@@ -246,7 +256,11 @@ public sealed class AgentInstanceWsMiddleware
         }
         catch (OperationCanceledException) when (stopped.IsCancellationRequested || socket.State == WebSocketState.Aborted) { }
         catch (WebSocketException) { }
-        finally { await CloseOutputSafeAsync(closeStatus); }
+        finally
+        {
+            recovered.TrySetCanceled();
+            await CloseOutputSafeAsync(closeStatus);
+        }
     }
 
     private static async Task<WsEnvelope> DispatchAsync(IServiceProvider services, AuthenticatedAgentInstance instance,

@@ -86,7 +86,7 @@ internal sealed class DeviceTeam(PostgresFixture fixture)
 }
 
 [Collection(PostgresCollection.Name)]
-public sealed class AgentInstanceManagementTests(PostgresFixture fixture)
+public sealed partial class AgentInstanceManagementTests(PostgresFixture fixture)
 {
     [Fact]
     public async Task Admin_cannot_mutate_other_members_device()
@@ -447,8 +447,7 @@ public sealed class AgentInstanceManagementTests(PostgresFixture fixture)
         offlineEx.Kind.ShouldBe(FailureKind.Conflict);
 
         using var scope = fixture.BeginScope();
-        var store = scope.Resolve<AgentInstanceTrialStore>();
-        store.TryGet(t.Id, auto.InstanceId, requestId, DateTimeOffset.UtcNow).ShouldBeNull();
+        (await PendingCountAsync(scope.Resolve<CodeSpaceDbContext>(), auto.InstanceId)).ShouldBe(0);
     }
 
     [Fact]
@@ -468,14 +467,13 @@ public sealed class AgentInstanceManagementTests(PostgresFixture fixture)
         pushed.Count.ShouldBe(1);
         pushed[0].Type.ShouldBe("WorkAvailable");
 
-        // Idempotent replay before claim returns the same ExecutionRequestId and deterministic TrialId.
-        var store = scope.Resolve<AgentInstanceTrialStore>();
-        var firstPending = store.TryGet(t.Id, binding.InstanceId, requestId, DateTimeOffset.UtcNow).ShouldNotBeNull();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var pending = await db.AgentInstanceTrial.AsNoTracking().SingleAsync(row => row.ExecutionRequestId == requestId);
+        (pending.ExpiresAt - pending.CreatedAt).ShouldBe(TimeSpan.FromMinutes(5));
         var replay = await t.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "check connectivity", requestId));
         replay.ExecutionRequestId.ShouldBe(first.ExecutionRequestId);
-        var replayPending = store.TryGet(t.Id, binding.InstanceId, requestId, DateTimeOffset.UtcNow).ShouldNotBeNull();
-        replayPending.TrialId.ShouldBe(firstPending.TrialId);
-        replayPending.TrialId.ShouldBe(requestId);
+        replay.ExpiresAt.ShouldBe(pending.ExpiresAt);
+        (await PendingCountAsync(db, binding.InstanceId)).ShouldBe(1);
 
         var auth = scope.Resolve<IAgentInstanceAuthVerifier>();
         var dispatch = scope.Resolve<IAgentDispatchService>();
@@ -487,6 +485,7 @@ public sealed class AgentInstanceManagementTests(PostgresFixture fixture)
         claim.Task.ShouldNotBeNull();
         claim.Task.RepositoryId.ShouldBeNull();
         claim.Task.Goal.ShouldBe("check connectivity");
+        (await db.AgentRunDispatch.SingleAsync(row => row.AgentRunId == claim.Lease.AgentRunId)).SourceId.ShouldBe(requestId);
 
         // While instance has an active lease, another trial must be rejected as busy.
         var busyEx = await Should.ThrowAsync<AgentInstanceException>(() =>
@@ -549,8 +548,7 @@ public sealed class AgentInstanceManagementTests(PostgresFixture fixture)
         await Should.ThrowAsync<OperationCanceledException>(() =>
             mediator.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "ping", requestId), cts.Token));
 
-        var store = scope.Resolve<AgentInstanceTrialStore>();
-        store.TryGet(t.Id, binding.InstanceId, requestId, DateTimeOffset.UtcNow).ShouldBeNull();
+        (await PendingCountAsync(scope.Resolve<CodeSpaceDbContext>(), binding.InstanceId)).ShouldBe(0);
     }
 
     [Fact]

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { ChevronDown, Plug, RefreshCw } from "lucide-react";
@@ -25,20 +25,13 @@ function InstancesPage() {
     getNextPageParam: page => page.nextCursor ?? undefined,
   });
   const items = Array.from(new Map(list.data?.pages.flatMap(p => p.items.map(item => [item.id, item] as const))).values());
-  const loadedHarnessesKey = items.map(item => item.harness).sort().join(",");
   const [seenHarnesses, setSeenHarnesses] = useState<{ teamSlug: string; values: string[] }>({ teamSlug, values: [] });
-  useEffect(() => {
-    const nextLoaded = loadedHarnessesKey ? loadedHarnessesKey.split(",") : [];
-    setSeenHarnesses(prev => {
-      const base = prev.teamSlug === teamSlug ? prev.values : [];
-      const merged = Array.from(new Set([...base, ...nextLoaded]));
-      if (prev.teamSlug === teamSlug && merged.length === prev.values.length) return prev;
-      return { teamSlug, values: merged };
-    });
-  }, [teamSlug, loadedHarnessesKey]);
-  const harnesses = seenHarnesses.teamSlug === teamSlug
-    ? Array.from(new Set([...seenHarnesses.values, ...items.map(item => item.harness)]))
-    : items.map(item => item.harness);
+  const sameTeam = seenHarnesses.teamSlug === teamSlug;
+  const previous = sameTeam ? seenHarnesses.values : [];
+  const harnesses = Array.from(new Set([...previous, ...items.map(item => item.harness)]));
+  if (!sameTeam || harnesses.length > previous.length) {
+    setSeenHarnesses({ teamSlug, values: harnesses });
+  }
   return <section className="ct ai-instances">
     <div className="ct-head">
       <div className="ct-crumbs"><span className="cur">Agent instances</span></div>

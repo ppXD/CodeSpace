@@ -115,6 +115,43 @@ public sealed class AgentInstanceMigrationTests(PostgresFixture fixture)
         await ApplyAsync(db, InstanceMigration);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Trial_migration_0256_enforces_identity_and_tenant_on_fresh_and_existing_databases(bool existing)
+    {
+        await using var db = new NpgsqlConnection(fixture.ConnectionString);
+        await db.OpenAsync();
+        await using var transaction = await db.BeginTransactionAsync();
+        await PrepareAsync(db);
+        await ApplyAsync(db, InstanceMigration);
+        await ApplyAsync(db, "0255_agent_run_dispatch.sql");
+        await ApplyAsync(db, "0255_agent_run_dispatch_indexes.sql");
+        const string bind = """
+            INSERT INTO agent_instance (id,team_id,owner_user_id,agent_host_type,os,harness,driver_key,
+                host_app_id,host_app_name,binding_key,created_by,last_modified_by)
+            SELECT gen_random_uuid(),t.id,u.id,'client','linux','custom','driver',
+                'host','Host','install',u.id,u.id FROM team t CROSS JOIN app_user u LIMIT 1
+            """;
+        if (existing) await ExecuteAsync(db, bind);
+        await ApplyAsync(db, "0256_agent_instance_trial.sql");
+        if (!existing) await ExecuteAsync(db, bind);
+        await ExecuteAsync(db, """
+            INSERT INTO agent_instance_trial (execution_request_id,team_id,agent_instance_id,prompt,created_at,expires_at)
+            SELECT gen_random_uuid(),team_id,id,'ping',now(),now()+interval '5 minutes' FROM agent_instance
+            """);
+        await RejectAsync(db, "INSERT INTO agent_instance_trial SELECT * FROM agent_instance_trial", PostgresErrorCodes.UniqueViolation);
+        await RejectAsync(db, "UPDATE agent_instance_trial SET expires_at=created_at", PostgresErrorCodes.CheckViolation);
+        await RejectAsync(db, "UPDATE agent_instance_trial SET prompt=repeat('x',2001)", PostgresErrorCodes.StringDataRightTruncation);
+        await RejectAsync(db, "UPDATE agent_instance_trial trial SET team_id=team.id FROM team WHERE team.id<>trial.team_id",
+            PostgresErrorCodes.ForeignKeyViolation);
+        await using var index = new NpgsqlCommand("""
+            SELECT EXISTS (SELECT FROM pg_index WHERE indrelid = 'agent_instance_trial'::regclass
+                AND pg_get_indexdef(indexrelid) LIKE '%(team_id, agent_instance_id, created_at, execution_request_id)%')
+            """, db);
+        (await index.ExecuteScalarAsync()).ShouldBe(true);
+    }
+
     [Fact]
     public async Task Paused_binding_stays_unique_and_revocation_preserves_history()
     {

@@ -49,12 +49,11 @@ public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock
               AND agent_instance_presence.last_seen_at < EXCLUDED.last_seen_at
             """, cancellationToken);
 
-    public Task<AgentInstanceEligibilityResult> CheckAsync(AgentInstanceEligibilityQuery query,
+    public async Task<AgentInstanceEligibilityResult> CheckAsync(AgentInstanceEligibilityQuery query,
         CancellationToken cancellationToken)
     {
-        var now = clock.GetUtcNow();
-        var trial = trials.TryGet(query.Instance.TeamId, query.Instance.AgentInstanceId, query.ExecutionRequestId, now);
-        if (trial == null) return Task.FromResult(new AgentInstanceEligibilityResult(null, "Ineligible"));
+        if (await trials.LockForClaimAsync(query, cancellationToken) is not { } locked) return new(null, "Ineligible");
+        var (trial, model) = locked;
 
         var task = new AgentTask
         {
@@ -63,9 +62,8 @@ public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock
             RepositoryId = null,
             Harness = query.Instance.Harness,
             AgentHostType = query.Instance.AgentHostType,
-            Model = query.Instance.Model
+            Model = model
         };
-        return Task.FromResult(new AgentInstanceEligibilityResult(
-            new DispatchAssignment("Trial", trial.TrialId, null, null, task, trial.ExpiresAt)));
+        return new(new DispatchAssignment(AgentDispatchSourceKinds.Trial, trial.ExecutionRequestId, null, null, task, trial.ExpiresAt));
     }
 }

@@ -55,10 +55,11 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         await new LockedRun(scope, db, dispatch, run, now).AppendAsync(Events.Claimed, cancellationToken);
         try
         {
+            if (assignment.SourceKind == AgentDispatchSourceKinds.Trial)
+                await db.AgentInstanceTrial.Where(row => row.TeamId == instance.TeamId && row.AgentInstanceId == instance.AgentInstanceId
+                    && row.ExecutionRequestId == command.ExecutionRequestId).ExecuteDeleteAsync(cancellationToken);
             await db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            if (assignment.SourceKind == AgentDispatchSourceKinds.Trial)
-                scope.ResolveOptional<AgentInstanceTrialStore>()?.MarkClaimed(command.ExecutionRequestId, now);
             return Claimed(dispatch, run);
         }
         catch (DbUpdateException error) when (error.InnerException is PostgresException

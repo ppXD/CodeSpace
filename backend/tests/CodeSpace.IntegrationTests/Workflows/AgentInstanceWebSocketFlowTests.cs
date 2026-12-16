@@ -7,10 +7,12 @@ using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.IntegrationTests.Infrastructure;
 using CodeSpace.Messages.Agents;
+using CodeSpace.Messages.Commands.Agents;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
@@ -38,6 +40,7 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         builder.Services.AddScoped(_ => _seed.Open(fixture));
         builder.Services.AddScoped(provider => provider.GetRequiredService<ILifetimeScope>().Resolve<IAgentDispatchService>());
         builder.Services.AddScoped(provider => provider.GetRequiredService<ILifetimeScope>().Resolve<CodeSpaceDbContext>());
+        builder.Services.AddScoped(provider => provider.GetRequiredService<ILifetimeScope>().Resolve<AgentInstanceTrialStore>());
         using var scope = fixture.BeginScope();
         builder.Services.AddSingleton(scope.Resolve<IAgentInstanceConnectionRegistry>());
         _app = builder.Build();
@@ -115,10 +118,108 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         builder.Services.AddScoped(p => p.GetRequiredService<ILifetimeScope>().Resolve<IAgentInstancePresenceRecorder>());
         builder.Services.AddScoped(p => p.GetRequiredService<ILifetimeScope>().Resolve<IAgentDispatchService>());
         builder.Services.AddScoped(p => p.GetRequiredService<ILifetimeScope>().Resolve<CodeSpaceDbContext>());
+        builder.Services.AddScoped(provider => provider.GetRequiredService<ILifetimeScope>().Resolve<AgentInstanceTrialStore>());
         var host = builder.Build();
         host.UseAgentInstanceWebSockets();
         await host.StartAsync(_timeout.Token);
         return host;
+    }
+
+    [Fact]
+    public async Task Trial_reconnect_protects_replayed_work_from_late_failure_on_old_socket()
+    {
+        var team = await DeviceTeam.Create(fixture);
+        var binding = await team.Send(team.Binding() with { AutoAcceptEnabled = true });
+        using var root = fixture.BeginScope();
+        await using var host = await StartBindingHostAsync(root);
+        var uri = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = "/ws/agent-instances" }.Uri;
+        using var client = Client();
+        var requestId = Guid.NewGuid();
+        using var old = root.Resolve<IAgentInstanceConnectionRegistry>().Register(binding.InstanceId, async (_, _) =>
+        {
+            await AuthenticateAsync(client, uri, binding.RawToken);
+            var notice = await ReceiveAsync(client);
+            notice.Type.ShouldBe("WorkAvailable");
+            notice.Payload.GetProperty("executionRequestId").GetGuid().ShouldBe(requestId);
+            throw new WebSocketException();
+        }, () => { });
+        await Should.ThrowAsync<AgentInstanceException>(() => team.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "retry", requestId)));
+        await ExchangeAsync(client, "Claim", new ClaimRequest(requestId, Guid.NewGuid(), "Auto"));
+    }
+
+    [Fact]
+    public async Task Trial_reconnect_finishes_ordered_replay_before_live_work()
+    {
+        var registry = new CapturingRegistry();
+        var socket = new BlockingSocket(WebSocketCloseStatus.NormalClosure);
+        var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+        using var scope = fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var now = DateTimeOffset.UtcNow;
+        for (var index = 0; index < 2; index++)
+            db.AgentInstanceTrial.Add(new()
+            {
+                TeamId = _seed.Instance.TeamId, AgentInstanceId = _seed.Instance.AgentInstanceId,
+                ExecutionRequestId = ids[index], Prompt = "trial", CreatedAt = now.AddSeconds(index - 2), ExpiresAt = now.AddMinutes(4)
+            });
+        await db.SaveChangesAsync();
+        var connection = ConnectAsync(socket, registry);
+        await socket.Sending.Task.WaitAsync(_timeout.Token);
+        var live = registry.Send(WsEnvelope.Create("WorkAvailable", "live", new WorkAvailableNotice(ids[2])), _timeout.Token);
+        socket.FinishSend.SetResult();
+        await live.WaitAsync(_timeout.Token);
+        await socket.Receiving.Task.WaitAsync(_timeout.Token);
+        socket.ReceiveFrame.SetResult();
+        await connection.WaitAsync(_timeout.Token);
+        socket.Notices.ShouldBe(ids);
+    }
+
+    [Fact]
+    public async Task Trial_reconnect_resends_only_unexpired_pending_requests()
+    {
+        var team = await DeviceTeam.Create(fixture);
+        var binding = await team.Send(team.Binding() with { AutoAcceptEnabled = true });
+        var other = await team.Send(team.Binding("other") with { AutoAcceptEnabled = true });
+        using var root = fixture.BeginScope();
+        await using var host = await StartBindingHostAsync(root);
+        var uri = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = "/ws/agent-instances" }.Uri;
+        using var initial = Client();
+        await AuthenticateAsync(initial, uri, binding.RawToken);
+        await ExchangeAsync(initial, "Heartbeat", new { });
+        var first = await team.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "first"));
+        (await ReceiveAsync(initial)).Type.ShouldBe("WorkAvailable");
+        await initial.CloseAsync(WebSocketCloseStatus.NormalClosure, null, _timeout.Token);
+
+        var secondId = Guid.NewGuid();
+        var db = root.Resolve<CodeSpaceDbContext>();
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO agent_instance_trial (execution_request_id,team_id,agent_instance_id,prompt,created_at,expires_at) VALUES
+            (gen_random_uuid(),{team.Id},{other.InstanceId},'other',now(),now()+interval '5 minutes'),
+            (gen_random_uuid(),{team.Id},{binding.InstanceId},'expired',now()-interval '6 minutes',now()-interval '1 minute'),
+            ({secondId},{team.Id},{binding.InstanceId},'second',now(),now()+interval '5 minutes')
+            """, _timeout.Token);
+        await team.Send(new ChangeAgentInstanceStateCommand(binding.InstanceId, 1, "pause"));
+        using var paused = Client();
+        await AuthenticateAsync(paused, uri, binding.RawToken);
+        await ExchangeAsync(paused, "Heartbeat", new { });
+        await paused.CloseAsync(WebSocketCloseStatus.NormalClosure, null, _timeout.Token);
+        await team.Send(new ChangeAgentInstanceStateCommand(binding.InstanceId, 2, "resume"));
+
+        using var replacement = Client();
+        await AuthenticateAsync(replacement, uri, binding.RawToken);
+        var heartbeat = WsEnvelope.Create("Heartbeat", "barrier", new { });
+        await replacement.SendAsync(JsonSerializer.SerializeToUtf8Bytes(heartbeat, WsEnvelope.JsonOptions), WebSocketMessageType.Text, true, _timeout.Token);
+        foreach (var expected in new[] { first.ExecutionRequestId, secondId })
+        {
+            var frame = await ReceiveAsync(replacement);
+            frame.Type.ShouldBe("WorkAvailable");
+            frame.Payload.GetProperty("executionRequestId").GetGuid().ShouldBe(expected);
+        }
+        (await ReceiveAsync(replacement)).Type.ShouldBe("HeartbeatAck");
+        var claim = new ClaimRequest(first.ExecutionRequestId, Guid.NewGuid(), "Auto");
+        var accepted = await ExchangeAsync(replacement, "Claim", claim);
+        var replay = await ExchangeAsync(replacement, "Claim", claim);
+        replay.GetProperty("lease").GetRawText().ShouldBe(accepted.GetProperty("lease").GetRawText());
     }
 
     [Fact]
@@ -367,6 +468,7 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         public TaskCompletionSource Sending { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource FinishSend { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public int SendCount { get; private set; }
+        public List<Guid> Notices { get; } = [];
         public bool Disposed { get; private set; }
         public bool IsWebSocketRequest => true;
         public Task<WebSocket> AcceptAsync(WebSocketAcceptContext context) => Task.FromResult<WebSocket>(this);
@@ -399,6 +501,8 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
                 return Task.CompletedTask;
             }
             SendCount++;
+            var frame = JsonSerializer.Deserialize<WsEnvelope>(buffer.AsSpan(), WsEnvelope.JsonOptions)!;
+            if (frame.Payload.TryGetProperty("executionRequestId", out var requestId)) Notices.Add(requestId.GetGuid());
             SendToken = token;
             Sending.TrySetResult();
             return FinishSend.Task;

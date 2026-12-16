@@ -27,7 +27,7 @@ export function harnessOptions(discovered: readonly string[] = [], selected?: st
 }
 
 export function validateInstanceSearch(search: Record<string, unknown>): InstanceSearch {
-  return Object.fromEntries(fields.flatMap(key => {
+  return Object.fromEntries(fields.flatMap<[Field, string]>(key => {
     const value = search[key];
     if (typeof value !== "string") return [];
     if (key === "harness") return HARNESS_SLUG_RE.test(value) ? [[key, value]] : [];

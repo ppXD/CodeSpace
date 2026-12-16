@@ -1,7 +1,6 @@
-using System.Text.Json;
+using CodeSpace.Core.Middlewares.Transactional;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
-using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Messages.Agents;
@@ -14,7 +13,7 @@ namespace CodeSpace.Core.Handlers.CommandHandlers.Agents;
 
 public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, AgentInstanceAccess access,
     AgentInstanceCredentials credentials, AgentInstanceGrants grants, AgentInstanceProjection projection,
-    AgentInstanceTrialStore trials, IAgentInstanceConnectionRegistry connections, TimeProvider clock) :
+    AgentInstanceTrialStore trials, IAgentInstanceConnectionRegistry connections, TransactionCompletionCallbacks completion) :
     IRequestHandler<ReplaceAgentInstanceLabelsCommand, AgentInstanceDto>,
     IRequestHandler<ReplaceAgentInstanceGrantsCommand, AgentInstanceDto>,
     IRequestHandler<ChangeAgentInstanceStateCommand, AgentInstanceDto>,
@@ -111,31 +110,9 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
         var prompt = string.IsNullOrWhiteSpace(r.Prompt) ? DefaultTrialPrompt : r.Prompt.Trim();
         if (prompt.Length > MaxTrialPromptLength || prompt.Contains('\0')) throw AgentInstanceException.Invalid();
 
-        var now = clock.GetUtcNow();
-        if (r.RequestId is { } requestId && requestId != Guid.Empty)
-        {
-            var known = trials.TryFindAndValidate(item.TeamId, item.Id, prompt, requestId, now, out var alreadyClaimed);
-            var existing = await (
-                from d in db.AgentRunDispatch.AsNoTracking()
-                join run in db.AgentRun.AsNoTracking() on d.AgentRunId equals run.Id
-                where d.TeamId == item.TeamId
-                    && d.SourceKind == AgentDispatchSourceKinds.Trial
-                    && d.ExecutionRequestId == requestId
-                select new { d.AgentInstanceId, d.DispatchDeadlineAt, run.TaskJson }
-            ).FirstOrDefaultAsync(ct);
-
-            if (existing != null)
-            {
-                var existingTask = JsonSerializer.Deserialize<AgentTask>(existing.TaskJson, AgentJson.Options);
-                if (existing.AgentInstanceId != item.Id
-                    || existingTask == null
-                    || !string.Equals(existingTask.Goal, prompt, StringComparison.Ordinal))
-                    throw AgentInstanceException.Conflict("重复的试运行请求参数不一致。");
-                return new AgentInstanceTrialResult(requestId, true, existing.DispatchDeadlineAt);
-            }
-            if (alreadyClaimed && known != null)
-                return new AgentInstanceTrialResult(requestId, true, known.ExpiresAt);
-        }
+        var trial = await trials.EnqueueAsync(item, prompt, r.RequestId, ct);
+        var result = new AgentInstanceTrialResult(trial.ExecutionRequestId, true, trial.ExpiresAt);
+        if (trial.AlreadyClaimed) return result;
 
         if (item.LifecycleStatus != "Active")
             throw AgentInstanceException.Conflict("执行端未处于活跃状态，无法发起试运行。");
@@ -154,29 +131,11 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
         if (busy)
             throw AgentInstanceException.Conflict("执行端当前正在运行任务，请等待完成后再发起试运行。");
 
-        var enqueued = trials.Enqueue(item.TeamId, item.Id, prompt, r.RequestId, now);
-        if (enqueued.AlreadyClaimed)
-            return new AgentInstanceTrialResult(enqueued.Trial.ExecutionRequestId, true, enqueued.Trial.ExpiresAt);
-
-        var trial = enqueued.Trial;
-        bool dispatched;
-        try
+        completion.RegisterAfterCommit(_ => trials.PushAsync(trial, async (notice, token) =>
         {
-            dispatched = await connections.TryPushAsync(
-                item.Id,
-                WsEnvelope.Create("WorkAvailable", Guid.NewGuid().ToString(), new WorkAvailableNotice(trial.ExecutionRequestId)),
-                ct);
-        }
-        catch
-        {
-            if (enqueued.Created) trials.TryRemove(trial.ExecutionRequestId);
-            throw;
-        }
-        if (!dispatched)
-        {
-            if (enqueued.Created) trials.TryRemove(trial.ExecutionRequestId);
-            throw AgentInstanceException.Conflict("执行端当前未建立实时连接，无法派发试运行。");
-        }
-        return new AgentInstanceTrialResult(trial.ExecutionRequestId, dispatched, trial.ExpiresAt);
+            if (!await connections.TryPushAsync(item.Id, notice, token))
+                throw AgentInstanceException.Conflict("执行端当前未建立实时连接，无法派发试运行。");
+        }, ct));
+        return result;
     }
 }
