@@ -29,3 +29,11 @@ it("非法筛选与游标不进入路由搜索条件", () => {
   expect(validateInstanceSearch({ agentHostType: "client", os: "unknown", connectionStatus: "toString", cursor: "old", q: "q" }))
     .toEqual({ agentHostType: "client" });
 });
+
+it("支持 metis-work 与合法通用 harness slug，拒绝非法值", () => {
+  expect(validateInstanceSearch({ harness: "metis-work" })).toEqual({ harness: "metis-work" });
+  expect(validateInstanceSearch({ harness: "custom_agent.v1" })).toEqual({ harness: "custom_agent.v1" });
+  expect(validateInstanceSearch({ harness: "Bad Harness" })).toEqual({});
+  expect(validateInstanceSearch({ harness: "-leading" })).toEqual({});
+  expect(validateInstanceSearch({ harness: "a".repeat(65) })).toEqual({});
+});

@@ -55,6 +55,9 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         await new LockedRun(scope, db, dispatch, run, now).AppendAsync(Events.Claimed, cancellationToken);
         try
         {
+            if (assignment.SourceKind == AgentDispatchSourceKinds.Trial)
+                await db.AgentInstanceTrial.Where(row => row.TeamId == instance.TeamId && row.AgentInstanceId == instance.AgentInstanceId
+                    && row.ExecutionRequestId == command.ExecutionRequestId).ExecuteDeleteAsync(cancellationToken);
             await db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return Claimed(dispatch, run);

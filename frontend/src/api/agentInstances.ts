@@ -43,6 +43,7 @@ export interface AgentInstanceRunEventDto {
   eventSeq: number;
   eventKind: string;
   createdAt: string;
+  message?: string | null;
 }
 
 export interface AgentInstanceRunDto {
@@ -55,6 +56,12 @@ export interface AgentInstanceRunDto {
   dispatchState: AgentDispatchState;
   sourceKind: "BoardCard" | "Trial";
   events: AgentInstanceRunEventDto[];
+}
+
+export interface AgentInstanceTrialResult {
+  executionRequestId: string;
+  dispatched: boolean;
+  expiresAt: string;
 }
 
 const root = "/api/agent-instances";
@@ -78,4 +85,7 @@ export const agentInstancesApi = {
 
   getInstanceRuns: (id: string, cursor?: string | null, signal?: AbortSignal) =>
     fetchJson<AgentInstancePage<AgentInstanceRunDto>>(`${instancePath(id)}/runs${queryString({ cursor })}`, { signal }),
+
+  submitTrial: (id: string, input: { prompt?: string; requestId?: string } = {}, signal?: AbortSignal) =>
+    fetchJson<AgentInstanceTrialResult>(`${instancePath(id)}/trials`, { method: "POST", body: JSON.stringify(input), signal }),
 };

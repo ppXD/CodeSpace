@@ -52,7 +52,7 @@ public sealed class AgentInstanceQueryHandlers(AgentInstanceProjection projectio
                 .Select(r => r.Id).ToListAsync(ct);
             foreach (var entry in mapped)
             {
-                if (entry.Repo is not Guid repo || !allowed.Contains(repo)) continue;
+                if (entry.Repo is Guid repo && !allowed.Contains(repo)) continue;
                 if (result.Count == InstanceCursor.Size)
                 {
                     next = InstanceCursor.Format(result[^1].CreatedAt, result[^1].AgentRunId);
@@ -72,8 +72,38 @@ public sealed class AgentInstanceQueryHandlers(AgentInstanceProjection projectio
         if (result.Count == 0) return new([], next);
         var ids = result.Select(r => r.AgentRunId).ToArray();
         var events = (await db.AgentRunDispatchEvent.Where(e => ids.Contains(e.AgentRunId)).OrderBy(e => e.EventSeq)
-            .Select(e => new { e.AgentRunId, e.EventSeq, e.EventKind, e.CreatedAt }).ToListAsync(ct))
-            .ToLookup(e => e.AgentRunId, e => new AgentInstanceRunEventDto(e.EventSeq, e.EventKind, e.CreatedAt));
+            .Select(e => new { e.AgentRunId, e.EventSeq, e.EventKind, e.CreatedAt, e.PayloadJson }).ToListAsync(ct))
+            .ToLookup(e => e.AgentRunId, e => new AgentInstanceRunEventDto(e.EventSeq, e.EventKind, e.CreatedAt, ExtractEventMessage(e.PayloadJson)));
         return new(result.Select(r => r with { Events = events[r.AgentRunId].ToArray() }).ToArray(), next);
     }
+
+    private static string? ExtractEventMessage(string? payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            return TryGetString(doc.RootElement, "progress", "message")
+                ?? TryGetString(doc.RootElement, "result", "summary")
+                ?? TryGetString(doc.RootElement, "result", "reason")
+                ?? TryGetString(doc.RootElement, "message")
+                ?? TryGetString(doc.RootElement, "summary")
+                ?? TryGetString(doc.RootElement, "reason");
+        }
+        catch (JsonException) { }
+        return null;
+    }
+
+    private static string? TryGetString(JsonElement root, string key)
+    {
+        if (!root.TryGetProperty(key, out var prop) || prop.ValueKind != JsonValueKind.String) return null;
+        var text = prop.GetString()?.Trim();
+        return string.IsNullOrEmpty(text) ? null : text;
+    }
+
+    private static string? TryGetString(JsonElement root, string parentKey, string childKey) =>
+        root.TryGetProperty(parentKey, out var parent) && parent.ValueKind == JsonValueKind.Object
+            ? TryGetString(parent, childKey)
+            : null;
 }

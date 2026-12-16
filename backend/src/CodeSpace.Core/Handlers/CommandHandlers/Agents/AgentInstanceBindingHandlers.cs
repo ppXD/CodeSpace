@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Agents.Instances;
@@ -10,21 +11,41 @@ using Npgsql;
 
 namespace CodeSpace.Core.Handlers.CommandHandlers.Agents;
 
-public sealed class RegisterAgentInstanceCommandHandler(CodeSpaceDbContext db, AgentInstanceAccess access,
+public sealed partial class RegisterAgentInstanceCommandHandler(CodeSpaceDbContext db, AgentInstanceAccess access,
     AgentInstanceCredentials credentials, AgentInstanceGrants grants) : IRequestHandler<RegisterAgentInstanceCommand, AgentInstanceBindingResult>
 {
+    [GeneratedRegex("^[a-z0-9][a-z0-9._-]{0,63}$", RegexOptions.CultureInvariant)]
+    private static partial Regex IdentifierPattern();
+
+    internal static (string Harness, string DriverKey) ResolveHarnessAndDriver(string? rawHarness, string? rawDriverKey)
+    {
+        var harness = NormalizeIdentifier(rawHarness);
+        var driver = rawDriverKey is null
+            ? harness switch
+            {
+                "codex-cli" => "codex",
+                "metis-work" => "metis-host",
+                _ => harness
+            }
+            : NormalizeIdentifier(rawDriverKey);
+        return (harness, driver);
+    }
+
+    private static string NormalizeIdentifier(string? value)
+    {
+        var trimmed = value?.Trim();
+        if (string.IsNullOrEmpty(trimmed) || trimmed.Length > 64 || !IdentifierPattern().IsMatch(trimmed))
+            throw AgentInstanceException.Invalid();
+        return trimmed;
+    }
+
     public async Task<AgentInstanceBindingResult> Handle(RegisterAgentInstanceCommand r, CancellationToken ct)
     {
         await access.RequireWriterAsync(ct);
         if (string.IsNullOrWhiteSpace(r.HostAppId) || r.HostAppId.Length > 128 || string.IsNullOrWhiteSpace(r.HostAppName)
             || r.HostAppName.Length > 128 || string.IsNullOrWhiteSpace(r.BindingKey) || r.BindingKey.Length > 512
             || r.Model?.Length > 128 || r.Os is not ("linux" or "macos" or "windows")) throw AgentInstanceException.Invalid();
-        var driver = r.Harness switch
-        {
-            "codex-cli" => "codex",
-            "claude-code" => "claude-code",
-            _ => throw AgentInstanceException.Invalid()
-        };
+        var (harness, driver) = ResolveHarnessAndDriver(r.Harness, r.DriverKey);
         var team = access.TeamId;
         var owner = access.UserId;
         var host = r.HostAppId.Trim();
@@ -36,7 +57,7 @@ public sealed class RegisterAgentInstanceCommandHandler(CodeSpaceDbContext db, A
         var item = new AgentInstance
         {
             Id = Guid.NewGuid(), TeamId = team, OwnerUserId = owner, HostAppId = host, HostAppName = r.HostAppName.Trim(),
-            AgentHostType = AgentHostTypes.Client, BindingKey = key, Os = r.Os, Harness = r.Harness, DriverKey = driver,
+            AgentHostType = AgentHostTypes.Client, BindingKey = key, Os = r.Os, Harness = harness, DriverKey = driver,
             Model = r.Model, AutoAcceptEnabled = r.AutoAcceptEnabled
         };
         db.AgentInstance.Add(item);

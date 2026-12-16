@@ -16,8 +16,8 @@ public sealed class AgentInstancePresencePolicy(IConfiguration configuration) : 
         lastSeenAt == null ? "NeverConnected" : now - lastSeenAt.Value > threshold ? "Offline" : "Online";
 }
 
-public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock)
-    : IScopedDependency, IAgentInstanceAuthVerifier, IAgentInstancePresenceRecorder
+public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock, AgentInstanceTrialStore trials)
+    : IScopedDependency, IAgentInstanceAuthVerifier, IAgentInstanceEligibilityReader, IAgentInstancePresenceRecorder
 {
     private IQueryable<TeamMembership> Writers => db.TeamMembership.Where(m => m.Team.DeletedDate == null
         && (m.Role == TeamRole.Member || m.Role == TeamRole.Admin || m.Role == TeamRole.Owner)
@@ -49,4 +49,21 @@ public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock
               AND agent_instance_presence.last_seen_at < EXCLUDED.last_seen_at
             """, cancellationToken);
 
+    public async Task<AgentInstanceEligibilityResult> CheckAsync(AgentInstanceEligibilityQuery query,
+        CancellationToken cancellationToken)
+    {
+        if (await trials.LockForClaimAsync(query, cancellationToken) is not { } locked) return new(null, "Ineligible");
+        var (trial, model) = locked;
+
+        var task = new AgentTask
+        {
+            Goal = trial.Prompt,
+            DisplayTitle = "执行端试运行",
+            RepositoryId = null,
+            Harness = query.Instance.Harness,
+            AgentHostType = query.Instance.AgentHostType,
+            Model = model
+        };
+        return new(new DispatchAssignment(AgentDispatchSourceKinds.Trial, trial.ExecutionRequestId, null, null, task, trial.ExpiresAt));
+    }
 }

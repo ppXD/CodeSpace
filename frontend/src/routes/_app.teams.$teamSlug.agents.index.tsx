@@ -3,7 +3,6 @@ import { useMemo, useState } from "react";
 
 import { Ic } from "@/_imported/ai-code-space/icons";
 import { ApiError } from "@/api/request";
-import { AgentSectionTabs } from "@/components/agents/instances/AgentSectionTabs";
 import { AgentEditorModal } from "@/components/agents/AgentEditor";
 import { AgentRosterRow } from "@/components/agents/AgentRosterRow";
 import { AgentLearningTrendPanel } from "@/components/agents/AgentLearningTrendPanel";
@@ -129,7 +128,6 @@ function AgentsListPage() {
             {importedCount > 0 && ` · ${importedCount} from packs`}
           </div>
         )}
-        <AgentSectionTabs teamSlug={teamSlug} section="roles" search={search} />
       </div>
 
       <div className="ct-body">

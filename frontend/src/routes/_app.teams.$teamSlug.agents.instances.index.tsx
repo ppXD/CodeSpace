@@ -1,8 +1,8 @@
+import { useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
-import { ChevronDown, RefreshCw } from "lucide-react";
+import { ChevronDown, Plug, RefreshCw } from "lucide-react";
 import { agentInstancesApi as api } from "@/api/agentInstances";
-import { AgentSectionTabs } from "@/components/agents/instances/AgentSectionTabs";
 import { InstanceFilters } from "@/components/agents/instances/InstanceFilters";
 import { validateInstanceSearch } from "@/components/agents/instances/instanceSearch";
 import { InstanceList } from "@/components/agents/instances/InstanceList";
@@ -25,28 +25,73 @@ function InstancesPage() {
     getNextPageParam: page => page.nextCursor ?? undefined,
   });
   const items = Array.from(new Map(list.data?.pages.flatMap(p => p.items.map(item => [item.id, item] as const))).values());
+  const [seenHarnesses, setSeenHarnesses] = useState<{ teamSlug: string; values: string[] }>({ teamSlug, values: [] });
+  const sameTeam = seenHarnesses.teamSlug === teamSlug;
+  const previous = sameTeam ? seenHarnesses.values : [];
+  const harnesses = Array.from(new Set([...previous, ...items.map(item => item.harness)]));
+  if (!sameTeam || harnesses.length > previous.length) {
+    setSeenHarnesses({ teamSlug, values: harnesses });
+  }
   return <section className="ct ai-instances">
     <div className="ct-head">
-      <div className="ct-crumbs"><span className="cur">Agents</span></div>
-      <div className="ct-title-row"><h1 className="ct-title">Agents</h1>
+      <div className="ct-crumbs"><span className="cur">Agent instances</span></div>
+      <div className="ct-title-row"><h1 className="ct-title">Agent instances</h1>
         <div className="ct-actions">
-          {!builtin && <button className="btn" aria-label="Refresh agent instances" title="Refresh agent instances" disabled={list.isFetching} onClick={() => list.refetch()}><RefreshCw size={14}/></button>}
-          <details className="ai-help"><summary className="btn">Bind an agent instance<ChevronDown size={14}/></summary>
-            <p>Sign in to the MetisWork plugin, select this team, choose allowed repositories and set your auto-accept preference. Then bind this device.</p>
+          {!builtin && (
+            <button
+              type="button"
+              className="btn btn-icon"
+              aria-label="Refresh agent instances"
+              title="Refresh agent instances"
+              disabled={list.isFetching}
+              onClick={() => list.refetch()}
+            >
+              <RefreshCw size={14} className={list.isFetching ? "ai-spin" : undefined} aria-hidden="true" />
+            </button>
+          )}
+          <details className="ai-help">
+            <summary className="btn">
+              <Plug size={14} aria-hidden="true" />
+              Bind an agent instance
+              <ChevronDown size={14} className="ai-help-chevron" aria-hidden="true" />
+            </summary>
+            <div className="ai-help-popover">
+              <div className="ai-help-title">Bind a device via MetisWork</div>
+              <div className="ai-help-steps">
+                <div className="ai-help-step"><span className="ai-help-num">1</span><span>Sign in to the MetisWork plugin and select this team.</span></div>
+                <div className="ai-help-step"><span className="ai-help-num">2</span><span>Choose allowed repositories and set your auto-accept preference.</span></div>
+                <div className="ai-help-step"><span className="ai-help-num">3</span><span>Bind this device to start receiving runs.</span></div>
+              </div>
+            </div>
           </details>
         </div>
       </div>
-      <AgentSectionTabs teamSlug={teamSlug} section="instances" search={search}/>
     </div>
     <div className="ct-body">
-      <InstanceFilters value={search} onChange={next => navigate({ search: next })}/>
-      {builtin ? <InstanceList teamSlug={teamSlug} items={[]} search={search}/> : list.isError ?
-        <InstanceLoadState status={loadFailure(list.error)} onRetry={() => list.refetch()}/> : list.isPending ?
-        <InstanceLoadState status="loading"/> : <>
-          <InstanceList teamSlug={teamSlug} items={items} search={search}/>
-          {!items.length && !list.hasNextPage && <InstanceLoadState status={Object.keys(search).length ? "filtered" : "empty"}/>}
-          {list.hasNextPage && <button className="btn" disabled={list.isFetching} onClick={() => list.fetchNextPage()}>Load more</button>}
+      <div className="ai-list-page">
+        <InstanceFilters value={search} harnesses={harnesses} onChange={next => navigate({ search: next })} />
+        {builtin ? <InstanceList teamSlug={teamSlug} items={[]} search={search} /> : list.isError ? (
+          <div className="ai-card ai-state-card">
+            <InstanceLoadState status={loadFailure(list.error)} onRetry={() => list.refetch()} />
+          </div>
+        ) : list.isPending ? (
+          <div className="ai-card ai-state-card">
+            <InstanceLoadState status="loading" />
+          </div>
+        ) : <>
+          <InstanceList teamSlug={teamSlug} items={items} search={search} />
+          {!items.length && !list.hasNextPage && (
+            <div className="ai-card ai-state-card">
+              <InstanceLoadState status={Object.keys(search).length ? "filtered" : "empty"} />
+            </div>
+          )}
+          {list.hasNextPage && (
+            <div className="ai-list-more">
+              <button type="button" className="btn" disabled={list.isFetching} onClick={() => list.fetchNextPage()}>Load more</button>
+            </div>
+          )}
         </>}
+      </div>
     </div>
   </section>;
 }
