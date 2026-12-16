@@ -57,6 +57,8 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         {
             await db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            if (assignment.SourceKind == AgentDispatchSourceKinds.Trial)
+                scope.ResolveOptional<AgentInstanceTrialStore>()?.MarkClaimed(command.ExecutionRequestId, now);
             return Claimed(dispatch, run);
         }
         catch (DbUpdateException error) when (error.InnerException is PostgresException

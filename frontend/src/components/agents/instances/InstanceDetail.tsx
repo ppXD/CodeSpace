@@ -121,7 +121,9 @@ export function InstanceDetail({ instance, teamId, teamSlug }: { instance: Agent
       <span>Only the device owner can change these settings in the local plugin.</span>
     </div>
 
-    {instance.lifecycleStatus === "Active" && <InstanceTrial instance={instance} teamSlug={teamSlug} />}
+    {instance.lifecycleStatus === "Active" && instance.allowedActions.includes("settings") && (
+      <InstanceTrial instance={instance} teamSlug={teamSlug} />
+    )}
     <InstanceHistory data={history} />
   </div>;
 }

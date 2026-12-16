@@ -84,22 +84,26 @@ public sealed class AgentInstanceQueryHandlers(AgentInstanceProjection projectio
         {
             using var doc = JsonDocument.Parse(payloadJson);
             if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
-            foreach (var key in new[] { "message", "summary", "reason" })
-            {
-                if (doc.RootElement.TryGetProperty(key, out var prop) && prop.ValueKind == JsonValueKind.String)
-                {
-                    var text = prop.GetString()?.Trim();
-                    if (!string.IsNullOrEmpty(text)) return text;
-                }
-            }
-            if (doc.RootElement.TryGetProperty("result", out var result) && result.ValueKind == JsonValueKind.Object
-                && result.TryGetProperty("summary", out var summary) && summary.ValueKind == JsonValueKind.String)
-            {
-                var text = summary.GetString()?.Trim();
-                if (!string.IsNullOrEmpty(text)) return text;
-            }
+            return TryGetString(doc.RootElement, "progress", "message")
+                ?? TryGetString(doc.RootElement, "result", "summary")
+                ?? TryGetString(doc.RootElement, "result", "reason")
+                ?? TryGetString(doc.RootElement, "message")
+                ?? TryGetString(doc.RootElement, "summary")
+                ?? TryGetString(doc.RootElement, "reason");
         }
         catch (JsonException) { }
         return null;
     }
+
+    private static string? TryGetString(JsonElement root, string key)
+    {
+        if (!root.TryGetProperty(key, out var prop) || prop.ValueKind != JsonValueKind.String) return null;
+        var text = prop.GetString()?.Trim();
+        return string.IsNullOrEmpty(text) ? null : text;
+    }
+
+    private static string? TryGetString(JsonElement root, string parentKey, string childKey) =>
+        root.TryGetProperty(parentKey, out var parent) && parent.ValueKind == JsonValueKind.Object
+            ? TryGetString(parent, childKey)
+            : null;
 }

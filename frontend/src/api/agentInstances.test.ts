@@ -86,7 +86,10 @@ describe("agentInstancesApi", () => {
     const run = {
       agentRunId: "run", createdAt, displayName: "原名称", agentHostType: "client", harness: "codex-cli",
       status: "Succeeded", dispatchState: "Settled", sourceKind: "Trial",
-      events: [{ eventSeq: 1, eventKind: "Delivered", createdAt }],
+      events: [
+        { eventSeq: 1, eventKind: "ProgressReported", createdAt, message: "halfway" },
+        { eventSeq: 2, eventKind: "Delivered", createdAt, message: "done" },
+      ],
     };
     respond({ items: [run], nextCursor: null });
     expect((await api.getInstanceRuns(device.id, "a+b")).items).toEqual([run]);

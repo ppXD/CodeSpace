@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { createFileRoute } from "@tanstack/react-router";
 import { ChevronDown, Plug, RefreshCw } from "lucide-react";
@@ -24,6 +25,20 @@ function InstancesPage() {
     getNextPageParam: page => page.nextCursor ?? undefined,
   });
   const items = Array.from(new Map(list.data?.pages.flatMap(p => p.items.map(item => [item.id, item] as const))).values());
+  const loadedHarnessesKey = items.map(item => item.harness).sort().join(",");
+  const [seenHarnesses, setSeenHarnesses] = useState<{ teamSlug: string; values: string[] }>({ teamSlug, values: [] });
+  useEffect(() => {
+    const nextLoaded = loadedHarnessesKey ? loadedHarnessesKey.split(",") : [];
+    setSeenHarnesses(prev => {
+      const base = prev.teamSlug === teamSlug ? prev.values : [];
+      const merged = Array.from(new Set([...base, ...nextLoaded]));
+      if (prev.teamSlug === teamSlug && merged.length === prev.values.length) return prev;
+      return { teamSlug, values: merged };
+    });
+  }, [teamSlug, loadedHarnessesKey]);
+  const harnesses = seenHarnesses.teamSlug === teamSlug
+    ? Array.from(new Set([...seenHarnesses.values, ...items.map(item => item.harness)]))
+    : items.map(item => item.harness);
   return <section className="ct ai-instances">
     <div className="ct-head">
       <div className="ct-crumbs"><span className="cur">Agent instances</span></div>
@@ -61,7 +76,7 @@ function InstancesPage() {
     </div>
     <div className="ct-body">
       <div className="ai-list-page">
-        <InstanceFilters value={search} onChange={next => navigate({ search: next })} />
+        <InstanceFilters value={search} harnesses={harnesses} onChange={next => navigate({ search: next })} />
         {builtin ? <InstanceList teamSlug={teamSlug} items={[]} search={search} /> : list.isError ? (
           <div className="ai-card ai-state-card">
             <InstanceLoadState status={loadFailure(list.error)} onRetry={() => list.refetch()} />

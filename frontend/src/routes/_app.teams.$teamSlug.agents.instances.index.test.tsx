@@ -143,8 +143,8 @@ it("试运行成功后反馈派发结果并在 15 秒内刷新历史", async () 
     runs.mockResolvedValue({ items: [{ ...trialRun, status: "Running", dispatchState: "Started" }], nextCursor: null });
     fireEvent.change(screen.getByLabelText("Trial prompt"), { target: { value: "  say hi  " } });
     fireEvent.click(screen.getByRole("button", { name: /Run trial/ }));
-    expect(await screen.findByText(/Trial 22222222 submitted · Dispatched to device/)).toBeVisible();
-    expect(submit).toHaveBeenCalledWith("device-one", { prompt: "say hi" });
+    expect(await screen.findByText(/Trial 22222222 dispatched to device\. Waiting for device claim/)).toBeVisible();
+    expect(submit).toHaveBeenCalledWith("device-one", { prompt: "say hi", requestId: expect.any(String) });
     expect(await screen.findByText(/Running/)).toBeVisible();
 
     runs.mockResolvedValue({ items: [{ ...trialRun, status: "Succeeded", dispatchState: "Settled" }], nextCursor: null });
@@ -162,15 +162,74 @@ it("试运行成功后反馈派发结果并在 15 秒内刷新历史", async () 
   }
 });
 
-it("留空提示词使用后端默认值，失败时展示错误", async () => {
+it("留空提示词使用后端默认值，失败时展示错误并复用 requestId 重试", async () => {
   setup();
   vi.spyOn(api, "getInstance").mockResolvedValue({ ...device, connectionStatus: "Online", autoAcceptEnabled: true });
-  const submit = vi.spyOn(api, "submitTrial").mockRejectedValue(new ApiError(409, "conflict", "执行端未处于活跃状态，无法发起试运行。"));
+  const submit = vi.spyOn(api, "submitTrial")
+    .mockRejectedValueOnce(new ApiError(409, "conflict", "执行端未处于活跃状态，无法发起试运行。"))
+    .mockResolvedValueOnce({ executionRequestId: "22222222-2222-4222-8222-222222222222", dispatched: true, expiresAt: "2026-12-15T01:00:00Z" })
+    .mockResolvedValueOnce({ executionRequestId: "33333333-3333-4333-8333-333333333333", dispatched: true, expiresAt: "2026-12-15T01:00:00Z" });
   await renderRoute(`${root}/device-one`);
-  fireEvent.click(await screen.findByRole("button", { name: /Run trial/ }));
+  const runButton = await screen.findByRole("button", { name: /Run trial/ });
+
+  fireEvent.click(runButton);
   expect(await screen.findByRole("alert")).toHaveTextContent("Trial failed: 执行端未处于活跃状态，无法发起试运行。");
-  expect(submit).toHaveBeenCalledWith("device-one", {});
-  expect(screen.queryByText(/submitted/)).toBeNull();
+  const firstRequestId = submit.mock.calls[0][1]?.requestId;
+  expect(firstRequestId).toEqual(expect.any(String));
+  expect(submit).toHaveBeenCalledWith("device-one", { requestId: firstRequestId });
+  expect(screen.queryByText(/dispatched to device/)).toBeNull();
+
+  // Retry without editing prompt reuses the exact same requestId idempotently.
+  fireEvent.click(runButton);
+  expect(await screen.findByText(/Trial 22222222 dispatched to device/)).toBeVisible();
+  expect(submit.mock.calls[1][1]).toEqual({ requestId: firstRequestId });
+
+  // After success, the next submission rotates requestId.
+  fireEvent.click(runButton);
+  expect(await screen.findByText(/Trial 33333333 dispatched to device/)).toBeVisible();
+  expect(submit.mock.calls[2][1]?.requestId).not.toBe(firstRequestId);
+});
+
+it("非设备所有者不显示试运行入口", async () => {
+  setup();
+  vi.spyOn(api, "getInstance").mockResolvedValue({ ...device, connectionStatus: "Online", autoAcceptEnabled: true, allowedActions: [] });
+  await renderRoute(`${root}/device-one`);
+  await screen.findByText(device.displayName);
+  expect(screen.queryByRole("button", { name: /Run trial/ })).toBeNull();
+});
+
+it("支持按 metis-work 与自定义 harness 筛选", async () => {
+  setup();
+  const metisDevice: AgentInstanceDto = { ...device, id: "metis-one", deviceLabel: "Metis 工作机", harness: "metis-work" };
+  const customDevice: AgentInstanceDto = { ...device, id: "custom-one", deviceLabel: "自定义工作机", harness: "custom-agent" };
+  const allDevices = [metisDevice, customDevice];
+  const list = vi.spyOn(api, "listInstances").mockImplementation(async filters => ({
+    items: filters?.harness ? allDevices.filter(item => item.harness === filters.harness) : allDevices,
+    nextCursor: null,
+  }));
+
+  const { router } = await renderRoute(root);
+  await screen.findByText("Metis 工作机");
+  expect(screen.getByText("自定义工作机")).toBeVisible();
+
+  const select = screen.getByLabelText("Harness") as HTMLSelectElement;
+  expect(Array.from(select.options, option => option.value)).toContain("custom-agent");
+
+  fireEvent.change(select, { target: { value: "metis-work" } });
+  await waitFor(() => expect(router.state.location.search).toMatchObject({ harness: "metis-work" }));
+  await waitFor(() => expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ harness: "metis-work" }), expect.anything()));
+  await waitFor(() => expect(screen.queryByText("自定义工作机")).toBeNull());
+  expect(screen.getByText("Metis 工作机")).toBeVisible();
+  expect(select.value).toBe("metis-work");
+  // Previously discovered custom harness remains selectable after filtering to metis-work.
+  expect(Array.from(select.options, option => option.value)).toContain("custom-agent");
+
+  fireEvent.change(select, { target: { value: "custom-agent" } });
+  await waitFor(() => expect(router.state.location.search).toMatchObject({ harness: "custom-agent" }));
+  await waitFor(() => expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ harness: "custom-agent" }), expect.anything()));
+  expect(select.value).toBe("custom-agent");
+  await screen.findByText("自定义工作机");
+  expect(screen.queryByText("Metis 工作机")).toBeNull();
 });
 
 it("reads_name_from_frozen_run", async () => {

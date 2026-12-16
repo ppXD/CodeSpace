@@ -1,5 +1,5 @@
 import { Outlet } from "@tanstack/react-router";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { MeResponse, MeTeam } from "@/api/types";
@@ -149,5 +149,24 @@ describe("sidebar agent navigation", () => {
     const instancesNav = document.querySelector('.sb-nav-item[title="Agent instances"]') as HTMLElement;
     expect(agentsNav.getAttribute("data-active")).toBe("false");
     expect(instancesNav.getAttribute("data-active")).toBe("true");
+  });
+
+  it("supports keyboard navigation for Agent instances via Enter and Space", async () => {
+    const { router } = await setup("/teams/platform-team/agents");
+    await waitFor(() => expect(screen.getAllByText("Platform Team").length).toBeGreaterThan(0));
+
+    const instancesNav = screen.getByRole("button", { name: "Agent instances" });
+    expect(instancesNav.getAttribute("tabindex")).toBe("0");
+
+    fireEvent.keyDown(instancesNav, { key: "Enter" });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/teams/platform-team/agents/instances"));
+
+    await act(async () => {
+      await router.navigate({ to: "/teams/$teamSlug/agents", params: { teamSlug: "platform-team" } });
+    });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/teams/platform-team/agents"));
+
+    fireEvent.keyDown(instancesNav, { key: " " });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/teams/platform-team/agents/instances"));
   });
 });

@@ -322,10 +322,20 @@ export function Sidebar() {
         </div>
         <div
           className="sb-nav-item"
+          role="button"
+          tabIndex={0}
           data-active={isAgentInstancesActive}
           onClick={() => {
             if (active) {
               navigate({ to: "/teams/$teamSlug/agents/instances", params: { teamSlug: teamToUrlSlug(active) } });
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              if (active) {
+                navigate({ to: "/teams/$teamSlug/agents/instances", params: { teamSlug: teamToUrlSlug(active) } });
+              }
             }
           }}
           title="Agent instances"

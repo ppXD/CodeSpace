@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, Info, Play, Terminal } from "lucide-react";
-import { useEffect, useEffectEvent, useState, type FormEvent } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react";
 import { agentInstancesApi as api, type AgentInstanceDto } from "@/api/agentInstances";
 
 const HISTORY_POLL_MS = 3000;
@@ -8,14 +8,23 @@ const HISTORY_POLL_WINDOW_MS = 15_000;
 
 export function InstanceTrial({ instance, teamSlug }: { instance: AgentInstanceDto; teamSlug: string }) {
   const [prompt, setPrompt] = useState("");
+  const requestIdRef = useRef<string | null>(null);
   const client = useQueryClient();
-  const trial = useMutation({ mutationFn: (text: string) => api.submitTrial(instance.id, text ? { prompt: text } : {}) });
+  const trial = useMutation({
+    mutationFn: ({ text, requestId }: { text: string; requestId: string }) =>
+      api.submitTrial(instance.id, { ...(text ? { prompt: text } : {}), requestId }),
+    onSuccess: () => { requestIdRef.current = null; },
+  });
   const result = trial.data;
   const blocked = [instance.connectionStatus !== "Online" && "the device to be online", !instance.autoAcceptEnabled && "auto-accept to be enabled"].filter(Boolean);
   const canSubmit = blocked.length === 0 && !trial.isPending;
   const refreshHistory = useEffectEvent(() => {
     void client.invalidateQueries({ queryKey: ["agent-instances", teamSlug, "history", instance.id], exact: true });
   });
+
+  useEffect(() => {
+    requestIdRef.current = null;
+  }, [instance.id]);
 
   // 试运行记录在设备认领后才出现，提交后短时间内主动刷新历史，让结果无需手动刷新即可看到。
   useEffect(() => {
@@ -29,7 +38,8 @@ export function InstanceTrial({ instance, teamSlug }: { instance: AgentInstanceD
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
-    trial.mutate(prompt.trim());
+    const requestId = requestIdRef.current ?? (requestIdRef.current = crypto.randomUUID());
+    trial.mutate({ text: prompt.trim(), requestId });
   };
 
   return <section className="ai-card ai-trial">
@@ -45,7 +55,10 @@ export function InstanceTrial({ instance, teamSlug }: { instance: AgentInstanceD
         maxLength={2000}
         value={prompt}
         disabled={blocked.length > 0 || trial.isPending}
-        onChange={event => setPrompt(event.target.value)}
+        onChange={event => {
+          setPrompt(event.target.value);
+          requestIdRef.current = null;
+        }}
       />
       <button type="submit" className="btn btn-primary" disabled={!canSubmit}>
         <Play size={14} aria-hidden="true" />{trial.isPending ? "Starting…" : "Run trial"}
@@ -61,7 +74,7 @@ export function InstanceTrial({ instance, teamSlug }: { instance: AgentInstanceD
     </div>}
     {result && <div className="ai-banner ai-banner-good" role="status">
       <CheckCircle2 size={14} aria-hidden="true" />
-      <span>Trial {result.executionRequestId.slice(0, 8)} submitted · {result.dispatched ? "Dispatched to device" : "Queued, device not notified yet"}. Run history refreshes for the next 15 seconds.</span>
+      <span>Trial {result.executionRequestId.slice(0, 8)} dispatched to device. Waiting for device claim — run history refreshes for the next 15 seconds.</span>
     </div>}
   </section>;
 }

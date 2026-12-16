@@ -4,6 +4,7 @@ using CodeSpace.Api.Controllers;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Agents;
+using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.IntegrationTests.Infrastructure;
 using CodeSpace.Messages.Agents;
@@ -428,5 +429,208 @@ public sealed class AgentInstanceManagementTests(PostgresFixture fixture)
         var accepted = await t.Send(new ChangeAgentInstanceStateCommand(id, 1, "settings", Model: maxLength));
         accepted.Model.ShouldBe(maxLength);
         accepted.Version.ShouldBe(2L);
+    }
+
+    [Fact]
+    public async Task Trial_rejects_offline_or_manual_instance_without_leaving_pending_entry()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var manual = await t.Send(t.Binding("manual"));
+        var manualEx = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(new SubmitAgentInstanceTrialCommand(manual.InstanceId, "ping")));
+        manualEx.Kind.ShouldBe(FailureKind.Conflict);
+
+        var auto = await t.Send(t.Binding("offline") with { AutoAcceptEnabled = true });
+        var requestId = Guid.NewGuid();
+        var offlineEx = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(new SubmitAgentInstanceTrialCommand(auto.InstanceId, "ping", requestId)));
+        offlineEx.Kind.ShouldBe(FailureKind.Conflict);
+
+        using var scope = fixture.BeginScope();
+        var store = scope.Resolve<AgentInstanceTrialStore>();
+        store.TryGet(t.Id, auto.InstanceId, requestId, DateTimeOffset.UtcNow).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Trial_dispatches_claims_without_repo_and_exposes_progress_and_summary_in_history()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var binding = await t.Send(t.Binding("trial-online") with { AutoAcceptEnabled = true });
+        var pushed = new List<WsEnvelope>();
+        using var scope = fixture.BeginScope();
+        var connections = scope.Resolve<IAgentInstanceConnectionRegistry>();
+        using var conn = connections.Register(binding.InstanceId, (env, _) => { pushed.Add(env); return Task.CompletedTask; }, () => { });
+
+        var requestId = Guid.NewGuid();
+        var first = await t.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "check connectivity", requestId));
+        first.Dispatched.ShouldBeTrue();
+        first.ExecutionRequestId.ShouldBe(requestId);
+        pushed.Count.ShouldBe(1);
+        pushed[0].Type.ShouldBe("WorkAvailable");
+
+        // Idempotent replay before claim returns the same ExecutionRequestId and deterministic TrialId.
+        var store = scope.Resolve<AgentInstanceTrialStore>();
+        var firstPending = store.TryGet(t.Id, binding.InstanceId, requestId, DateTimeOffset.UtcNow).ShouldNotBeNull();
+        var replay = await t.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "check connectivity", requestId));
+        replay.ExecutionRequestId.ShouldBe(first.ExecutionRequestId);
+        var replayPending = store.TryGet(t.Id, binding.InstanceId, requestId, DateTimeOffset.UtcNow).ShouldNotBeNull();
+        replayPending.TrialId.ShouldBe(firstPending.TrialId);
+        replayPending.TrialId.ShouldBe(requestId);
+
+        var auth = scope.Resolve<IAgentInstanceAuthVerifier>();
+        var dispatch = scope.Resolve<IAgentDispatchService>();
+        var device = (await auth.VerifyTokenAsync(binding.RawToken!, default)).ShouldNotBeNull();
+
+        var claim = await dispatch.ClaimAsync(device, new ClaimDispatchCommand(requestId, Guid.NewGuid(), AgentClaimModes.Auto), default);
+        claim.Error.ShouldBeNull();
+        claim.Lease.ShouldNotBeNull();
+        claim.Task.ShouldNotBeNull();
+        claim.Task.RepositoryId.ShouldBeNull();
+        claim.Task.Goal.ShouldBe("check connectivity");
+
+        // While instance has an active lease, another trial must be rejected as busy.
+        var busyEx = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "second trial")));
+        busyEx.Kind.ShouldBe(FailureKind.Conflict);
+
+        // Retrying the SAME RequestId while busy (already claimed) returns idempotently without Conflict or duplicate push.
+        var pushesBeforeClaimedRetry = pushed.Count;
+        var retryWhileBusy = await t.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "check connectivity", requestId));
+        retryWhileBusy.ExecutionRequestId.ShouldBe(requestId);
+        retryWhileBusy.Dispatched.ShouldBeTrue();
+        pushed.Count.ShouldBe(pushesBeforeClaimedRetry);
+
+        // Mismatched prompt with the same claimed RequestId is rejected as Conflict.
+        var mismatchEx = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "different prompt", requestId)));
+        mismatchEx.Kind.ShouldBe(FailureKind.Conflict);
+
+        var lease = claim.Lease;
+        (await dispatch.GrantStartAsync(device, new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration), default)).Error.ShouldBeNull();
+        (await dispatch.MarkStartedAsync(device, new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "sess-1"), default)).Error.ShouldBeNull();
+        (await dispatch.ReportProgressAsync(device, new ReportProgressCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, Guid.NewGuid(), "halfway done"), default)).Error.ShouldBeNull();
+        var resultJson = JsonSerializer.SerializeToElement(new { summary = "trial ok" });
+        (await dispatch.CompleteAsync(device, new CompleteRunCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, AgentRunStatus.Succeeded, resultJson), default)).Error.ShouldBeNull();
+
+        // Retrying the SAME RequestId after settlement returns idempotently without pushing duplicate WorkAvailable.
+        var retryAfterSettled = await t.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "check connectivity", requestId));
+        retryAfterSettled.ExecutionRequestId.ShouldBe(requestId);
+        retryAfterSettled.Dispatched.ShouldBeTrue();
+        pushed.Count.ShouldBe(pushesBeforeClaimedRetry);
+
+        var history = await t.Send(new ListAgentInstanceRunsQuery(binding.InstanceId));
+        var run = history.Items.Single();
+        run.AgentRunId.ShouldBe(lease.AgentRunId);
+        run.SourceKind.ShouldBe(AgentDispatchSourceKinds.Trial);
+        run.Status.ShouldBe(AgentRunStatus.Succeeded);
+        run.Events.Single(e => e.EventKind == AgentDispatchEventKinds.ProgressReported).Message.ShouldBe("halfway done");
+        run.Events.Single(e => e.EventKind == AgentDispatchEventKinds.Delivered).Message.ShouldBe("trial ok");
+    }
+
+    [Fact]
+    public async Task Trial_cleans_up_pending_entry_when_push_throws()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var binding = await t.Send(t.Binding("trial-push-fail") with { AutoAcceptEnabled = true });
+        using var scope = fixture.BeginScopeAs(t.Member, t.Id);
+        var connections = scope.Resolve<IAgentInstanceConnectionRegistry>();
+        using var cts = new CancellationTokenSource();
+        using var conn = connections.Register(binding.InstanceId,
+            (_, ct) =>
+            {
+                cts.Cancel();
+                ct.ThrowIfCancellationRequested();
+                return Task.CompletedTask;
+            },
+            () => { });
+
+        var requestId = Guid.NewGuid();
+        var mediator = scope.Resolve<IMediator>();
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            mediator.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "ping", requestId), cts.Token));
+
+        var store = scope.Resolve<AgentInstanceTrialStore>();
+        store.TryGet(t.Id, binding.InstanceId, requestId, DateTimeOffset.UtcNow).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task Trial_db_idempotency_validates_params_and_survives_cache_miss_and_disabled_auto_accept()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var deviceA = await t.Send(t.Binding("trial-db-a") with { AutoAcceptEnabled = true });
+        var deviceB = await t.Send(t.Binding("trial-db-b") with { AutoAcceptEnabled = true });
+
+        var requestId = Guid.NewGuid();
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var deadline = now.AddMinutes(5);
+        using (var seedScope = fixture.BeginScope())
+        {
+            var db = seedScope.Resolve<CodeSpaceDbContext>();
+            var runId = Guid.NewGuid();
+            var task = new AgentTask { Goal = "check connectivity", Harness = "codex-cli", AgentHostType = AgentHostTypes.Client };
+            db.AgentRun.Add(new AgentRun
+            {
+                Id = runId,
+                TeamId = t.Id,
+                Harness = "codex-cli",
+                AgentHostType = AgentHostTypes.Client,
+                AgentInstanceId = deviceA.InstanceId,
+                AgentInstanceSnapshotJson = JsonSerializer.Serialize(new { DisplayName = "设备 A" }, AgentJson.Options),
+                Status = AgentRunStatus.Running,
+                TaskJson = JsonSerializer.Serialize(task, AgentJson.Options),
+            });
+            db.AgentRunDispatch.Add(new AgentRunDispatch
+            {
+                AgentRunId = runId,
+                TeamId = t.Id,
+                AgentHostType = AgentHostTypes.Client,
+                AgentInstanceId = deviceA.InstanceId,
+                SourceKind = AgentDispatchSourceKinds.Trial,
+                SourceId = requestId,
+                ExecutionRequestId = requestId,
+                RequestFingerprint = [1],
+                DispatchState = AgentDispatchStates.Leased,
+                LeaseGeneration = 1,
+                CreatedAt = now,
+                DispatchDeadlineAt = deadline,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        // Turn off auto-accept on device A (which is also currently leased/busy and has no in-memory trial cache entry).
+        var updated = await t.Send(new ChangeAgentInstanceStateCommand(deviceA.InstanceId, 1, "settings", AutoAcceptEnabled: false));
+        updated.AutoAcceptEnabled.ShouldBeFalse();
+
+        // a) Same RequestId + same prompt succeeds idempotently even after cache miss, auto-accept off, and active lease.
+        var replay = await t.Send(new SubmitAgentInstanceTrialCommand(deviceA.InstanceId, "  check connectivity  ", requestId));
+        replay.ExecutionRequestId.ShouldBe(requestId);
+        replay.Dispatched.ShouldBeTrue();
+        replay.ExpiresAt.ShouldBe(deadline);
+
+        // b) Same RequestId + different prompt is rejected as Conflict.
+        var promptMismatch = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(new SubmitAgentInstanceTrialCommand(deviceA.InstanceId, "different prompt", requestId)));
+        promptMismatch.Kind.ShouldBe(FailureKind.Conflict);
+
+        // c) Same RequestId on a different device instance (Active + AutoAccept + live WS) in the same team is rejected as Conflict without pushing WorkAvailable.
+        var deviceBState = await t.Send(new GetAgentInstanceQuery(deviceB.InstanceId));
+        deviceBState.LifecycleStatus.ShouldBe("Active");
+        deviceBState.AutoAcceptEnabled.ShouldBeTrue();
+        var pushedToB = new List<WsEnvelope>();
+        using var connScope = fixture.BeginScope();
+        var connections = connScope.Resolve<IAgentInstanceConnectionRegistry>();
+        using var connB = connections.Register(deviceB.InstanceId, (env, _) => { pushedToB.Add(env); return Task.CompletedTask; }, () => { });
+
+        var instanceMismatch = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(new SubmitAgentInstanceTrialCommand(deviceB.InstanceId, "check connectivity", requestId)));
+        instanceMismatch.Kind.ShouldBe(FailureKind.Conflict);
+        pushedToB.ShouldBeEmpty();
+
+        // d) Prompt containing NUL character is rejected with InvalidRequest without pushing WorkAvailable.
+        var nulPrompt = await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(new SubmitAgentInstanceTrialCommand(deviceB.InstanceId, "check\0connectivity")));
+        nulPrompt.Kind.ShouldBe(FailureKind.Invalid);
+        nulPrompt.Code.ShouldBe(FailureCodes.InvalidRequest);
+        pushedToB.ShouldBeEmpty();
     }
 }
