@@ -6,6 +6,8 @@ import { adaptWorkflowRunViewToCanvas, type WorkflowRunViewAvailability, type Wo
 import type { NodeManifestDto, WorkflowRunDetail, WorkflowRunIdentity, WorkflowRunNodeSummary, WorkflowRunPendingWait, WorkflowRunWaitInfo } from "@/api/workflows";
 import { ApiError } from "@/api/request";
 import { useAgentRun } from "@/hooks/use-agents";
+import { useBoardCardDetail } from "@/hooks/use-boards";
+import { statusLabel } from "@/components/boards/boardColumnsMeta";
 import { TeamPermissions, useTeamPermissions } from "@/hooks/use-team-management";
 import { useWorkflowRunViewMetadata } from "@/hooks/use-workflow-run-view-metadata";
 import { isRunActive, useNodeManifests, useResumeRun, useRevealCallbackUrl, useWorkflowRunDetail, useWorkflowRunIdentity, useWorkflowRunPendingWait } from "@/hooks/use-workflows";
@@ -500,7 +502,42 @@ export function SuspendedPanel({ runId, wait, depth = 0, onOpenRun }: { runId: s
   // stays Suspended (parallel branches, a loop re-parking), the panel starts over instead of showing a dead URL.
   if (wait.kind === "Callback") return <CallbackWaitPanel key={wait.id} runId={runId} waitId={wait.id} projectedToken={wait.token} />;
 
+  if (wait.kind === "BoardCard") return <BoardCardWaitPanel key={wait.id} cardId={wait.token} wakeAt={wait.wakeAt} />;
+
   return null;
+}
+
+/**
+ * A BoardCard wait's token is the card id. Fetch the live card detail so operators looking at a
+ * Suspended run can see which card (#number, title, status, active lease) the workflow is waiting on.
+ */
+function BoardCardWaitPanel({ cardId, wakeAt }: { cardId: string; wakeAt?: string | null }) {
+  const detail = useBoardCardDetail(cardId);
+  const card = detail.data?.card;
+
+  return (
+    <section className="wf-section wf-approval">
+      <h2 className="wf-section-h">Waiting for board card</h2>
+      <div className="wf-approval-prompt">
+        {card ? (
+          <>
+            Card <strong>#{card.cardNumber}</strong> · {card.title} ({statusLabel(card.status)})
+            {card.activeLease && (
+              <> · leased by <strong>{card.activeLease.agentName ?? card.activeLease.clientInstanceId}</strong></>
+            )}
+            .
+          </>
+        ) : detail.isLoading ? (
+          "Loading board card…"
+        ) : (
+          <>Waiting on board card <code>{cardId}</code>.</>
+        )}
+        {wakeAt && (
+          <> Times out around {new Date(wakeAt).toLocaleTimeString()}.</>
+        )}
+      </div>
+    </section>
+  );
 }
 
 /** The shape every API build mints a callback token in. The placeholder an API sends in a token's place never has it. */

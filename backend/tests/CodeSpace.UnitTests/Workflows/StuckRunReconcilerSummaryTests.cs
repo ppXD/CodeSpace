@@ -72,6 +72,15 @@ public class StuckRunReconcilerSummaryTests
     }
 
     [Fact]
+    public void Total_counts_recovered_board_card_waits()
+    {
+        // The board.wait_card backstop's recoveries must roll into Total like every other sweep.
+        var summary = new StuckRunReconcileSummary { RecoveredStrandedBoardCardWait = 3 };
+
+        summary.Total.ShouldBe(3);
+    }
+
+    [Fact]
     public void UnwaitedChildStagingGrace_is_two_minutes()
     {
         // Pinned: a staged child has no wait naming it until its parent parks a moment later, and a child younger than this is

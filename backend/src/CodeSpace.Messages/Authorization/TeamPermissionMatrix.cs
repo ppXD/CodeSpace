@@ -32,6 +32,7 @@ public static class TeamPermissionMatrix
         [TeamPermissions.AgentsWrite] = TeamRole.Member,
         [TeamPermissions.VariablesWrite] = TeamRole.Member,
         [TeamPermissions.ChatWrite] = TeamRole.Member,
+        [TeamPermissions.BoardsWrite] = TeamRole.Member,
         [TeamPermissions.CredentialsUse] = TeamRole.Member,
         [TeamPermissions.ReposManage] = TeamRole.Admin,
         [TeamPermissions.CredentialsManage] = TeamRole.Admin,
