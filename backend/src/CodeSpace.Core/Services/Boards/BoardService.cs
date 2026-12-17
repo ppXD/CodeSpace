@@ -1282,6 +1282,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 board.LastModifiedDate = now;
                 board.LastModifiedBy = auditUserId;
 
+                await _db.AssignInMemoryEventSequencesAsync(cancellationToken).ConfigureAwait(false);
                 await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
                 if (savepoint != null)
                     await _db.Database.CurrentTransaction!.ReleaseSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);
@@ -1369,6 +1370,13 @@ public sealed class BoardService : IBoardService, IScopedDependency
         var validatedLabelsJson = input.Labels != null ? BoardCardStateMachine.SerializeLabels(ValidateLabels(input.Labels)) : null;
         var validatedPrUrl = input.PrUrl != null ? BoardInputRules.OptionalHttpUrl(input.PrUrl, "prUrl") : null;
 
+        await using var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (_db.Database.IsNpgsql())
+            await LockCardForUpdateAsync(teamId, cardId, cancellationToken).ConfigureAwait(false);
+
         var card = await LoadCardOnLiveBoardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false)
             ?? throw BoardException.NotFound("Board card not found.");
         if (card.ArchivedAt.HasValue)
@@ -1413,11 +1421,21 @@ public sealed class BoardService : IBoardService, IScopedDependency
             await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        return (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+        var dto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+        if (tx != null)
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return dto;
     }
 
     public async Task<BoardCardDto> AssignCardAsync(Guid teamId, Guid cardId, Guid? assigneeUserId, BoardActor actor, CancellationToken cancellationToken)
     {
+        await using var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (_db.Database.IsNpgsql())
+            await LockCardForUpdateAsync(teamId, cardId, cancellationToken).ConfigureAwait(false);
+
         var card = await LoadCardOnLiveBoardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false)
             ?? throw BoardException.NotFound("Board card not found.");
         if (card.ArchivedAt.HasValue)
@@ -1446,13 +1464,25 @@ public sealed class BoardService : IBoardService, IScopedDependency
         });
 
         await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
-        return (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+        var dto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+        if (tx != null)
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return dto;
     }
 
     public async Task<BoardCardEventDto> CommentCardAsync(Guid teamId, Guid cardId, string bodyMd, BoardActor actor, CancellationToken cancellationToken)
     {
         var body = (bodyMd ?? string.Empty).Trim();
         if (body.Length == 0) throw BoardException.Invalid("Comment body cannot be empty.");
+
+        // Serialize per-card timeline inserts behind the card row lock on Postgres so identity-assigned
+        // BoardCardEvent.Sequence values commit in strict order for cursor-based SSE streaming.
+        await using var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (_db.Database.IsNpgsql())
+            await LockCardForUpdateAsync(teamId, cardId, cancellationToken).ConfigureAwait(false);
 
         var exists = await (
                 from c in _db.BoardCard.AsNoTracking()
@@ -1483,6 +1513,8 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
         _db.BoardCardEvent.Add(ev);
         await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+        if (tx != null)
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
 
         return new BoardCardEventDto
         {
@@ -1625,6 +1657,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
             try
             {
+                await _db.AssignInMemoryEventSequencesAsync(cancellationToken).ConfigureAwait(false);
                 await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
                 if (savepoint != null)
                     await _db.Database.CurrentTransaction!.ReleaseSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);

@@ -214,6 +214,112 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
         return dto;
     }
 
+    public async Task<ReportBoardCardProgressResult> ReportProgressAsync(Guid teamId, Guid callerUserId, Guid leaseId, ReportBoardCardProgressInput input, CancellationToken cancellationToken)
+    {
+        var message = (input.MessageMd ?? string.Empty).Trim();
+        if (message.Length == 0)
+            throw BoardException.Invalid("messageMd is required.");
+        if (message.Length > BoardInputRules.ProgressMessageMaxLength)
+            throw BoardException.Invalid($"messageMd cannot exceed {BoardInputRules.ProgressMessageMaxLength} characters.");
+
+        var phase = BoardInputRules.OptionalText(input.Phase, BoardInputRules.ProgressPhaseMaxLength, "phase");
+        if (input.Percent is < BoardInputRules.MinProgressPercent or > BoardInputRules.MaxProgressPercent)
+            throw BoardException.Invalid($"percent must be between {BoardInputRules.MinProgressPercent} and {BoardInputRules.MaxProgressPercent}.");
+
+        await using var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (_db.Database.IsNpgsql())
+        {
+            var targetCardId = await _db.BoardCardLease.AsNoTracking()
+                .Where(l => l.Id == leaseId && l.TeamId == teamId && l.OwnerUserId == callerUserId)
+                .Select(l => (Guid?)l.CardId)
+                .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            if (targetCardId.HasValue)
+                await LockCardForUpdateAsync(teamId, targetCardId.Value, cancellationToken).ConfigureAwait(false);
+        }
+
+        var lease = await LoadVerifiedActiveLeaseAsync(teamId, callerUserId, leaseId, input.LeaseToken, cancellationToken).ConfigureAwait(false);
+        var now = DateTimeOffset.UtcNow;
+
+        if (lease.ExpiresAt <= now)
+            throw BoardException.Conflict("Lease has already expired and cannot report progress.");
+
+        var card = await _db.BoardCard
+            .FirstOrDefaultAsync(c => c.Id == lease.CardId && c.TeamId == teamId && c.DeletedDate == null, cancellationToken)
+            .ConfigureAwait(false);
+
+        var boardState = card == null
+            ? null
+            : await (
+                    from b in _db.Board.AsNoTracking()
+                    join g in _db.BoardGroup.AsNoTracking() on b.GroupId equals g.Id
+                    where b.Id == card.BoardId && b.TeamId == teamId
+                    select new { BoardDeletedDate = b.DeletedDate, GroupDeletedDate = g.DeletedDate, b.DefaultLeaseTtlSeconds })
+                .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+
+        if (card == null || card.ArchivedAt != null || boardState == null || boardState.BoardDeletedDate != null || boardState.GroupDeletedDate != null)
+            throw BoardException.Conflict("Board card is no longer active and cannot accept progress updates.");
+        if (card.ActiveLeaseId != lease.Id)
+            throw BoardException.Conflict("This lease no longer owns the card.");
+
+        // Renew the lease heartbeat alongside the progress report so actively streaming agents
+        // never time out mid-task while still obeying the board's lease TTL ceiling.
+        var currentWindow = (int)Math.Clamp((lease.ExpiresAt - lease.HeartbeatAt).TotalSeconds, BoardInputRules.MinLeaseTtlSeconds, BoardInputRules.MaxLeaseTtlSeconds);
+        var ttl = BoardInputRules.ResolveLeaseTtl(input.ExtendTtlSeconds ?? currentWindow, boardState.DefaultLeaseTtlSeconds);
+        lease.HeartbeatAt = now;
+        lease.ExpiresAt = now.AddSeconds(ttl);
+        card.LastModifiedDate = now;
+        card.LastModifiedBy = callerUserId;
+
+        var agentName = lease.AgentName ?? lease.ClientInstanceId;
+        var ev = new BoardCardEvent
+        {
+            Id = Guid.NewGuid(),
+            TeamId = teamId,
+            CardId = card.Id,
+            EventType = "Progress",
+            ActorType = BoardEventActorType.Agent,
+            ActorId = lease.OwnerUserId,
+            ActorNameSnapshot = agentName,
+            BodyMd = message,
+            PayloadJson = JsonSerializer.Serialize(new
+            {
+                leaseId = lease.Id,
+                agentName,
+                clientInstanceId = lease.ClientInstanceId,
+                phase,
+                percent = input.Percent,
+            }, JsonOptions),
+            CreatedDate = now,
+        };
+        _db.BoardCardEvent.Add(ev);
+
+        await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+        var leaseDto = await MapLeaseDtoAsync(teamId, lease, cancellationToken).ConfigureAwait(false);
+        if (tx != null)
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+
+        return new ReportBoardCardProgressResult
+        {
+            Event = new BoardCardEventDto
+            {
+                Id = ev.Id,
+                CardId = ev.CardId,
+                Sequence = ev.Sequence,
+                EventType = ev.EventType,
+                ActorType = ev.ActorType,
+                ActorId = ev.ActorId,
+                ActorNameSnapshot = ev.ActorNameSnapshot,
+                BodyMd = ev.BodyMd,
+                PayloadJson = ev.PayloadJson,
+                CreatedDate = ev.CreatedDate,
+            },
+            Lease = leaseDto,
+        };
+    }
+
     public async Task<BoardCardDto> ReleaseLeaseAsync(Guid teamId, Guid callerUserId, Guid leaseId, string leaseToken, string? reason, CancellationToken cancellationToken)
     {
         await using var tx = _db.Database.IsNpgsql()
@@ -445,6 +551,7 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
                     CreatedDate = now,
                 });
 
+                await _db.AssignInMemoryEventSequencesAsync(cancellationToken).ConfigureAwait(false);
                 await _db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
                 if (tx != null)
                     await tx.CommitAsync(cancellationToken).ConfigureAwait(false);

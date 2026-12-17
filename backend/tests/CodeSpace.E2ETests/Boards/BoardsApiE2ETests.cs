@@ -529,6 +529,167 @@ public sealed class BoardsApiE2ETests : IClassFixture<TaskLaunchApiFactory>
             .StatusCode.ShouldBe(HttpStatusCode.BadRequest);
     }
 
+    [Fact]
+    public async Task Board_dispatch_progress_and_card_events_sse_enforce_rbac_isolation_and_immediate_headers()
+    {
+        var memberA = await _tenants.AccountAsync();
+        var viewerA = await _tenants.AccountAsync();
+        var outsider = await _tenants.AccountAsync();
+        var teamA = await _tenants.TeamAsync((memberA, TeamRole.Member), (viewerA, TeamRole.Viewer));
+        var teamB = await _tenants.TeamAsync((outsider, TeamRole.Owner));
+
+        var gRes = await _tenants.SendAsync(HttpMethod.Post, "/api/board-groups", memberA, teamA, new { name = "SSE Group" });
+        gRes.StatusCode.ShouldBe(HttpStatusCode.Created, await TenantHarness.DescribeAsync(gRes));
+        var groupId = ReadGuid(await gRes.Content.ReadAsStringAsync(), "id");
+
+        var bRes = await _tenants.SendAsync(HttpMethod.Post, $"/api/board-groups/{groupId}/boards", memberA, teamA, new { name = "SSE Board" });
+        bRes.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(bRes));
+        var boardId = ReadGuid(await bRes.Content.ReadAsStringAsync(), "id");
+
+        var cardId = await SeedCardAsync(teamA, boardId, "Live SSE progress card", ["frontend"], memberA);
+
+        // Claim the card as memberA.
+        var claimRes = await _tenants.SendAsync(HttpMethod.Post, "/api/board-dispatch/lease", memberA, teamA, new
+        {
+            clientInstanceId = "mac-sse-1",
+            agentName = "SSE Demo Agent",
+            labels = new[] { "frontend" },
+            scope = "OwnerAssignedOnly",
+        });
+        claimRes.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(claimRes));
+        Guid leaseId;
+        string leaseToken;
+        long claimedSeq;
+        using (var claimDoc = JsonDocument.Parse(await claimRes.Content.ReadAsStringAsync()))
+        {
+            leaseId = claimDoc.RootElement.GetProperty("lease").GetProperty("id").GetGuid();
+            leaseToken = claimDoc.RootElement.GetProperty("leaseToken").GetString()!;
+            claimedSeq = claimDoc.RootElement.GetProperty("card").GetProperty("latestEventSequence").GetInt64();
+            claimDoc.RootElement.GetProperty("card").GetProperty("lastAgentName").GetString().ShouldBe("SSE Demo Agent");
+        }
+        claimedSeq.ShouldBeGreaterThan(0);
+
+        // 1. RBAC & IDOR on POST /progress and GET /events/stream BEFORE SSE headers are opened.
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/board-dispatch/leases/{leaseId}/progress", viewerA, teamA, new
+        {
+            leaseToken,
+            messageMd = "viewer cannot report progress",
+        })).StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/board-dispatch/leases/{leaseId}/progress", outsider, teamB, new
+        {
+            leaseToken,
+            messageMd = "foreign team cannot report progress",
+        })).StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        var outsiderStream = await _tenants.SendAsync(HttpMethod.Get, $"/api/board-cards/{cardId}/events/stream", outsider, teamA);
+        outsiderStream.StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+        outsiderStream.Content.Headers.ContentType?.MediaType.ShouldNotBe("text/event-stream");
+
+        var foreignTeamStream = await _tenants.SendAsync(HttpMethod.Get, $"/api/board-cards/{cardId}/events/stream", outsider, teamB);
+        foreignTeamStream.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        // 2. Open SSE stream as Viewer on an IDLE card (?after=claimedSeq) — headers + `: connected` must arrive immediately (not wait 20s).
+        using var streamCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var client = _tenants.Client();
+        using var streamReq = _tenants.Request(HttpMethod.Get, $"/api/board-cards/{cardId}/events/stream?after={claimedSeq}", viewerA, teamA);
+        using var streamRes = await client.SendAsync(streamReq, HttpCompletionOption.ResponseHeadersRead, streamCts.Token);
+
+        streamRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        streamRes.Content.Headers.ContentType!.MediaType.ShouldBe("text/event-stream");
+
+        await using var bodyStream = await streamRes.Content.ReadAsStreamAsync(streamCts.Token);
+        using var reader = new StreamReader(bodyStream);
+
+        // First line should be `: connected` flushed immediately.
+        var firstLine = await reader.ReadLineAsync(streamCts.Token);
+        firstLine.ShouldBe(": connected");
+
+        // 3. Report live progress from local agent -> must arrive over the open SSE stream with string enum `actorType: "Agent"`.
+        var progressRes = await _tenants.SendAsync(HttpMethod.Post, $"/api/board-dispatch/leases/{leaseId}/progress", memberA, teamA, new
+        {
+            leaseToken,
+            messageMd = "Running **Vitest** suite...",
+            phase = "testing",
+            percent = 70,
+        });
+        progressRes.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(progressRes));
+        long progressSeq;
+        using (var progDoc = JsonDocument.Parse(await progressRes.Content.ReadAsStringAsync()))
+        {
+            progressSeq = progDoc.RootElement.GetProperty("event").GetProperty("sequence").GetInt64();
+            progDoc.RootElement.GetProperty("event").GetProperty("actorType").GetString().ShouldBe("Agent");
+        }
+
+        string? dataLine = null;
+        string? eventLine = null;
+        string? idLine = null;
+        while (!streamCts.IsCancellationRequested)
+        {
+            var line = await reader.ReadLineAsync(streamCts.Token);
+            if (line == null) break;
+            if (line.StartsWith("id: ", StringComparison.Ordinal)) idLine = line;
+            else if (line.StartsWith("event: ", StringComparison.Ordinal)) eventLine = line;
+            else if (line.StartsWith("data: ", StringComparison.Ordinal))
+            {
+                dataLine = line;
+                break;
+            }
+        }
+
+        idLine.ShouldBe($"id: {progressSeq}");
+        eventLine.ShouldBe("event: Progress");
+        dataLine.ShouldNotBeNull();
+        using (var evDoc = JsonDocument.Parse(dataLine!["data: ".Length..]))
+        {
+            evDoc.RootElement.GetProperty("eventType").GetString().ShouldBe("Progress");
+            evDoc.RootElement.GetProperty("actorType").GetString().ShouldBe("Agent");
+            evDoc.RootElement.GetProperty("actorNameSnapshot").GetString().ShouldBe("SSE Demo Agent");
+            evDoc.RootElement.GetProperty("bodyMd").GetString().ShouldBe("Running **Vitest** suite...");
+        }
+
+        streamCts.Cancel();
+
+        // 4. Last-Event-ID resume skips already-seen events and receives only the next event.
+        var progress2Res = await _tenants.SendAsync(HttpMethod.Post, $"/api/board-dispatch/leases/{leaseId}/progress", memberA, teamA, new
+        {
+            leaseToken,
+            messageMd = "Opening PR...",
+            phase = "opening-pr",
+            percent = 95,
+        });
+        progress2Res.StatusCode.ShouldBe(HttpStatusCode.OK);
+        long progress2Seq;
+        using (var prog2Doc = JsonDocument.Parse(await progress2Res.Content.ReadAsStringAsync()))
+            progress2Seq = prog2Doc.RootElement.GetProperty("event").GetProperty("sequence").GetInt64();
+
+        using var resumeCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var resumeReq = _tenants.Request(HttpMethod.Get, $"/api/board-cards/{cardId}/events/stream", viewerA, teamA);
+        resumeReq.Headers.TryAddWithoutValidation("Last-Event-ID", progressSeq.ToString());
+        using var resumeRes = await client.SendAsync(resumeReq, HttpCompletionOption.ResponseHeadersRead, resumeCts.Token);
+        resumeRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        await using var resumeBody = await resumeRes.Content.ReadAsStreamAsync(resumeCts.Token);
+        using var resumeReader = new StreamReader(resumeBody);
+        string? resumedData = null;
+        while (!resumeCts.IsCancellationRequested)
+        {
+            var line = await resumeReader.ReadLineAsync(resumeCts.Token);
+            if (line == null) break;
+            if (line.StartsWith("data: ", StringComparison.Ordinal))
+            {
+                resumedData = line;
+                break;
+            }
+        }
+        resumedData.ShouldNotBeNull();
+        using (var ev2Doc = JsonDocument.Parse(resumedData!["data: ".Length..]))
+        {
+            ev2Doc.RootElement.GetProperty("sequence").GetInt64().ShouldBe(progress2Seq);
+            ev2Doc.RootElement.GetProperty("bodyMd").GetString().ShouldBe("Opening PR...");
+        }
+        resumeCts.Cancel();
+    }
+
     private async Task<Guid> SeedCardAsync(Guid teamId, Guid boardId, string title, string[] labels, Guid? assigneeUserId)
     {
         using var scope = _factory.Services.CreateScope();

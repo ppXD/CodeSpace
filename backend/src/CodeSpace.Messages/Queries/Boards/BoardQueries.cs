@@ -51,3 +51,16 @@ public sealed record GetBoardCardDetailQuery : IRequest<BoardCardDetailDto?>, IR
 {
     public required Guid CardId { get; init; }
 }
+
+/// <summary>
+/// Live SSE tail of a single board card's append-only timeline beyond <see cref="AfterSequence"/>.
+/// Team-scoped via <see cref="IRequireTeamMembership"/> before any SSE header is written; returns
+/// <c>null</c> when the card does not exist under the active team (or its board/group was deleted),
+/// allowing the controller to answer 404 cleanly. Null items in the yielded stream represent
+/// periodic keepalive pings while the drawer remains open and idle.
+/// </summary>
+public sealed record StreamBoardCardEventsQuery : IRequest<IAsyncEnumerable<BoardCardEventDto?>?>, IRequireTeamMembership
+{
+    public required Guid CardId { get; init; }
+    public long AfterSequence { get; init; }
+}

@@ -14,6 +14,10 @@ public static class BoardInputRules
     public const int SourceTypeMaxLength = 64;
     public const int SourceIdMaxLength = 256;
     public const int UrlMaxLength = 2048;
+    public const int ProgressMessageMaxLength = 16_000;
+    public const int ProgressPhaseMaxLength = 64;
+    public const int MinProgressPercent = 0;
+    public const int MaxProgressPercent = 100;
     public const int MaxLabelsPerCard = 32;
     public const int DefaultCardPageSize = 200;
     public const int MaxCardPageSize = 500;

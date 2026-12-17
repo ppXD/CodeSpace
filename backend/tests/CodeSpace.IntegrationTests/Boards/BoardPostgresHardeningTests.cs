@@ -2209,6 +2209,110 @@ public class BoardPostgresHardeningTests
         return new CodeSpaceDbContext(options);
     }
 
+    [Fact]
+    public async Task Postgres_hydrator_distinct_on_and_lateral_seq_and_serialized_progress_work_cleanly()
+    {
+        var (teamId, userId, boardId) = await SeedTeamAndBoardAsync();
+
+        Guid cardId;
+        using (var scope = _fixture.BeginScope())
+        {
+            var boards = scope.Resolve<IBoardService>();
+            var created = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+            {
+                BoardId = boardId,
+                Title = "Postgres hydration and progress test",
+                Labels = ["backend"],
+                SplitMode = "single",
+            }, BoardActor.Workflow(), CancellationToken.None);
+            cardId = created.Card.Id;
+            created.Card.LastAgentName.ShouldBeNull();
+            created.Card.LatestEventSequence.ShouldBeGreaterThan(0);
+        }
+
+        // First lease by Agent-Alpha, then release -> second lease by Agent-Beta -> report concurrent progress & comments -> deliver.
+        Guid lease2Id;
+        string lease2Token;
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IBoardDispatchService>();
+            var claim1 = await dispatch.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+            {
+                ClientInstanceId = "host-1",
+                AgentName = "Agent-Alpha",
+                Labels = ["backend"],
+                Scope = BoardDispatchScope.TeamPool,
+            }, CancellationToken.None);
+            claim1.ShouldNotBeNull();
+            await dispatch.ReleaseLeaseAsync(teamId, userId, claim1!.Lease.Id, claim1.LeaseToken, "handoff", CancellationToken.None);
+
+            var claim2 = await dispatch.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+            {
+                ClientInstanceId = "host-2",
+                AgentName = "Agent-Beta",
+                Labels = ["backend"],
+                Scope = BoardDispatchScope.TeamPool,
+            }, CancellationToken.None);
+            claim2.ShouldNotBeNull();
+            lease2Id = claim2!.Lease.Id;
+            lease2Token = claim2.LeaseToken;
+        }
+
+        // Run parallel ReportProgressAsync + CommentCardAsync against the same card on Postgres:
+        // per-card FOR NO KEY UPDATE locks must serialize cleanly with zero 409/500 and monotonic sequences.
+        var tasks = new List<Task<long>>();
+        for (var i = 1; i <= 4; i++)
+        {
+            var idx = i;
+            tasks.Add(Task.Run(async () =>
+            {
+                using var scope = _fixture.BeginScope();
+                var dispatch = scope.Resolve<IBoardDispatchService>();
+                var res = await dispatch.ReportProgressAsync(teamId, userId, lease2Id, new ReportBoardCardProgressInput
+                {
+                    LeaseToken = lease2Token,
+                    MessageMd = $"Parallel step {idx}",
+                    Phase = "coding",
+                    Percent = idx * 20,
+                }, CancellationToken.None);
+                return res.Event.Sequence;
+            }));
+        }
+        tasks.Add(Task.Run(async () =>
+        {
+            using var scope = _fixture.BeginScope();
+            var boards = scope.Resolve<IBoardService>();
+            var ev = await boards.CommentCardAsync(teamId, cardId, "Concurrent workflow note", BoardActor.Workflow(), CancellationToken.None);
+            return ev.Sequence;
+        }));
+
+        var seqs = await Task.WhenAll(tasks);
+        seqs.Distinct().Count().ShouldBe(5);
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IBoardDispatchService>();
+            var boards = scope.Resolve<IBoardService>();
+            var delivered = await dispatch.DeliverLeaseAsync(teamId, userId, lease2Id, new DeliverBoardCardLeaseInput
+            {
+                LeaseToken = lease2Token,
+                Summary = "Done via Agent-Beta",
+                PrUrl = "https://github.com/example/repo/pull/77",
+            }, CancellationToken.None);
+
+            delivered.Card.Status.ShouldBe(BoardCardStatus.PendingReview);
+            delivered.Card.ActiveLease.ShouldBeNull();
+            delivered.Card.LastAgentName.ShouldBe("Agent-Beta");
+            delivered.Card.LatestEventSequence.ShouldBeGreaterThan(seqs.Max());
+
+            // Verify BoardCardHydrator Postgres DISTINCT ON + LATERAL SQL on ListCardsPageAsync.
+            var page = await boards.ListCardsPageAsync(teamId, new ListBoardCardsFilter { BoardId = boardId }, CancellationToken.None);
+            var listed = page.Items.Single(c => c.Id == cardId);
+            listed.LastAgentName.ShouldBe("Agent-Beta");
+            listed.LatestEventSequence.ShouldBe(delivered.Card.LatestEventSequence);
+        }
+    }
+
     private static BoardService CreateDirectBoardService(CodeSpaceDbContext db) =>
         new(db, new NoopBoardCardWaitNotifier(), new PostCommitActions(db, NullLogger<PostCommitActions>.Instance), NullLogger<BoardService>.Instance);
 

@@ -48,6 +48,7 @@ internal static class BoardPersistence
 
         try
         {
+            await db.AssignInMemoryEventSequencesAsync(cancellationToken).ConfigureAwait(false);
             await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
             if (savepoint != null)
                 await db.Database.CurrentTransaction!.ReleaseSavepointAsync(savepoint, cancellationToken).ConfigureAwait(false);
@@ -68,6 +69,30 @@ internal static class BoardPersistence
                 throw BoardException.Duplicate(DuplicateSourceLabelsMessage);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Postgres assigns <c>board_card_event.sequence</c> via <c>GENERATED ALWAYS AS IDENTITY</c>.
+    /// Non-Postgres providers (EF Core InMemory in unit tests) leave non-key <c>ValueGeneratedOnAdd</c>
+    /// properties at 0, so emulate monotonic identity assignment there for faithful cursor tests.
+    /// No-op on Postgres.
+    /// </summary>
+    public static async Task AssignInMemoryEventSequencesAsync(this CodeSpaceDbContext db, CancellationToken cancellationToken)
+    {
+        if (db.Database.IsNpgsql()) return;
+
+        var pendingEvents = db.ChangeTracker.Entries<BoardCardEvent>()
+            .Where(e => e.State == EntityState.Added && e.Entity.Sequence == 0)
+            .Select(e => e.Entity)
+            .ToList();
+        if (pendingEvents.Count == 0) return;
+
+        var maxSeq = await db.BoardCardEvent.AsNoTracking()
+            .Select(e => (long?)e.Sequence)
+            .MaxAsync(cancellationToken)
+            .ConfigureAwait(false) ?? 0;
+        foreach (var ev in pendingEvents)
+            ev.Sequence = ++maxSeq;
     }
 
     /// <summary>

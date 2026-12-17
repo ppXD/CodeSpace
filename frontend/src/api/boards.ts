@@ -78,6 +78,8 @@ export interface BoardCardDto {
   assigneeUserName: string | null;
   activeLeaseId: string | null;
   activeLease: BoardCardLeaseDto | null;
+  lastAgentName?: string | null;
+  latestEventSequence?: number;
   deliveredAt: string | null;
   completedAt: string | null;
   archivedAt: string | null;

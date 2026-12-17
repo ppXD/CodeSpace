@@ -85,3 +85,12 @@ public sealed class GetBoardCardDetailQueryHandler : IRequestHandler<GetBoardCar
     public Task<BoardCardDetailDto?> Handle(GetBoardCardDetailQuery request, CancellationToken ct) =>
         _service.GetCardDetailAsync(_team.Id!.Value, request.CardId, ct);
 }
+
+public sealed class StreamBoardCardEventsQueryHandler : IRequestHandler<StreamBoardCardEventsQuery, IAsyncEnumerable<BoardCardEventDto?>?>
+{
+    private readonly IBoardCardEventStreamer _streamer;
+    private readonly ICurrentTeam _team;
+    public StreamBoardCardEventsQueryHandler(IBoardCardEventStreamer streamer, ICurrentTeam team) { _streamer = streamer; _team = team; }
+    public Task<IAsyncEnumerable<BoardCardEventDto?>?> Handle(StreamBoardCardEventsQuery request, CancellationToken ct) =>
+        _streamer.OpenTailAsync(_team.Id!.Value, request.CardId, request.AfterSequence, ct);
+}

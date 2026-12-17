@@ -88,8 +88,83 @@ describe("BoardColumns", () => {
     // Card c2 (InProgress with active lease) renders its footer chip.
     const c2Card = screen.getByText("Payment webhook").closest("button")!;
     expect(c2Card.querySelector(".brd-card-foot")).not.toBeNull();
+    expect(c2Card).toHaveAttribute("data-working", "true");
+    expect(c2Card.querySelector(".brd-card-activity")).not.toBeNull();
+    expect(c2Card.querySelector(".brd-agent-avatar[data-working='true']")).not.toBeNull();
 
     fireEvent.click(screen.getByText("Login validation"));
     expect(onSelect).toHaveBeenCalledWith(cards[0]);
+  });
+
+  it("renders agent bot avatars across lifecycle states, queued agent labels, claim pulse, and unread red dots", () => {
+    const cards: BoardCardDto[] = [
+      makeCard({ id: "q1", cardNumber: 10, title: "Queued card", status: "PendingDispatch", assigneeUserName: "Alice" }),
+      makeCard({
+        id: "w1",
+        cardNumber: 11,
+        title: "Active card",
+        status: "InProgress",
+        activeLease: {
+          id: "l1",
+          cardId: "w1",
+          agentName: "Codex Worker",
+          ownerUserId: "u1",
+          ownerUserName: "Alice",
+          clientInstanceId: "mac-1",
+          status: "Active",
+          leasedAt: "2026-12-11T00:00:00Z",
+          heartbeatAt: "2026-12-11T00:01:00Z",
+          expiresAt: "2026-12-11T00:30:00Z",
+          closedAt: null,
+          closeReason: null,
+        },
+      }),
+      makeCard({
+        id: "r1",
+        cardNumber: 12,
+        title: "Delivered card",
+        status: "PendingReview",
+        lastAgentName: "Codex Worker",
+        prUrl: "https://github.com/org/repo/pull/88",
+      }),
+      makeCard({
+        id: "d1",
+        cardNumber: 13,
+        title: "Completed card",
+        status: "Done",
+        lastAgentName: "Review Bot",
+      }),
+    ];
+
+    render(
+      <BoardColumns
+        cards={cards}
+        selectedCardId="r1"
+        unreadCardIds={new Set(["w1", "r1"])}
+        justClaimedIds={new Set(["w1"])}
+        onSelectCard={vi.fn()}
+      />,
+    );
+
+    // PendingDispatch displays muted agent target instead of a human-user label.
+    expect(screen.getByText("Alice's agent")).toBeInTheDocument();
+
+    // Active card gets working state, claim pulse, and unread red dot.
+    const activeCard = screen.getByText("Active card").closest("button")!;
+    expect(activeCard).toHaveAttribute("data-working", "true");
+    expect(activeCard).toHaveAttribute("data-just-claimed", "true");
+    expect(activeCard).toHaveAttribute("data-unread", "true");
+    expect(activeCard.querySelector(".brd-unread-dot")).not.toBeNull();
+    expect(activeCard.querySelector(".brd-working-pill")).not.toBeNull();
+
+    // Selected card suppresses the unread dot while open.
+    const selectedCard = screen.getByText("Delivered card").closest("button")!;
+    expect(selectedCard.querySelector(".brd-unread-dot")).toBeNull();
+    expect(selectedCard.textContent).toContain("Codex Worker");
+    expect(selectedCard.textContent).toContain("PR #88");
+
+    // Done card still shows the agent that handled it.
+    const doneCard = screen.getByText("Completed card").closest("button")!;
+    expect(doneCard.textContent).toContain("Review Bot");
   });
 });

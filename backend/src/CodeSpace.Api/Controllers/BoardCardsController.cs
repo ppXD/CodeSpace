@@ -1,11 +1,14 @@
+using System.Text.Json;
 using CodeSpace.Messages.Queries.Boards;
 using MediatR;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 
 namespace CodeSpace.Api.Controllers;
 
 /// <summary>
-/// Read-only card detail endpoint for the Web AI Board.
+/// Read-only card detail and live SSE timeline endpoints for the Web AI Board.
 /// Card creation, updates, comments, archive/restore and status transitions are governed
 /// strictly by workflow nodes (<c>board.*</c>) and the local-agent lease API (<c>/api/board-dispatch/*</c>).
 /// </summary>
@@ -14,8 +17,18 @@ namespace CodeSpace.Api.Controllers;
 public class BoardCardsController : ControllerBase
 {
     private readonly IMediator _mediator;
+    private readonly JsonSerializerOptions _jsonOptions;
+    private readonly ILogger<BoardCardsController> _logger;
 
-    public BoardCardsController(IMediator mediator) { _mediator = mediator; }
+    public BoardCardsController(
+        IMediator mediator,
+        IOptions<JsonOptions> jsonOptions,
+        ILogger<BoardCardsController> logger)
+    {
+        _mediator = mediator;
+        _jsonOptions = jsonOptions.Value.JsonSerializerOptions;
+        _logger = logger;
+    }
 
     [HttpGet("{cardId:guid}")]
     public async Task<IActionResult> GetDetail([FromRoute] Guid cardId, CancellationToken cancellationToken)
@@ -23,4 +36,63 @@ public class BoardCardsController : ControllerBase
         var result = await _mediator.Send(new GetBoardCardDetailQuery { CardId = cardId }, cancellationToken).ConfigureAwait(false);
         return result == null ? NotFound() : Ok(result);
     }
+
+    /// <summary>
+    /// Live SSE tail of one card's append-only timeline (<c>board_card_event</c>) beyond <c>?after={sequence}</c>
+    /// (or <c>Last-Event-ID</c>). Team-scoped before any header is written; returns 404 for foreign or missing
+    /// cards. Immediately flushes an initial <c>: connected</c> comment frame so clients receive HTTP 200
+    /// headers without waiting for the first idle keepalive, then emits <c>id:</c> (sequence), <c>event:</c>
+    /// (eventType), <c>data:</c> (JSON BoardCardEventDto), and periodic <c>: keepalive</c> frames.
+    /// </summary>
+    [HttpGet("{cardId:guid}/events/stream")]
+    public async Task<IActionResult> StreamEvents([FromRoute] Guid cardId, [FromQuery] long? after, CancellationToken cancellationToken)
+    {
+        var afterSequence = after ?? ParseLastEventId(Request.Headers["Last-Event-ID"].FirstOrDefault());
+        if (afterSequence < 0) afterSequence = 0;
+
+        var tail = await _mediator.Send(new StreamBoardCardEventsQuery { CardId = cardId, AfterSequence = afterSequence }, cancellationToken).ConfigureAwait(false);
+        if (tail == null) return NotFound();
+
+        Response.Headers.ContentType = "text/event-stream";
+        Response.Headers.CacheControl = "no-cache";
+        Response.Headers["X-Accel-Buffering"] = "no";
+
+        try
+        {
+            // Flush response headers immediately so clients opening an idle card drawer see HTTP 200
+            // and enter Live state right away instead of waiting for the first keepalive interval.
+            await Response.WriteAsync(": connected\n\n", cancellationToken).ConfigureAwait(false);
+            await Response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
+
+            await foreach (var ev in tail.WithCancellation(cancellationToken).ConfigureAwait(false))
+            {
+                if (ev == null)
+                {
+                    await Response.WriteAsync(": keepalive\n\n", cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    var data = JsonSerializer.Serialize(ev, _jsonOptions);
+                    await Response.WriteAsync($"id: {ev.Sequence}\nevent: {ev.EventType}\ndata: {data}\n\n", cancellationToken).ConfigureAwait(false);
+                }
+                await Response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Normal client disconnect (drawer closed / navigation).
+        }
+        catch (Exception ex) when (Response.HasStarted)
+        {
+            // Never let a mid-stream I/O or transient DB error escape to GlobalExceptionFilter after
+            // SSE headers have already been flushed; log and close so the client can reconnect cleanly.
+            if (!cancellationToken.IsCancellationRequested)
+                _logger.LogWarning(ex, "Board card SSE stream terminated mid-stream for card {CardId}", cardId);
+        }
+
+        return new EmptyResult();
+    }
+
+    private static long ParseLastEventId(string? header) =>
+        long.TryParse(header, out var parsed) && parsed > 0 ? parsed : 0;
 }

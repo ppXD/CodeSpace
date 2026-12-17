@@ -8,6 +8,7 @@ import { BoardColumns } from "@/components/boards/BoardColumns";
 import { BoardGroupModal, BoardModal } from "@/components/boards/BoardModals";
 import { CardDetailDrawer } from "@/components/boards/CardDetailDrawer";
 import { FilterSelect } from "@/components/workflows/FilterSelect";
+import { useBoardCardActivity } from "@/hooks/use-board-unread";
 import { useBoardCardsPage, useBoardGroup, useBoardGroups, useBoardMutations } from "@/hooks/use-boards";
 import { TeamPermissions, useTeamPermissions } from "@/hooks/use-team-management";
 
@@ -207,6 +208,13 @@ export function BoardGroupPage() {
   }, [seenLabels, rawCards, selectedLabels]);
 
   const hasServerFilters = Boolean(activeSearchQuery || selectedLabels.length > 0 || selectedStatus || includeArchived);
+  const { unreadCardIds, justClaimedIds, markCardSeen } = useBoardCardActivity(
+    activeBoard?.teamId ?? group?.teamId,
+    activeBoard?.id,
+    rawCards,
+    cardIdParam ?? null,
+    { canSeedBaseline: Boolean(cardsQuery.data && !cardsQuery.isLoading && !cardsQuery.isPlaceholderData && !hasServerFilters) },
+  );
   const editingBoardDeleted = Boolean(editingBoardTarget && !boards.some((b) => b.id === editingBoardTarget.id));
   const editingGroupDeleted = Boolean(editingGroupTarget && (!group || group.id !== editingGroupTarget.id));
 
@@ -596,7 +604,14 @@ export function BoardGroupPage() {
                 <BoardColumns
                   cards={rawCards}
                   selectedCardId={cardIdParam ?? null}
-                  onSelectCard={(card) => setSearch({ card: card.id })}
+                  unreadCardIds={unreadCardIds}
+                  justClaimedIds={justClaimedIds}
+                  onSelectCard={(card) => {
+                    if ((card.latestEventSequence ?? 0) > 0) {
+                      markCardSeen(card.id, card.latestEventSequence!);
+                    }
+                    setSearch({ card: card.id });
+                  }}
                 />
               </>
             )}
@@ -608,6 +623,7 @@ export function BoardGroupPage() {
         <CardDetailDrawer
           key={cardIdParam}
           cardId={cardIdParam}
+          onSeenSequence={markCardSeen}
           onClose={() => setSearch({ card: undefined })}
         />
       )}

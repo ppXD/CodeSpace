@@ -182,3 +182,14 @@ public sealed record DeliverBoardCardLeaseCommand : ICommand<DeliverBoardCardLea
     public required string Summary { get; init; }
     public string? PrUrl { get; init; }
 }
+
+public sealed record ReportBoardCardProgressCommand : ICommand<ReportBoardCardProgressResult>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid LeaseId { get; init; }
+    public required string LeaseToken { get; init; }
+    public required string MessageMd { get; init; }
+    public string? Phase { get; init; }
+    public int? Percent { get; init; }
+    public int? ExtendTtlSeconds { get; init; }
+}

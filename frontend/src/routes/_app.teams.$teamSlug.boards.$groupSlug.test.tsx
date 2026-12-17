@@ -70,6 +70,10 @@ vi.mock("@/components/dialog", () => ({
   useConfirm: () => vi.fn().mockResolvedValue(false),
 }));
 
+vi.mock("@/api/board-stream", () => ({
+  streamBoardCardEvents: vi.fn(() => Promise.resolve()),
+}));
+
 vi.mock("@/hooks/use-boards", () => ({
   useBoardGroups: () => allGroupsQueryState,
   useBoardGroup: () => groupQueryState,

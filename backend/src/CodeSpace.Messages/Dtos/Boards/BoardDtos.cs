@@ -80,6 +80,8 @@ public sealed record BoardCardDto
     public string? AssigneeUserName { get; init; }
     public Guid? ActiveLeaseId { get; init; }
     public BoardCardLeaseDto? ActiveLease { get; init; }
+    public string? LastAgentName { get; init; }
+    public long LatestEventSequence { get; init; }
     public DateTimeOffset? DeliveredAt { get; init; }
     public DateTimeOffset? CompletedAt { get; init; }
     public DateTimeOffset? ArchivedAt { get; init; }
@@ -144,4 +146,10 @@ public sealed record DeliverBoardCardLeaseResult
     public required BoardCardDto Card { get; init; }
     public required BoardCardLeaseDto Lease { get; init; }
     public required bool CompletedImmediately { get; init; }
+}
+
+public sealed record ReportBoardCardProgressResult
+{
+    public required BoardCardEventDto Event { get; init; }
+    public required BoardCardLeaseDto Lease { get; init; }
 }

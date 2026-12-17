@@ -158,3 +158,20 @@ public sealed class DeliverBoardCardLeaseCommandHandler : IRequestHandler<Delive
             PrUrl = request.PrUrl,
         }, ct);
 }
+
+public sealed class ReportBoardCardProgressCommandHandler : IRequestHandler<ReportBoardCardProgressCommand, ReportBoardCardProgressResult>
+{
+    private readonly IBoardDispatchService _dispatch;
+    private readonly ICurrentTeam _team;
+    private readonly ICurrentUser _user;
+    public ReportBoardCardProgressCommandHandler(IBoardDispatchService dispatch, ICurrentTeam team, ICurrentUser user) { _dispatch = dispatch; _team = team; _user = user; }
+    public Task<ReportBoardCardProgressResult> Handle(ReportBoardCardProgressCommand request, CancellationToken ct) =>
+        _dispatch.ReportProgressAsync(_team.Id!.Value, _user.Id!.Value, request.LeaseId, new ReportBoardCardProgressInput
+        {
+            LeaseToken = request.LeaseToken,
+            MessageMd = request.MessageMd,
+            Phase = request.Phase,
+            Percent = request.Percent,
+            ExtendTtlSeconds = request.ExtendTtlSeconds,
+        }, ct);
+}

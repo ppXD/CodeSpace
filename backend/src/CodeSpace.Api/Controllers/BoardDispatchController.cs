@@ -43,4 +43,11 @@ public class BoardDispatchController : ControllerBase
         var result = await _mediator.Send(command with { LeaseId = leaseId }, cancellationToken).ConfigureAwait(false);
         return Ok(result);
     }
+
+    [HttpPost("leases/{leaseId:guid}/progress")]
+    public async Task<IActionResult> ReportProgress([FromRoute] Guid leaseId, [FromBody] ReportBoardCardProgressCommand command, CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(command with { LeaseId = leaseId }, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
 }
