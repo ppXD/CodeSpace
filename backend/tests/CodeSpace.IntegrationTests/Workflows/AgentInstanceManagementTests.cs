@@ -150,6 +150,9 @@ public sealed partial class AgentInstanceManagementTests(PostgresFixture fixture
             device, new(executionRequestId, claimRequestId, AgentClaimModes.Auto), default);
         var lease = claimed.Lease.ShouldNotBeNull();
 
+        (await Should.ThrowAsync<AgentInstanceException>(() => t.Send(
+            new ForceReleaseAgentRunCommand(binding.InstanceId, lease.AgentRunId, "other member"), t.Member)))
+            .Kind.ShouldBe(FailureKind.Forbidden);
         var request = new RequestAgentRunCancelCommand(binding.InstanceId, lease.AgentRunId);
         (await Should.ThrowAsync<AgentInstanceException>(() => t.Send(request, t.Admin))).Kind
             .ShouldBe(FailureKind.Forbidden);
@@ -160,6 +163,32 @@ public sealed partial class AgentInstanceManagementTests(PostgresFixture fixture
         accepted.AgentRunId.ShouldBe(lease.AgentRunId);
         accepted.Action.ShouldBe("cancel");
         (await t.Send(request, deviceUser)).DispatchState.ShouldBe(accepted.DispatchState);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Force_release_requires_owner_or_global_admin_and_matching_team_and_device(bool asAdmin)
+    {
+        var team = await DeviceTeam.Create(fixture);
+        var foreign = await DeviceTeam.Create(fixture);
+        var device = await team.Send(team.Binding());
+        var other = await team.Send(team.Binding("other"));
+        var run = await team.SeedHistoryRunAsync(device.InstanceId, status: AgentRunStatus.Running,
+            dispatchState: AgentDispatchStates.Uncertain);
+        var command = new ForceReleaseAgentRunCommand(device.InstanceId, run.AgentRunId, "offline");
+        using var admin = fixture.BeginScopeAs(team.Admin, team.Id, CodeSpace.Messages.Constants.Roles.Admin);
+        using var outside = fixture.BeginScopeAs(team.Admin, foreign.Id, CodeSpace.Messages.Constants.Roles.Admin);
+        (await Should.ThrowAsync<AgentInstanceException>(() => outside.Resolve<IMediator>().Send(command)))
+            .Kind.ShouldBe(FailureKind.NotFound);
+        (await Should.ThrowAsync<AgentInstanceException>(() => admin.Resolve<IMediator>().Send(command with { Id = other.InstanceId })))
+            .Kind.ShouldBe(FailureKind.NotFound);
+        (await Should.ThrowAsync<AgentInstanceException>(() => team.Send(command, team.Admin)))
+            .Kind.ShouldBe(FailureKind.Forbidden);
+
+        var result = asAdmin ? await admin.Resolve<IMediator>().Send(command) : await team.Send(command);
+        result.DispatchState.ShouldBe(AgentDispatchStates.Settled);
+        result.Action.ShouldBe("force-release");
     }
 
     [Fact]

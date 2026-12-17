@@ -114,12 +114,20 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             return new("Conflict");
         }
 
-        if (card.CurrentExecutionRequestId != null) return new("AlreadyDispatched");
+        var previous = card.CurrentExecutionRequestId is { } previousId
+            ? await LockAssignmentAsync(command.TeamId, previousId, cancellationToken)
+            : null;
+        var now = await NowAsync(cancellationToken);
+        if (card.CurrentExecutionRequestId != null
+            && (previous == null || previous.CardId != card.Id || previous.BoardId != card.BoardId
+                || previous.AssignmentRevision != card.AssignmentRevision || previous.ClosedAt != null
+                || previous.CurrentAgentRunId != null || card.CurrentAgentRunId != null
+                || previous.DispatchDeadlineAt > now || card.DispatchDeadlineAt != previous.DispatchDeadlineAt))
+            return new("AlreadyDispatched");
         if (card.Status != PendingDispatchStatus) return new("Conflict");
         if (card.ActiveLeaseId != null) return new("Busy");
 
         // 只有新派工才生成截止时间，重试不延长首次派工的有效期。
-        var now = await NowAsync(cancellationToken);
         var deadline = requestedDeadline ?? now.Add(DefaultDispatchWindow);
         if (deadline <= now) return new("Stale");
         if (card.AssignmentRevision == long.MaxValue) return new("Invalid");
@@ -151,6 +159,16 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                 if (savepoint != null)
                     await ambient!.RollbackToSavepointAsync(savepoint, cancellationToken);
                 return new("Conflict");
+            }
+
+            if (previous != null)
+            {
+                // 与新版本共用保存点：新派工失败时不能单独关闭旧请求。
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE agent_dispatch_board_assignment
+                    SET closed_at = {now}, close_reason = 'Expired', updated_at = {now}
+                    WHERE team_id = {command.TeamId} AND execution_request_id = {previous.ExecutionRequestId}
+                    """, cancellationToken);
             }
 
             await db.Database.ExecuteSqlInterpolatedAsync($"""
@@ -255,9 +273,6 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         if (snapshot.CurrentAgentRunId == command.AgentRunId) return new((string?)null, Map(snapshot));
         if (snapshot.CurrentAgentRunId != null) return new("AlreadyClaimed");
 
-        var now = await NowAsync(cancellationToken);
-        if (snapshot.DispatchDeadlineAt <= now) return new("Stale");
-
         var card = await LockCardAsync(command.TeamId, snapshot.CardId, cancellationToken);
         if (card == null || !card.BoardLive || card.DeletedDate != null || card.ArchivedAt != null)
             return new("Stale");
@@ -268,17 +283,15 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         if (card.CurrentAgentRunId != null || card.ActiveLeaseId != null) return new("AlreadyClaimed");
         if (card.Status != PendingDispatchStatus) return new("Stale");
 
-        var assignment = await db.AgentDispatchBoardAssignment.FromSql($"""
-            SELECT * FROM agent_dispatch_board_assignment
-            WHERE team_id = {command.TeamId} AND execution_request_id = {command.ExecutionRequestId}
-            FOR UPDATE
-            """).AsNoTracking().SingleOrDefaultAsync(cancellationToken);
+        var assignment = await LockAssignmentAsync(command.TeamId, command.ExecutionRequestId, cancellationToken);
         if (assignment == null || assignment.ClosedAt != null
             || assignment.AssignmentRevision != command.AssignmentRevision
             || assignment.BoardId != snapshot.BoardId)
             return new("Stale");
         if (assignment.CurrentAgentRunId == command.AgentRunId) return new((string?)null, Map(assignment));
         if (assignment.CurrentAgentRunId != null) return new("AlreadyClaimed");
+        var now = await NowAsync(cancellationToken);
+        if (assignment.DispatchDeadlineAt <= now) return new("Stale");
 
         var updated = await db.Database.ExecuteSqlInterpolatedAsync($"""
             UPDATE board_card
@@ -324,11 +337,7 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         if (card == null || card.CurrentExecutionRequestId != command.ExecutionRequestId) return new("Stale");
         if (command.ReturnToPending && card.ActiveLeaseId != null) return new("Conflict");
 
-        var assignment = await db.AgentDispatchBoardAssignment.FromSql($"""
-            SELECT * FROM agent_dispatch_board_assignment
-            WHERE team_id = {command.TeamId} AND execution_request_id = {command.ExecutionRequestId}
-            FOR UPDATE
-            """).AsNoTracking().SingleOrDefaultAsync(cancellationToken);
+        var assignment = await LockAssignmentAsync(command.TeamId, command.ExecutionRequestId, cancellationToken);
         if (assignment == null) return new("Stale");
         if (assignment.ClosedAt != null) return new((string?)null, Map(assignment));
         if (assignment.CardId != card.Id || assignment.BoardId != card.BoardId) return new("Stale");
@@ -431,11 +440,7 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             || card.CurrentAgentRunId != null || card.ActiveLeaseId != null)
             return new(null, "Stale");
 
-        var assignment = await db.AgentDispatchBoardAssignment.FromSql($"""
-            SELECT * FROM agent_dispatch_board_assignment
-            WHERE team_id = {instance.TeamId} AND execution_request_id = {query.ExecutionRequestId}
-            FOR UPDATE
-            """).AsNoTracking().SingleOrDefaultAsync(cancellationToken);
+        var assignment = await LockAssignmentAsync(instance.TeamId, query.ExecutionRequestId, cancellationToken);
         if (assignment == null || assignment.ClosedAt != null || assignment.CurrentAgentRunId != null
             || assignment.AssignmentRevision != card.AssignmentRevision
             || assignment.BoardId != card.BoardId || assignment.CardId != card.Id)
@@ -618,6 +623,13 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             SELECT to_regclass('board_card') IS NOT NULL
                AND to_regclass('agent_dispatch_board_assignment') IS NOT NULL AS "Value"
             """).SingleAsync(cancellationToken);
+
+    private Task<AgentDispatchBoardAssignment?> LockAssignmentAsync(Guid teamId, Guid requestId, CancellationToken ct) =>
+        db.AgentDispatchBoardAssignment.FromSql($"""
+            SELECT * FROM agent_dispatch_board_assignment
+            WHERE team_id = {teamId} AND execution_request_id = {requestId}
+            FOR UPDATE
+            """).AsNoTracking().SingleOrDefaultAsync(ct);
 
     private async Task<CardDispatchRow?> LockCardAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken)
     {

@@ -95,6 +95,11 @@ public sealed class AgentInstanceTrialStore(CodeSpaceDbContext db, TimeProvider 
         if (reserved.Error != null)
             throw AgentInstanceException.Conflict("执行请求号已被其他任务占用，请刷新后重试。");
 
+        // 待领取行可能已清理或因推送失败被删除，只有请求登记时间不会随重试变化。
+        var expiresAt = reserved.CreatedAt.AddMinutes(5);
+        if (expiresAt <= now)
+            throw AgentInstanceException.Conflict("试运行请求已过期，请使用新的请求号。");
+
         var trial = new AgentInstanceTrial
         {
             ExecutionRequestId = executionId,
@@ -102,8 +107,8 @@ public sealed class AgentInstanceTrialStore(CodeSpaceDbContext db, TimeProvider 
             AgentInstanceId = instance.Id,
             Prompt = prompt,
             RequestFingerprint = requestFingerprint,
-            CreatedAt = now,
-            ExpiresAt = now.AddMinutes(5)
+            CreatedAt = reserved.CreatedAt,
+            ExpiresAt = expiresAt
         };
         db.AgentInstanceTrial.Add(trial);
         return new(executionId, trial.ExpiresAt);

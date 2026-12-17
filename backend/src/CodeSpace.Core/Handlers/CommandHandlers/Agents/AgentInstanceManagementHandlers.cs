@@ -153,7 +153,8 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
 
     public async Task<AgentDispatchControlResult> Handle(ForceReleaseAgentRunCommand r, CancellationToken ct)
     {
-        var item = await access.RequireOwnedAsync(r.Id, ct);
+        await access.RequireWriterAsync(ct);
+        var item = await AgentInstanceAccess.LockAsync(db, access.TeamId, r.Id, ct) ?? throw AgentInstanceException.Missing();
         await RequireDispatchAsync(item, r.AgentRunId, ct);
         var result = await dispatches.ForceReleaseAsync(item.TeamId, r.AgentRunId, r.Reason, ct);
         if (result.Error != null) throw ControlFailure(result.Error);

@@ -53,7 +53,8 @@ public sealed partial class AgentDispatchService
             if (!locked.Valid(instance, command) || locked.Dispatch.DispatchState is not (States.Leased or States.StartGranted or States.Started))
                 return Task.FromResult(new RenewLeaseResult("Stale"));
             locked.Dispatch.LeaseExpiresAt = locked.Now + AgentRunLiveness.LeaseDuration;
-            return Task.FromResult(new RenewLeaseResult(null, locked.Dispatch.LeaseExpiresAt));
+            return Task.FromResult(new RenewLeaseResult(null, locked.Dispatch.LeaseExpiresAt,
+                locked.Dispatch.CancelRequestedAt != null));
         }, cancellationToken);
 
     private static readonly string[] TerminalEventKinds =

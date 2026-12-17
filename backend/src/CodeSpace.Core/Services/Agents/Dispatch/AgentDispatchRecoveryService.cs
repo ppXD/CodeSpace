@@ -4,6 +4,7 @@ using CodeSpace.Core.Services.Identity;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Enums;
+using Microsoft.EntityFrameworkCore;
 using States = CodeSpace.Messages.Agents.AgentDispatchStates;
 using Events = CodeSpace.Messages.Agents.AgentDispatchEventKinds;
 
@@ -76,9 +77,15 @@ public sealed partial class AgentDispatchService
 
     public Task<ForceReleaseResult> ForceReleaseAsync(Guid teamId, Guid agentRunId, string reason, CancellationToken cancellationToken)
     {
-        if (!owner.Resolve<ICurrentUser>().HasRole(Roles.Admin)) return Task.FromResult(new ForceReleaseResult("Forbidden"));
+        var user = owner.Resolve<ICurrentUser>();
+        if (owner.Resolve<ICurrentTeam>().Id != teamId || user.Id is not { } userId)
+            return Task.FromResult(new ForceReleaseResult("Forbidden"));
         return WithLockAsync(teamId, agentRunId, new ForceReleaseResult("NotFound"), async locked =>
         {
+            if (!user.HasRole(Roles.Admin) && !await locked.Db.AgentInstance.AnyAsync(instance =>
+                instance.TeamId == teamId && instance.Id == locked.Dispatch.AgentInstanceId
+                && instance.OwnerUserId == userId, cancellationToken))
+                return new("Forbidden");
             if (locked.Dispatch.DispatchState != States.Uncertain || string.IsNullOrWhiteSpace(reason)) return new("Conflict");
             locked.Dispatch.LeaseId = null;
             locked.Dispatch.LeaseExpiresAt = null;

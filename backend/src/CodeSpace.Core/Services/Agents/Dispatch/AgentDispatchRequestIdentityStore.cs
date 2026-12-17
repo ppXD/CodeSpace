@@ -6,7 +6,7 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CodeSpace.Core.Services.Agents.Dispatch;
 
-public sealed record DispatchRequestReservation(string? Error = null);
+public sealed record DispatchRequestReservation(string? Error = null, DateTimeOffset CreatedAt = default);
 
 /// <summary>
 /// 全局执行请求号的唯一登记入口。Trial 和看板请求共用同一主键，重试只能命中同一来源。
@@ -44,7 +44,7 @@ public sealed class AgentDispatchRequestIdentityStore(CodeSpaceDbContext db, Tim
             && requestFingerprint is { Length: > 0 } candidate
             && !stored.AsSpan().SequenceEqual(candidate))
             return new("Conflict");
-        return new();
+        return new(CreatedAt: existing.CreatedAt);
     }
 
     public Task<AgentDispatchRequest?> GetAsync(Guid executionRequestId, CancellationToken cancellationToken) =>

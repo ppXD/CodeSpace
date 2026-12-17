@@ -362,6 +362,19 @@ public sealed class AgentInstanceWsMiddleware
                     closeStatus = WebSocketCloseStatus.PolicyViolation;
                     return;
                 }
+                if (frame.Type == "Heartbeat")
+                {
+                    var notice = frame.Payload.Deserialize<HeartbeatNotice>(WsEnvelope.JsonOptions) ?? throw new JsonException();
+                    var (heartbeatAck, cancelRunId) = await HeartbeatAsync(services, verified, notice, stopped);
+                    if (notice is (null, null, null))
+                        await ScanPendingBoardTasksAsync(services, verified, stopped);
+                    else if (notice is (Guid, Guid, long))
+                        ResetPushWindow();
+                    await SendAsync(WsEnvelope.Create("HeartbeatAck", frame.RequestId, heartbeatAck), stopped);
+                    if (cancelRunId is { } runId)
+                        await SendAsync(WsEnvelope.Create("CancelRequested", Guid.NewGuid().ToString(), new CancelRequestedNotice(runId)), stopped);
+                    continue;
+                }
                 var response = await DispatchAsync(services, verified, frame, stopped);
                 if (frame.Type == "Claim" && response.Payload.ValueKind == JsonValueKind.Object
                     && response.Payload.TryGetProperty("lease", out var lease) && lease.ValueKind == JsonValueKind.Object)
@@ -376,20 +389,6 @@ public sealed class AgentInstanceWsMiddleware
                 else if ((frame.Type is "RunCompleted" or "ReleaseBeforeStart") && SuccessfulAck(response))
                 {
                     ResetPushWindow();
-                }
-                else if (frame.Type == "Heartbeat")
-                {
-                    HeartbeatNotice? notice = null;
-                    try { notice = frame.Payload.Deserialize<HeartbeatNotice>(WsEnvelope.JsonOptions); }
-                    catch (JsonException) { }
-                    if (notice is (null, null, null))
-                    {
-                        await ScanPendingBoardTasksAsync(services, verified, stopped);
-                    }
-                    else if (notice is { AgentRunId: not null, LeaseId: not null, LeaseGeneration: not null })
-                    {
-                        ResetPushWindow();
-                    }
                 }
                 await SendAsync(response, stopped);
             }
@@ -421,22 +420,22 @@ public sealed class AgentInstanceWsMiddleware
             "RunProgress" => await service.ReportProgressAsync(instance, Read<ReportProgressCommand>(), cancellationToken),
             "RunCompleted" => await service.CompleteAsync(instance, Read<CompleteRunCommand>(), cancellationToken),
             "Reconcile" => await service.ReconcileReconnectAsync(instance, Read<ReconcileReconnectCommand>(), cancellationToken),
-            "Heartbeat" => await HeartbeatAsync(services, service, instance, Read<HeartbeatNotice>(), cancellationToken),
             _ => throw new JsonException()
         };
         var responseType = frame.Type == "GrantStart" && result is GrantStartResult { Error: null } ? "StartGranted" : frame.Type + "Ack";
         return WsEnvelope.Create(responseType, frame.RequestId, result);
     }
 
-    private static async Task<HeartbeatAck> HeartbeatAsync(IServiceProvider services, IAgentDispatchService service,
+    private static async Task<(HeartbeatAck Ack, Guid? CancelRunId)> HeartbeatAsync(IServiceProvider services,
         AuthenticatedAgentInstance instance, HeartbeatNotice heartbeat, CancellationToken cancellationToken)
     {
         var now = DateTimeOffset.UtcNow;
         var recorder = services.GetRequiredService<IAgentInstancePresenceRecorder>();
         await recorder.RecordHeartbeatAsync(new(instance.TeamId, instance.AgentInstanceId, now), cancellationToken);
-        if (heartbeat is (null, null, null)) return new(null, now, null);
-        if (heartbeat is not (Guid runId, Guid leaseId, long generation)) return new("Invalid", now, null);
+        if (heartbeat is (null, null, null)) return (new(null, now, null), null);
+        if (heartbeat is not (Guid runId, Guid leaseId, long generation)) return (new("Invalid", now, null), null);
+        var service = services.GetRequiredService<IAgentDispatchService>();
         var renewed = await service.RenewLeaseAsync(instance, new(runId, leaseId, generation), cancellationToken);
-        return new(renewed.Error, now, renewed.LeaseExpiresAt);
+        return (new(renewed.Error, now, renewed.LeaseExpiresAt), renewed.CancelRequested ? runId : null);
     }
 }

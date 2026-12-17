@@ -963,6 +963,41 @@ public sealed class AgentInstanceBoardDispatchFlowTests : IClassFixture<Postgres
             .ShouldBe(1);
     }
 
+    [Fact]
+    public async Task Valid_heartbeat_recovers_cancellation_from_another_api_without_reconnect()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var ct = timeout.Token;
+        var team = await DeviceTeam.Create(_fixture);
+        var binding = await team.Send(team.Binding() with { AutoAcceptEnabled = true });
+        using var root = _fixture.BeginScope();
+        var registryB = root.Resolve<IAgentInstanceConnectionRegistry>();
+        AgentInstanceTrialResult trial;
+        using (registryB.Register(binding.InstanceId, (_, _) => Task.CompletedTask, () => { }))
+            trial = await team.Send(new SubmitAgentInstanceTrialCommand(binding.InstanceId, "cancel"));
+
+        await using var hostA = await StartBindingHostAsync(root, new AgentInstanceConnectionRegistry(), ct);
+        await using var client = await WsTestClient.ConnectAsync(WsUri(hostA), binding.RawToken!, ct);
+        await ReceiveWorkAvailableAsync(client, trial.ExecutionRequestId, ct);
+        var lease = LeaseFrom(await ClaimAsync(client, trial.ExecutionRequestId, AgentClaimModes.Auto, Guid.NewGuid(), ct));
+        await GrantStartAsync(client, lease, ct);
+        await MarkStartedAsync(client, lease, "cancel-session", ct);
+        await team.Send(new RequestAgentRunCancelCommand(binding.InstanceId, lease.AgentRunId));
+
+        var heartbeat = new HeartbeatNotice(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration);
+        var stale = await client.ExchangeAsync("Heartbeat", heartbeat with { LeaseId = Guid.NewGuid() }, ct);
+        stale.Payload.GetProperty("error").GetString().ShouldBe("Stale");
+        var requestId = await client.SendFrameAsync("Heartbeat", heartbeat, ct);
+        var ack = await client.ReceiveNextAsync(ct);
+        ack.RequestId.ShouldBe(requestId, "失效租约不能触发取消补推");
+        ack.Type.ShouldBe("HeartbeatAck");
+        ack.Payload.GetProperty("error").GetString().ShouldBeNull();
+        using var wait = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var notice = await client.ReceiveNextAsync(wait.Token);
+        notice.Type.ShouldBe("CancelRequested");
+        notice.Payload.GetProperty("agentRunId").GetGuid().ShouldBe(lease.AgentRunId);
+    }
+
     [SkippableFact]
     public async Task Uncertain_run_reconciles_generation_and_force_release_fences_old_completion()
     {
@@ -1054,9 +1089,9 @@ public sealed class AgentInstanceBoardDispatchFlowTests : IClassFixture<Postgres
 
         using (var adminScope = _fixture.BeginScopeAs(team.Admin, team.Id, Roles.Admin))
         {
-            var force = await adminScope.Resolve<IAgentDispatchService>()
-                .ForceReleaseAsync(team.Id, lease2.AgentRunId, "operator release", ct);
-            force.Error.ShouldBeNull();
+            var force = await adminScope.Resolve<IMediator>().Send(
+                new ForceReleaseAgentRunCommand(device.InstanceId, lease2.AgentRunId, "operator release"), ct);
+            force.DispatchState.ShouldBe(AgentDispatchStates.Settled);
         }
         await DeliverOutboxAsync(ct);
 
@@ -1292,6 +1327,95 @@ public sealed class AgentInstanceBoardDispatchFlowTests : IClassFixture<Postgres
             claim.Task.ShouldNotBeNull();
             claim.Task!.Goal.ShouldBe("trial prompt");
         }
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Expired_unclaimed_dispatch_can_be_replaced_even_when_a_claim_was_waiting(bool concurrentClaim)
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var ct = timeout.Token;
+        await EnsureBoardSchemaAsync(ct);
+        var team = await BoardTeam.CreateAsync(_fixture);
+        var device = await RegisterDeviceAsync(team, "offline", autoAccept: true);
+        var instance = await VerifyDeviceAsync(device.RawToken!, ct);
+        var board = await CreateBoardAsync(team, "Offline", "ExternalConfirm", ct);
+        var card = await CreateCardAsync(team, board, 1, "Card", "Goal", "[]", null,
+            "ExternalConfirm", DateTimeOffset.UtcNow, ct);
+        var first = await DispatchRequiredAsync(team, card, AgentDispatchTargetModes.Member, team.Owner, null, ct,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(2));
+        (await DispatchCardAsync(team, card, AgentDispatchTargetModes.Member, team.Owner, null, ct))
+            .Error.ShouldBe("AlreadyDispatched");
+        using var scope = _fixture.BeginScope();
+        await using var connection = await OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        await ExecuteAsync(connection, transaction, "SELECT id FROM board_card WHERE id = @id FOR UPDATE", ct, ("id", card));
+        var claim = concurrentClaim ? scope.Resolve<IAgentDispatchService>().ClaimAsync(instance,
+            new(first.ExecutionRequestId, Guid.NewGuid(), AgentClaimModes.Auto), ct) : null;
+        await WaitPastDeadlineAsync(connection, transaction, first.DispatchDeadlineAt, concurrentClaim, ct);
+        var next = DispatchCardAsync(team, card, AgentDispatchTargetModes.Member, team.Owner, null, ct);
+        await transaction.CommitAsync(ct);
+        if (claim != null) (await claim).Error.ShouldBe("Stale");
+        var replacement = await next;
+        replacement.Error.ShouldBeNull();
+        var current = replacement.Dispatch.ShouldNotBeNull();
+        current.AssignmentRevision.ShouldBe(first.AssignmentRevision + 1);
+        (await ReadCardStateAsync(card, ct)).CurrentExecutionRequestId.ShouldBe(current.ExecutionRequestId);
+        var old = (await ReadAssignmentAsync(first.ExecutionRequestId, ct)).ShouldNotBeNull();
+        old.ClosedAt.ShouldNotBeNull();
+        old.CloseReason.ShouldBe("Expired");
+        old.CurrentAgentRunId.ShouldBeNull();
+        (await CountRunsForCardAsync(card, ct)).ShouldBe(0);
+    }
+
+    [SkippableFact]
+    public async Task Builtin_submit_waiting_for_card_lock_rechecks_deadline_before_binding()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var ct = timeout.Token;
+        await EnsureBoardSchemaAsync(ct);
+        var team = await BoardTeam.CreateAsync(_fixture);
+        var board = await CreateBoardAsync(team, "Expiry", "ExternalConfirm", ct);
+        var card = await CreateCardAsync(team, board, 1, "Card", "Goal", "[]", null,
+            "ExternalConfirm", DateTimeOffset.UtcNow, ct);
+        using var scope = _fixture.BeginScopeAs(team.Owner, team.Id);
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var jobs = scope.Resolve<InMemoryBackgroundJobClient>();
+        jobs.Reset();
+        using var manual = jobs.ManualExecution();
+        var dispatch = await DispatchRequiredAsync(team, card, AgentDispatchTargetModes.Builtin, null, null, ct,
+            deadline: DateTimeOffset.UtcNow.AddSeconds(2));
+        var assignment = new DispatchAssignment(AgentDispatchSourceKinds.BoardCard, card, board,
+            dispatch.AssignmentRevision, new AgentTask { Goal = "Builtin", Harness = "codex-cli" }, dispatch.DispatchDeadlineAt);
+        await using var connection = await OpenConnectionAsync();
+        await using var transaction = await connection.BeginTransactionAsync(ct);
+        await ExecuteAsync(connection, transaction, "SELECT id FROM board_card WHERE id = @id FOR UPDATE", ct, ("id", card));
+        var submit = scope.Resolve<IAgentDispatchService>().SubmitBuiltInDispatchAsync(
+            new(team.Id, dispatch.ExecutionRequestId, assignment), ct);
+        await WaitPastDeadlineAsync(connection, transaction, dispatch.DispatchDeadlineAt, true, ct);
+        await transaction.CommitAsync(ct);
+        (await submit).Error.ShouldBe("Stale");
+        (await db.AgentRun.AnyAsync(row => row.TeamId == team.Id, ct)).ShouldBeFalse();
+        (await CountRunsForCardAsync(card, ct)).ShouldBe(0);
+        (await ReadCardStateAsync(card, ct)).CurrentAgentRunId.ShouldBeNull();
+        jobs.Calls.ShouldBeEmpty();
+    }
+
+    private static async Task WaitPastDeadlineAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        DateTimeOffset deadline, bool expectWaiter, CancellationToken ct)
+    {
+        if (expectWaiter)
+        {
+            while (!await ReadScalarAsync<bool>(connection, transaction,
+                "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))", ct))
+            {
+                DateTimeOffset.UtcNow.ShouldBeLessThan(deadline, "截止前应有另一事务等待卡片行锁");
+                await Task.Delay(20, ct);
+            }
+        }
+        await ExecuteAsync(connection, transaction,
+            "SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM @deadline - clock_timestamp())))", ct, ("deadline", deadline));
     }
 
     [SkippableFact]
@@ -1621,26 +1745,20 @@ public sealed class AgentInstanceBoardDispatchFlowTests : IClassFixture<Postgres
                 throw new InvalidOperationException("Skip.If 未终止测试。");
             }
 
-            foreach (var script in scripts.OrderBy(item => item.Name, StringComparer.Ordinal))
-                await ExecuteAsync(
-                    connection,
-                    transaction,
-                    await File.ReadAllTextAsync(script.Path, cancellationToken),
-                    cancellationToken);
+            // 夹具已通过生产 DbUp 执行 0266；后装看板时不能手工调用安装函数。
+            var upgrade = DbUp.DeployChanges.To.PostgresqlDatabase(_fixture.ConnectionString)
+                .WithScripts(scripts.Select(script => new DbUp.Engine.SqlScript(script.Name, File.ReadAllText(script.Path))))
+                .WithVariablesDisabled().WithTransaction().Build().PerformUpgrade();
+            upgrade.Successful.ShouldBeTrue(upgrade.Error?.ToString());
+            new DbUpRunner(_fixture.ConnectionString).Run();
         }
 
-        var installerPresent = await ReadScalarAsync<bool>(
-            connection,
-            transaction,
-            "SELECT to_regprocedure('wp5_install_board_dispatch()') IS NOT NULL",
-            cancellationToken);
-        installerPresent.ShouldBeTrue(
-            "B 侧必须已创建 wp5_install_board_dispatch() 安装例程。");
-        await ExecuteAsync(
-            connection,
-            transaction,
-            "SELECT wp5_install_board_dispatch()",
-            cancellationToken);
+        (await ReadScalarAsync<bool>(connection, transaction, """
+            SELECT EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'board_card'::regclass
+                           AND attname = 'dispatch_managed' AND NOT attisdropped)
+               AND (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'board_card'::regclass
+                    AND tgname IN ('trg_board_card_dispatch_guard', 'trg_board_card_dispatch_sync')) = 2
+            """, cancellationToken)).ShouldBeTrue("看板迁移后必须自动补装派工列和两个触发器");
         await transaction.CommitAsync(cancellationToken);
     }
 
