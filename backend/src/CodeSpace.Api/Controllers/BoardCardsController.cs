@@ -1,9 +1,10 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using CodeSpace.Messages.Queries.Boards;
 using MediatR;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Options;
 
 namespace CodeSpace.Api.Controllers;
 
@@ -16,19 +17,11 @@ namespace CodeSpace.Api.Controllers;
 [Route("api/board-cards")]
 public class BoardCardsController : ControllerBase
 {
-    private readonly IMediator _mediator;
-    private readonly JsonSerializerOptions _jsonOptions;
-    private readonly ILogger<BoardCardsController> _logger;
+    private static readonly JsonSerializerOptions SseJson = CreateSseJsonOptions();
 
-    public BoardCardsController(
-        IMediator mediator,
-        IOptions<JsonOptions> jsonOptions,
-        ILogger<BoardCardsController> logger)
-    {
-        _mediator = mediator;
-        _jsonOptions = jsonOptions.Value.JsonSerializerOptions;
-        _logger = logger;
-    }
+    private readonly IMediator _mediator;
+
+    public BoardCardsController(IMediator mediator) { _mediator = mediator; }
 
     [HttpGet("{cardId:guid}")]
     public async Task<IActionResult> GetDetail([FromRoute] Guid cardId, CancellationToken cancellationToken)
@@ -72,7 +65,7 @@ public class BoardCardsController : ControllerBase
                 }
                 else
                 {
-                    var data = JsonSerializer.Serialize(ev, _jsonOptions);
+                    var data = JsonSerializer.Serialize(ev, SseJson);
                     await Response.WriteAsync($"id: {ev.Sequence}\nevent: {ev.EventType}\ndata: {data}\n\n", cancellationToken).ConfigureAwait(false);
                 }
                 await Response.Body.FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -87,7 +80,10 @@ public class BoardCardsController : ControllerBase
             // Never let a mid-stream I/O or transient DB error escape to GlobalExceptionFilter after
             // SSE headers have already been flushed; log and close so the client can reconnect cleanly.
             if (!cancellationToken.IsCancellationRequested)
-                _logger.LogWarning(ex, "Board card SSE stream terminated mid-stream for card {CardId}", cardId);
+            {
+                HttpContext.RequestServices?.GetService<ILogger<BoardCardsController>>()
+                    ?.LogWarning(ex, "Board card SSE stream terminated mid-stream for card {CardId}", cardId);
+            }
         }
 
         return new EmptyResult();
@@ -95,4 +91,11 @@ public class BoardCardsController : ControllerBase
 
     private static long ParseLastEventId(string? header) =>
         long.TryParse(header, out var parsed) && parsed > 0 ? parsed : 0;
+
+    private static JsonSerializerOptions CreateSseJsonOptions()
+    {
+        var opts = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        opts.Converters.Add(new JsonStringEnumConverter());
+        return opts;
+    }
 }
