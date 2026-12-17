@@ -6,6 +6,16 @@ public static class AgentDispatchSourceKinds
     public const string Trial = nameof(Trial);
 }
 
+public static class AgentDispatchTargetModes
+{
+    public const string Member = nameof(Member);
+    public const string Instance = nameof(Instance);
+    public const string Builtin = nameof(Builtin);
+
+    public static bool IsDefined(string? value) =>
+        value is Member or Instance or Builtin;
+}
+
 public static class AgentDispatchStates
 {
     public const string Queued = nameof(Queued);

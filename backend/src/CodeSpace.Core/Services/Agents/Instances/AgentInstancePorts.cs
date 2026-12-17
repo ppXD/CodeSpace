@@ -1,6 +1,7 @@
 using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Enums;
 using Microsoft.EntityFrameworkCore;
@@ -16,7 +17,8 @@ public sealed class AgentInstancePresencePolicy(IConfiguration configuration) : 
         lastSeenAt == null ? "NeverConnected" : now - lastSeenAt.Value > threshold ? "Offline" : "Online";
 }
 
-public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock, AgentInstanceTrialStore trials)
+public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock, AgentInstanceTrialStore trials,
+    BoardDispatchLifecycleService boardDispatches)
     : IScopedDependency, IAgentInstanceAuthVerifier, IAgentInstanceEligibilityReader, IAgentInstancePresenceRecorder
 {
     private IQueryable<TeamMembership> Writers => db.TeamMembership.Where(m => m.Team.DeletedDate == null
@@ -52,17 +54,23 @@ public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock
     public async Task<AgentInstanceEligibilityResult> CheckAsync(AgentInstanceEligibilityQuery query,
         CancellationToken cancellationToken)
     {
-        if (await trials.LockForClaimAsync(query, cancellationToken) is not { } locked) return new(null, "Ineligible");
-        var (trial, model) = locked;
+        var resolution = await trials.ResolveClaimAsync(query, cancellationToken);
+        if (resolution.Kind == TrialClaimResolutionKind.Rejected)
+            return new(null, resolution.Error ?? "Ineligible");
+        if (resolution.Kind == TrialClaimResolutionKind.Miss)
+            return await boardDispatches.CheckClaimAsync(query, cancellationToken);
+
+        var trial = resolution.Trial!;
+        var instance = resolution.Instance!;
 
         var task = new AgentTask
         {
             Goal = trial.Prompt,
             DisplayTitle = "执行端试运行",
             RepositoryId = null,
-            Harness = query.Instance.Harness,
-            AgentHostType = query.Instance.AgentHostType,
-            Model = model
+            Harness = instance.Harness,
+            AgentHostType = instance.AgentHostType,
+            Model = instance.Model
         };
         return new(new DispatchAssignment(AgentDispatchSourceKinds.Trial, trial.ExecutionRequestId, null, null, task, trial.ExpiresAt));
     }

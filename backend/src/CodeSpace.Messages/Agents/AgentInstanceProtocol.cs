@@ -12,6 +12,14 @@ public sealed record WsEnvelope(string Type, string RequestId, int ProtocolVersi
         Converters = { new JsonStringEnumConverter() }
     };
 
+    // 仅在进程内合并同一看板请求的实时推送、认证重放和心跳补推，不改变 v1 消息。
+    [JsonIgnore]
+    public Guid? BoardNotificationId { get; private init; }
+
+    public static WsEnvelope BoardWorkAvailable(Guid executionRequestId) =>
+        Create("WorkAvailable", Guid.NewGuid().ToString(), new WorkAvailableNotice(executionRequestId))
+            with { BoardNotificationId = executionRequestId };
+
     public static WsEnvelope Create(string type, string requestId, object payload) =>
         new(type, requestId, 1, JsonSerializer.SerializeToElement(payload, JsonOptions));
 }

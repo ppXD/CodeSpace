@@ -16,6 +16,7 @@ namespace CodeSpace.IntegrationTests.Workflows;
 
 internal sealed class DispatchFixture : IAgentInstanceEligibilityReader
 {
+    public required PostgresFixture Fixture { get; init; }
     public required AuthenticatedAgentInstance Instance { get; init; }
     public Guid CardId { get; set; } = Guid.NewGuid();
     public Guid BoardId { get; } = Guid.NewGuid();
@@ -27,7 +28,11 @@ internal sealed class DispatchFixture : IAgentInstanceEligibilityReader
     public static async Task<DispatchFixture> CreateAsync(PostgresFixture fixture)
     {
         var (team, user) = await WorkflowsTestSeed.SeedTeamAsync(fixture);
-        return new DispatchFixture { Instance = await AgentInstanceSeed.ClientAsync(fixture, team, user) };
+        return new DispatchFixture
+        {
+            Fixture = fixture,
+            Instance = await AgentInstanceSeed.ClientAsync(fixture, team, user)
+        };
     }
 
     public Task<AuthenticatedAgentInstance> AnotherClientAsync(PostgresFixture fixture) =>
@@ -36,8 +41,156 @@ internal sealed class DispatchFixture : IAgentInstanceEligibilityReader
     public ILifetimeScope Open(PostgresFixture fixture) => fixture.BeginScope(builder =>
         builder.RegisterInstance(this).As<IAgentInstanceEligibilityReader>());
 
-    public Task<AgentInstanceEligibilityResult> CheckAsync(AgentInstanceEligibilityQuery query, CancellationToken cancellationToken) =>
-        Task.FromResult(new AgentInstanceEligibilityResult(Assignment));
+    public async Task<AgentInstanceEligibilityResult> CheckAsync(AgentInstanceEligibilityQuery query,
+        CancellationToken cancellationToken)
+    {
+        var assignment = Kind == AgentDispatchSourceKinds.BoardCard
+            ? await PrepareBoardDispatchAsync(query.ExecutionRequestId, AgentDispatchTargetModes.Instance, cancellationToken)
+            : Assignment;
+        return new(assignment);
+    }
+
+    public async Task<SubmitBuiltInDispatchCommand> BuiltinCommandAsync(CancellationToken cancellationToken = default)
+    {
+        var executionRequestId = Guid.NewGuid();
+        var assignment = await PrepareBoardDispatchAsync(executionRequestId, AgentDispatchTargetModes.Builtin,
+            cancellationToken);
+        return new(Instance.TeamId, executionRequestId, assignment);
+    }
+
+    private DispatchAssignment BoardAssignment(Guid cardId, long revision, DateTimeOffset deadline) =>
+        new(AgentDispatchSourceKinds.BoardCard, cardId, BoardId, revision,
+            new AgentTask { Goal = "dispatch", Harness = "codex-cli" }, deadline);
+
+    private async Task<DispatchAssignment> PrepareBoardDispatchAsync(Guid executionRequestId, string dispatchMode,
+        CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddHours(1);
+        using var scope = Fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var realBoardTables = await db.Database.SqlQueryRaw<bool>("""
+            SELECT to_regclass('board_group') IS NOT NULL
+               AND to_regclass('board') IS NOT NULL
+               AND to_regclass('board_card') IS NOT NULL
+               AND to_regclass('agent_dispatch_board_assignment') IS NOT NULL AS "Value"
+            """).SingleAsync(cancellationToken);
+        if (!realBoardTables) return BoardAssignment(CardId, 2, deadline);
+
+        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var boardLock = $"wp5-dispatch-board:{BoardId:N}";
+        var cardLock = $"wp5-dispatch-card:{CardId:N}";
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtext({boardLock}))",
+            cancellationToken);
+        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(hashtext({cardLock}))",
+            cancellationToken);
+
+        var boardExists = await db.Database.SqlQuery<bool>($"""
+            SELECT EXISTS (
+                SELECT 1
+                FROM board b
+                JOIN board_group g ON g.id = b.group_id
+                WHERE b.team_id = {Instance.TeamId}
+                  AND b.id = {BoardId}
+                  AND b.deleted_date IS NULL
+                  AND g.deleted_date IS NULL
+            ) AS "Value"
+            """).SingleAsync(cancellationToken);
+        if (!boardExists)
+        {
+            var groupId = Guid.NewGuid();
+            var groupSlug = $"wp5-dispatch-{BoardId:N}";
+            var boardSlug = $"wp5-dispatch-{BoardId:N}";
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO board_group (id, team_id, slug, name, created_by, last_modified_by)
+                VALUES ({groupId}, {Instance.TeamId}, {groupSlug}, 'WP5 dispatch fixture',
+                        {Instance.OwnerUserId}, {Instance.OwnerUserId});
+                INSERT INTO board (id, team_id, group_id, slug, name, created_by, last_modified_by)
+                VALUES ({BoardId}, {Instance.TeamId}, {groupId}, {boardSlug}, 'WP5 dispatch fixture',
+                        {Instance.OwnerUserId}, {Instance.OwnerUserId});
+                """, cancellationToken);
+        }
+
+        var cardState = await db.Database.SqlQuery<string>($"""
+            SELECT jsonb_build_object(
+                'executionRequestId', c.current_execution_request_id,
+                'assignmentRevision', c.assignment_revision,
+                'maxRevision', COALESCE((
+                    SELECT MAX(a.assignment_revision)
+                    FROM agent_dispatch_board_assignment a
+                    WHERE a.team_id = c.team_id AND a.card_id = c.id
+                ), 0)
+            )::text AS "Value"
+            FROM board_card c
+            WHERE c.team_id = {Instance.TeamId} AND c.id = {CardId}
+            """).SingleOrDefaultAsync(cancellationToken);
+        var targetUserId = dispatchMode == AgentDispatchTargetModes.Member ? Instance.OwnerUserId : (Guid?)null;
+        var targetInstanceId = dispatchMode == AgentDispatchTargetModes.Instance
+            ? Instance.AgentInstanceId
+            : (Guid?)null;
+
+        if (cardState != null)
+        {
+            using var document = JsonDocument.Parse(cardState);
+            var root = document.RootElement;
+            var currentRequest = root.GetProperty("executionRequestId").ValueKind == JsonValueKind.Null
+                ? (Guid?)null
+                : root.GetProperty("executionRequestId").GetGuid();
+            var currentRevision = root.GetProperty("assignmentRevision").GetInt64();
+            if (currentRequest == executionRequestId)
+            {
+                await transaction.CommitAsync(cancellationToken);
+                return BoardAssignment(CardId, currentRevision, deadline);
+            }
+
+            var maxRevision = root.GetProperty("maxRevision").GetInt64();
+            var revision = maxRevision > 0 ? maxRevision + 1 : 2;
+            var now = DateTimeOffset.UtcNow;
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE board_card
+                SET status = 'PendingDispatch',
+                    current_execution_request_id = {executionRequestId},
+                    assignment_revision = {revision},
+                    dispatch_mode = {dispatchMode},
+                    target_assignee_user_id = {targetUserId},
+                    target_agent_instance_id = {targetInstanceId},
+                    dispatch_deadline_at = {deadline},
+                    dispatch_commit_sha = NULL,
+                    dispatch_acceptance_criteria = NULL,
+                    current_agent_run_id = NULL,
+                    active_lease_id = NULL,
+                    dispatch_closed_at = NULL,
+                    dispatch_closed_reason = NULL,
+                    archived_at = NULL,
+                    deleted_date = NULL,
+                    last_modified_date = {now},
+                    last_modified_by = {Instance.OwnerUserId}
+                WHERE team_id = {Instance.TeamId} AND id = {CardId}
+                """, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return BoardAssignment(CardId, revision, deadline);
+        }
+
+        const long initialRevision = 2;
+        var cardNumber = await db.Database.SqlQuery<int>($"""
+            SELECT (COALESCE(MAX(card_number), 0) + 1)::int AS "Value"
+            FROM board_card
+            WHERE team_id = {Instance.TeamId} AND board_id = {BoardId}
+            """).SingleAsync(cancellationToken);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO board_card (
+                id, team_id, board_id, card_number, title, description_md, status, completion_policy,
+                labels_jsonb, repository_id, active_lease_id, current_execution_request_id,
+                assignment_revision, dispatch_mode, target_assignee_user_id, target_agent_instance_id,
+                dispatch_deadline_at, current_agent_run_id, dispatch_managed, created_by, last_modified_by)
+            VALUES (
+                {CardId}, {Instance.TeamId}, {BoardId}, {cardNumber}, 'dispatch', 'dispatch',
+                'PendingDispatch', 'ExternalConfirm', '[]'::jsonb, NULL, NULL, {executionRequestId},
+                {initialRevision}, {dispatchMode}, {targetUserId}, {targetInstanceId},
+                {deadline}, NULL, TRUE, {Instance.OwnerUserId}, {Instance.OwnerUserId})
+            """, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return BoardAssignment(CardId, initialRevision, deadline);
+    }
 
     public static Task ExpireAsync(CodeSpaceDbContext db, Guid runId) => db.AgentRunDispatch
         .Where(row => row.AgentRunId == runId).ExecuteUpdateAsync(update => update
@@ -85,7 +238,8 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
         var seed = await DispatchFixture.CreateAsync(fixture);
         using var parent = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
         using var scope = parent.BeginLifetimeScope(builder => builder.RegisterInstance(new AtCapacity()).As<IAdmissionController>());
-        var result = await scope.Resolve<IAgentDispatchService>().SubmitBuiltInDispatchAsync(new(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment));
+        var command = await seed.BuiltinCommandAsync();
+        var result = await scope.Resolve<IAgentDispatchService>().SubmitBuiltInDispatchAsync(command);
         result.Error.ShouldBe("CapacityExceeded");
         result.AgentRunId.ShouldBeNull();
         (await scope.Resolve<CodeSpaceDbContext>().AgentRun.AnyAsync(run => run.TeamId == seed.Instance.TeamId)).ShouldBeFalse();
@@ -99,7 +253,7 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
         var jobs = scope.Resolve<InMemoryBackgroundJobClient>();
         using var manual = jobs.ManualExecution();
         var service = scope.Resolve<IAgentDispatchService>();
-        var command = new SubmitBuiltInDispatchCommand(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment);
+        var command = await seed.BuiltinCommandAsync();
         jobs.ThrowOnEnqueue = new InvalidOperationException("queue unavailable");
         await Should.ThrowAsync<InvalidOperationException>(() => service.SubmitBuiltInDispatchAsync(command));
         var dispatch = scope.Resolve<CodeSpaceDbContext>().AgentRunDispatch
@@ -116,7 +270,8 @@ public sealed class AgentDispatchClaimAndLifecycleFlowTests(PostgresFixture fixt
     {
         var seed = await DispatchFixture.CreateAsync(fixture);
         using var scope = fixture.BeginScopeAs(null, seed.Instance.TeamId);
-        var result = await scope.Resolve<IAgentDispatchService>().SubmitBuiltInDispatchAsync(new(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment));
+        var command = await seed.BuiltinCommandAsync();
+        var result = await scope.Resolve<IAgentDispatchService>().SubmitBuiltInDispatchAsync(command);
         result.Error.ShouldBe("Ineligible");
         result.AgentRunId.ShouldBeNull();
         (await scope.Resolve<CodeSpaceDbContext>().AgentRun.AnyAsync(run => run.TeamId == seed.Instance.TeamId)).ShouldBeFalse();

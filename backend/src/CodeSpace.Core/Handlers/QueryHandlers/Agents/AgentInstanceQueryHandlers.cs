@@ -1,6 +1,7 @@
 using System.Text.Json;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Services.Agents;
+using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Dtos.AgentInstances;
@@ -11,14 +12,30 @@ using Microsoft.EntityFrameworkCore;
 
 namespace CodeSpace.Core.Handlers.QueryHandlers.Agents;
 
-public sealed class AgentInstanceQueryHandlers(AgentInstanceProjection projection, AgentInstanceAccess access, CodeSpaceDbContext db)
+public sealed class AgentInstanceQueryHandlers(AgentInstanceProjection projection, AgentInstanceAccess access, CodeSpaceDbContext db,
+    BoardDispatchLifecycleService boardDispatches)
     : IRequestHandler<GetAgentInstanceQuery, AgentInstanceDto>,
       IRequestHandler<ListAgentInstancesQuery, AgentInstancePage<AgentInstanceDto>>,
-      IRequestHandler<ListAgentInstanceRunsQuery, AgentInstancePage<AgentInstanceRunDto>>
+      IRequestHandler<ListAgentInstanceRunsQuery, AgentInstancePage<AgentInstanceRunDto>>,
+      IRequestHandler<ListAgentInstanceBoardTasksQuery, AgentInstanceBoardTaskPage>
 {
     public Task<AgentInstanceDto> Handle(GetAgentInstanceQuery request, CancellationToken ct) => projection.GetAsync(request.Id, ct);
     public Task<AgentInstancePage<AgentInstanceDto>> Handle(ListAgentInstancesQuery request, CancellationToken ct) =>
         projection.PageAsync(request, null, ct);
+
+    public async Task<AgentInstanceBoardTaskPage> Handle(ListAgentInstanceBoardTasksQuery request, CancellationToken ct)
+    {
+        var team = access.TeamId;
+        var user = access.UserId;
+        await access.RoleAsync(ct);
+        var instance = await db.AgentInstance.AsNoTracking().SingleOrDefaultAsync(row =>
+            row.TeamId == team && row.Id == request.Id, ct);
+        if (instance == null || instance.OwnerUserId != user || instance.LifecycleStatus == "Revoked")
+            throw AgentInstanceException.Missing();
+        var limit = request.Limit ?? 200;
+        if (limit is < 1 or > 500) throw AgentInstanceException.Invalid();
+        return await boardDispatches.ListBoardTasksAsync(instance, request.BoardId, request.Cursor, limit, ct);
+    }
 
     private sealed record NameSnapshot(string? DisplayName);
 

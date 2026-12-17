@@ -64,6 +64,9 @@ internal sealed class DeviceTeam(PostgresFixture fixture)
         var db = scope.Resolve<CodeSpaceDbContext>();
         var now = createdAt ?? DateTimeOffset.UtcNow;
         var runId = Guid.NewGuid();
+        var executionRequestId = Guid.NewGuid();
+        var cardId = Guid.NewGuid();
+        var boardId = Guid.NewGuid();
         var task = new AgentTask { Goal = "检查", Harness = "codex-cli", RepositoryId = Repository };
         db.AgentRun.Add(new AgentRun
         {
@@ -72,11 +75,17 @@ internal sealed class DeviceTeam(PostgresFixture fixture)
             AgentInstanceSnapshotJson = snapshotJson ?? JsonSerializer.Serialize(new { DisplayName = displayName }, AgentJson.Options),
             Status = status, TaskJson = JsonSerializer.Serialize(task, AgentJson.Options),
         });
+        db.AgentDispatchRequest.Add(new AgentDispatchRequest
+        {
+            ExecutionRequestId = executionRequestId, TeamId = Id, SourceKind = AgentDispatchSourceKinds.BoardCard,
+            SourceId = cardId, BoardId = boardId, RequestFingerprint = [1], CreatedAt = now,
+        });
+        await db.SaveChangesAsync();
         var dispatch = new AgentRunDispatch
         {
             AgentRunId = runId, TeamId = Id, AgentHostType = AgentHostTypes.Client, AgentInstanceId = instanceId,
-            SourceKind = AgentDispatchSourceKinds.BoardCard, SourceId = Guid.NewGuid(), BoardId = Guid.NewGuid(),
-            AssignmentRevision = 1, ExecutionRequestId = Guid.NewGuid(),
+            SourceKind = AgentDispatchSourceKinds.BoardCard, SourceId = cardId, BoardId = boardId,
+            AssignmentRevision = 1, ExecutionRequestId = executionRequestId,
             RequestFingerprint = [1], DispatchState = dispatchState, CreatedAt = now, DispatchDeadlineAt = now.AddMinutes(5),
         };
         db.AgentRunDispatch.Add(dispatch);
@@ -105,6 +114,52 @@ public sealed partial class AgentInstanceManagementTests(PostgresFixture fixture
         viewer.Labels.ShouldBeNull();
         admin.Labels.ShouldNotBeNull();
         (await t.Send(new GetAgentInstanceQuery(id))).Version.ShouldBe(1L);
+    }
+
+    [Fact]
+    public async Task Run_control_commands_require_the_bound_owner_and_matching_instance()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var deviceUser = Guid.NewGuid();
+        using (var userScope = fixture.BeginScope())
+        {
+            var db = userScope.Resolve<CodeSpaceDbContext>();
+            db.User.Add(new User { Id = deviceUser, Name = $"device-{deviceUser:N}", Email = $"{deviceUser:N}@x" });
+            db.TeamMembership.Add(new TeamMembership
+            {
+                Id = Guid.NewGuid(), TeamId = t.Id, UserId = deviceUser, Role = TeamRole.Member,
+            });
+            await db.SaveChangesAsync();
+        }
+        var binding = await t.Send(t.Binding("owner") with { AutoAcceptEnabled = true }, deviceUser);
+        var other = await t.Send(t.Binding("other") with { AutoAcceptEnabled = true }, deviceUser);
+        var claimRequestId = Guid.NewGuid();
+        var executionRequestId = Guid.NewGuid();
+        using var scope = fixture.BeginScope();
+        var controlDb = scope.Resolve<CodeSpaceDbContext>();
+        await controlDb.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO agent_instance_trial (
+                execution_request_id, team_id, agent_instance_id, prompt, created_at, expires_at)
+            VALUES (
+                {executionRequestId}, {t.Id}, {binding.InstanceId}, 'control',
+                {DateTimeOffset.UtcNow}, {DateTimeOffset.UtcNow.AddMinutes(5)})
+            """);
+        var device = (await scope.Resolve<IAgentInstanceAuthVerifier>()
+            .VerifyTokenAsync(binding.RawToken!, default)).ShouldNotBeNull();
+        var claimed = await scope.Resolve<IAgentDispatchService>().ClaimAsync(
+            device, new(executionRequestId, claimRequestId, AgentClaimModes.Auto), default);
+        var lease = claimed.Lease.ShouldNotBeNull();
+
+        var request = new RequestAgentRunCancelCommand(binding.InstanceId, lease.AgentRunId);
+        (await Should.ThrowAsync<AgentInstanceException>(() => t.Send(request, t.Admin))).Kind
+            .ShouldBe(FailureKind.Forbidden);
+        (await Should.ThrowAsync<AgentInstanceException>(() =>
+            t.Send(new RequestAgentRunCancelCommand(other.InstanceId, lease.AgentRunId), deviceUser))).Kind
+            .ShouldBe(FailureKind.NotFound);
+        var accepted = await t.Send(request, deviceUser);
+        accepted.AgentRunId.ShouldBe(lease.AgentRunId);
+        accepted.Action.ShouldBe("cancel");
+        (await t.Send(request, deviceUser)).DispatchState.ShouldBe(accepted.DispatchState);
     }
 
     [Fact]
@@ -577,6 +632,16 @@ public sealed partial class AgentInstanceManagementTests(PostgresFixture fixture
                 Status = AgentRunStatus.Running,
                 TaskJson = JsonSerializer.Serialize(task, AgentJson.Options),
             });
+            db.AgentDispatchRequest.Add(new AgentDispatchRequest
+            {
+                ExecutionRequestId = requestId,
+                TeamId = t.Id,
+                SourceKind = AgentDispatchSourceKinds.Trial,
+                SourceId = requestId,
+                RequestFingerprint = [1],
+                CreatedAt = now,
+            });
+            await db.SaveChangesAsync();
             db.AgentRunDispatch.Add(new AgentRunDispatch
             {
                 AgentRunId = runId,

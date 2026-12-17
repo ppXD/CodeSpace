@@ -1,12 +1,14 @@
 using Autofac;
 using CodeSpace.Core.Constants;
+using CodeSpace.Core.Middlewares.Transactional;
 using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Jobs;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Enums;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.Logging;
-using Npgsql;
 using States = CodeSpace.Messages.Agents.AgentDispatchStates;
 using Events = CodeSpace.Messages.Agents.AgentDispatchEventKinds;
 
@@ -17,13 +19,32 @@ public sealed partial class AgentDispatchService
     public async Task<SubmitBuiltInDispatchResult> SubmitBuiltInDispatchAsync(SubmitBuiltInDispatchCommand command, CancellationToken cancellationToken)
     {
         var assignment = command.Assignment;
-        if (assignment.SourceKind != AgentDispatchSourceKinds.BoardCard || assignment.BoardId == null
-            || assignment.AssignmentRevision is null or <= 0 || command.ExecutionRequestId == Guid.Empty) return new("Invalid");
-        await using var scope = owner.BeginLifetimeScope();
+        if (command.TeamId == Guid.Empty || command.ExecutionRequestId == Guid.Empty
+            || assignment.SourceKind != AgentDispatchSourceKinds.BoardCard
+            || assignment.SourceId == Guid.Empty || assignment.BoardId is not { } boardId
+            || boardId == Guid.Empty || assignment.AssignmentRevision is null or <= 0)
+            return new("Invalid");
+        var ambientDb = owner.Resolve<CodeSpaceDbContext>();
+        var ambient = ambientDb.Database.CurrentTransaction;
+        await using var childScope = ambient == null ? owner.BeginLifetimeScope() : null;
+        var scope = childScope ?? owner;
         var db = scope.Resolve<CodeSpaceDbContext>();
         var fingerprint = Fingerprint(command);
         void Enqueue(Guid runId) => scope.Resolve<ICodeSpaceBackgroundJobClient>().Enqueue<IAgentRunExecutor>(executor =>
             executor.ExecuteAsync(runId, CancellationToken.None), HangfireConstants.AgentQueue);
+        void EnqueueAfterCommit(Guid runId)
+        {
+            if (ambient == null)
+            {
+                Enqueue(runId);
+                return;
+            }
+            scope.Resolve<TransactionCompletionCallbacks>().RegisterAfterCommit(_ =>
+            {
+                Enqueue(runId);
+                return Task.CompletedTask;
+            });
+        }
 
         async Task<SubmitBuiltInDispatchResult?> ReplayAsync()
         {
@@ -39,30 +60,102 @@ public sealed partial class AgentDispatchService
                 && existing.Status == AgentRunStatus.Queued)
             {
                 if (existing.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
-                Enqueue(existing.AgentRunId);
+                EnqueueAfterCommit(existing.AgentRunId);
             }
             return new(null, existing.AgentRunId);
         }
 
         if (await ReplayAsync() is { } replay) return replay;
-        await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
-        if (assignment.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
-        var task = assignment.Task with { AgentHostType = AgentHostTypes.BuiltIn };
+        IDbContextTransaction? ownedTransaction = ambient == null
+            ? await db.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        await using var transaction = ownedTransaction;
+        var savepoint = ambient == null ? null : $"wp5_builtin_dispatch_{Guid.NewGuid():N}";
+        if (savepoint != null)
+            await ambient!.CreateSavepointAsync(savepoint, cancellationToken);
+
+        AgentRunDispatch? createdDispatch = null;
+        async Task AbortAsync()
+        {
+            if (createdDispatch != null)
+            {
+                var entry = db.Entry(createdDispatch);
+                if (entry.State != EntityState.Detached) entry.State = EntityState.Detached;
+            }
+            if (ownedTransaction != null)
+            {
+                await ownedTransaction.RollbackAsync(CancellationToken.None);
+                return;
+            }
+            if (savepoint != null)
+            {
+                var activeTransaction = db.Database.CurrentTransaction ?? ambient!;
+                await activeTransaction.RollbackToSavepointAsync(savepoint, CancellationToken.None);
+                await activeTransaction.ReleaseSavepointAsync(savepoint, CancellationToken.None);
+            }
+        }
+
+        var (boardError, boardAssignment) = await LoadBoardAssignmentAsync(scope, db, command.TeamId,
+            command.ExecutionRequestId, assignment, requireBuiltinBoard: true, cancellationToken);
+        if (boardError != null)
+        {
+            await AbortAsync();
+            return new(boardError);
+        }
+        var effectiveAssignment = ApplyBoardAssignment(assignment, boardAssignment);
+        if (effectiveAssignment.DispatchDeadlineAt <= await NowAsync(db, cancellationToken))
+        {
+            await AbortAsync();
+            return new("Stale");
+        }
+        var task = BuildTaskSnapshot(effectiveAssignment, boardAssignment, command.ExecutionRequestId,
+            AgentHostTypes.BuiltIn, fallbackHarness: null);
         var (run, rejection) = await CreateRunAsync(scope, task, command.TeamId, cancellationToken);
-        if (run == null) return new(rejection);
-        db.AgentRunDispatch.Add(CreateDispatch(run, command.ExecutionRequestId, assignment, fingerprint));
+        if (run == null)
+        {
+            await AbortAsync();
+            return new(rejection);
+        }
+
+        var prepareError = await PrepareDispatchRequestIdentityAsync(scope, command.TeamId,
+            command.ExecutionRequestId, effectiveAssignment, cancellationToken);
+        if (prepareError != null)
+        {
+            await AbortAsync();
+            return new(prepareError);
+        }
+
+        createdDispatch = CreateDispatch(run, command.ExecutionRequestId, effectiveAssignment, fingerprint);
+        db.AgentRunDispatch.Add(createdDispatch);
         try
         {
+            if (boardAssignment != null)
+            {
+                var bindError = await BindBoardRunAsync(scope, command.TeamId, command.ExecutionRequestId,
+                    run.Id, effectiveAssignment, cancellationToken);
+                if (bindError != null)
+                {
+                    await AbortAsync();
+                    return await ReplayAsync() ?? new(bindError);
+                }
+            }
             await db.SaveChangesAsync(cancellationToken);
         }
-        catch (DbUpdateException error) when (error.InnerException is PostgresException
-               { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "ux_agent_run_dispatch_active_board_card" or "ux_agent_run_dispatch_source_request" })
+        catch (Exception error) when (IsUniqueViolation(error))
         {
-            await transaction.RollbackAsync(cancellationToken);
-            return await ReplayAsync() ?? new("AlreadyClaimed");
+            await AbortAsync();
+            return await ReplayAsync() ?? new(ConflictError(error));
         }
-        await transaction.CommitAsync(cancellationToken);
-        Enqueue(run.Id);
+
+        if (ownedTransaction != null)
+        {
+            await ownedTransaction.CommitAsync(cancellationToken);
+            Enqueue(run.Id);
+        }
+        else
+        {
+            EnqueueAfterCommit(run.Id);
+        }
         return new(null, run.Id);
     }
 

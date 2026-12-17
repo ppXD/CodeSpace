@@ -5,6 +5,9 @@ using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Messages.Agents;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace CodeSpace.Api.Http;
 
@@ -24,11 +27,19 @@ public sealed class AgentInstanceWsMiddleware
     private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(3);
     private readonly IServiceScopeFactory _scopes;
     private readonly IAgentInstanceConnectionRegistry _registry;
+    private readonly ILogger<AgentInstanceWsMiddleware>? _logger;
+    private readonly TimeSpan _heartbeatScanInterval;
 
-    public AgentInstanceWsMiddleware(RequestDelegate next, IServiceScopeFactory scopes, IAgentInstanceConnectionRegistry registry)
+    public AgentInstanceWsMiddleware(RequestDelegate next, IServiceScopeFactory scopes, IAgentInstanceConnectionRegistry registry,
+        IConfiguration? configuration = null, ILogger<AgentInstanceWsMiddleware>? logger = null)
     {
         _scopes = scopes;
         _registry = registry;
+        _logger = logger;
+        var seconds = 2;
+        if (int.TryParse(configuration?["AgentInstances:BoardTaskHeartbeatScanSeconds"], out var configured))
+            seconds = Math.Max(0, configured);
+        _heartbeatScanInterval = TimeSpan.FromSeconds(seconds);
     }
 
     private async Task<AuthenticatedAgentInstance?> VerifyAsync(string token, CancellationToken cancellationToken)
@@ -99,6 +110,49 @@ public sealed class AgentInstanceWsMiddleware
         var writers = new Lock();
         var activeSends = 0;
         TaskCompletionSource? draining = null;
+        var pushedRequests = new HashSet<Guid>();
+        var pushedLock = new object();
+        var lastHeartbeatScanAt = DateTimeOffset.MinValue;
+        string? boardCursor = null;
+
+        bool TryBeginPush(Guid workRequestId)
+        {
+            lock (pushedLock) return pushedRequests.Add(workRequestId);
+        }
+
+        void CancelPush(Guid workRequestId)
+        {
+            lock (pushedLock) pushedRequests.Remove(workRequestId);
+        }
+
+        void ResetPushWindow()
+        {
+            lock (pushedLock) pushedRequests.Clear();
+            lastHeartbeatScanAt = DateTimeOffset.MinValue;
+            boardCursor = null;
+        }
+
+        static bool SuccessfulAck(WsEnvelope frame) =>
+            frame.Payload.ValueKind == JsonValueKind.Object
+            && frame.Payload.TryGetProperty("error", out var error)
+            && error.ValueKind == JsonValueKind.Null;
+
+        static bool RetryableClaimRejection(WsEnvelope frame) =>
+            frame.Type == "ClaimAck"
+            && frame.Payload.ValueKind == JsonValueKind.Object
+            && frame.Payload.TryGetProperty("error", out var error)
+            && error.ValueKind == JsonValueKind.String
+            && error.GetString() is "InstanceBusy" or "CapacityExceeded";
+
+        static bool TryReadClaimRequestId(WsEnvelope frame, out Guid executionRequestId)
+        {
+            executionRequestId = Guid.Empty;
+            return frame.Type == "Claim"
+                && frame.Payload.ValueKind == JsonValueKind.Object
+                && frame.Payload.TryGetProperty("executionRequestId", out var value)
+                && value.ValueKind == JsonValueKind.String
+                && Guid.TryParse(value.GetString(), out executionRequestId);
+        }
 
         void FinishDrainingIfIdle()
         {
@@ -149,7 +203,56 @@ public sealed class AgentInstanceWsMiddleware
         async Task SendLiveAsync(WsEnvelope frame, CancellationToken ct)
         {
             if (frame.Type == "WorkAvailable") await recovered.Task.WaitAsync(ct);
-            await SendAsync(frame, ct);
+            await SendNoticeAsync(frame, ct);
+        }
+
+        async Task SendNoticeAsync(WsEnvelope frame, CancellationToken ct)
+        {
+            if (frame.BoardNotificationId is not { } workRequestId)
+            {
+                await SendAsync(frame, ct);
+                return;
+            }
+            if (!TryBeginPush(workRequestId)) return;
+            try
+            {
+                await SendAsync(frame, ct);
+            }
+            catch
+            {
+                CancelPush(workRequestId);
+                throw;
+            }
+        }
+
+        async Task SendBoardPageAsync(BoardDispatchLifecycleService dispatches, AuthenticatedAgentInstance verified,
+            CancellationToken ct)
+        {
+            var page = await dispatches.ListPendingNotificationsAsync(verified, boardCursor, ct);
+            foreach (var id in page.Ids)
+                await SendNoticeAsync(WsEnvelope.BoardWorkAvailable(id), ct);
+            boardCursor = page.NextCursor;
+        }
+
+        async Task ScanPendingBoardTasksAsync(IServiceProvider services, AuthenticatedAgentInstance instance,
+            CancellationToken ct)
+        {
+            if (!instance.CanClaim || !instance.AutoAcceptEnabled) return;
+            var now = DateTimeOffset.UtcNow;
+            if (_heartbeatScanInterval > TimeSpan.Zero && lastHeartbeatScanAt != DateTimeOffset.MinValue
+                && now - lastHeartbeatScanAt < _heartbeatScanInterval)
+                return;
+            var dispatches = services.GetService<BoardDispatchLifecycleService>();
+            if (dispatches == null) return;
+            try
+            {
+                await SendBoardPageAsync(dispatches, instance, ct);
+                lastHeartbeatScanAt = now;
+            }
+            catch (Exception error) when (error is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                _logger?.LogWarning(error, "WP5 看板待办空闲心跳补推失败：{AgentInstanceId}", instance.AgentInstanceId);
+            }
         }
         var registration = _registry.Register(instance.AgentInstanceId, SendLiveAsync, Disconnect);
 
@@ -205,6 +308,19 @@ public sealed class AgentInstanceWsMiddleware
 
                 var trials = scope.ServiceProvider.GetRequiredService<AgentInstanceTrialStore>();
                 await trials.ReplayAsync(instance, SendAsync, stopped);
+
+                var boardDispatches = scope.ServiceProvider.GetService<BoardDispatchLifecycleService>();
+                if (boardDispatches != null)
+                {
+                    try
+                    {
+                        await SendBoardPageAsync(boardDispatches, instance, stopped);
+                    }
+                    catch (Exception error) when (error is not OperationCanceledException || !stopped.IsCancellationRequested)
+                    {
+                        _logger?.LogWarning(error, "WP5 看板待办认证补推失败：{AgentInstanceId}", instance.AgentInstanceId);
+                    }
+                }
             }
             recovered.SetResult();
 
@@ -247,6 +363,34 @@ public sealed class AgentInstanceWsMiddleware
                     return;
                 }
                 var response = await DispatchAsync(services, verified, frame, stopped);
+                if (frame.Type == "Claim" && response.Payload.ValueKind == JsonValueKind.Object
+                    && response.Payload.TryGetProperty("lease", out var lease) && lease.ValueKind == JsonValueKind.Object)
+                {
+                    ResetPushWindow();
+                }
+                else if (TryReadClaimRequestId(frame, out var rejectedRequestId)
+                    && RetryableClaimRejection(response))
+                {
+                    CancelPush(rejectedRequestId);
+                }
+                else if ((frame.Type is "RunCompleted" or "ReleaseBeforeStart") && SuccessfulAck(response))
+                {
+                    ResetPushWindow();
+                }
+                else if (frame.Type == "Heartbeat")
+                {
+                    HeartbeatNotice? notice = null;
+                    try { notice = frame.Payload.Deserialize<HeartbeatNotice>(WsEnvelope.JsonOptions); }
+                    catch (JsonException) { }
+                    if (notice is (null, null, null))
+                    {
+                        await ScanPendingBoardTasksAsync(services, verified, stopped);
+                    }
+                    else if (notice is { AgentRunId: not null, LeaseId: not null, LeaseGeneration: not null })
+                    {
+                        ResetPushWindow();
+                    }
+                }
                 await SendAsync(response, stopped);
             }
         }

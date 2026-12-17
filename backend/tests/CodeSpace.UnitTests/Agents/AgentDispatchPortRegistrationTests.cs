@@ -3,6 +3,8 @@ using CodeSpace.Core;
 using CodeSpace.Core.Services.Agents.Dispatch.Ports;
 using CodeSpace.Core.Services.Agents.Instances;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Serilog;
 using Shouldly;
 
@@ -19,6 +21,8 @@ public sealed class AgentDispatchPortRegistrationTests
         }).Build();
         var builder = new ContainerBuilder();
         if (ports != null) builder.RegisterInstance(ports).AsImplementedInterfaces();
+        builder.RegisterInstance(NullLoggerFactory.Instance).As<ILoggerFactory>();
+        builder.RegisterGeneric(typeof(Logger<>)).As(typeof(ILogger<>));
         builder.RegisterModule(new CodeSpaceModule(Log.Logger, configuration));
         return builder.Build();
     }

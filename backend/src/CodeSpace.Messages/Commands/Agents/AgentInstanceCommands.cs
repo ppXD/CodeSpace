@@ -49,3 +49,15 @@ public sealed record SubmitAgentInstanceTrialCommand(Guid Id, string? Prompt = n
 {
     public string RequiredPermission => TeamPermissions.AgentsWrite;
 }
+
+public sealed record RequestAgentRunCancelCommand(Guid Id, Guid AgentRunId)
+    : ICommand<AgentDispatchControlResult>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.RunsControl;
+}
+
+public sealed record ForceReleaseAgentRunCommand(Guid Id, Guid AgentRunId, string Reason)
+    : ICommand<AgentDispatchControlResult>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.RunsControl;
+}
