@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Autofac;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Enums;
@@ -52,7 +53,8 @@ public sealed partial class AgentDispatchService
             if (!locked.Valid(instance, command) || locked.Dispatch.DispatchState is not (States.Leased or States.StartGranted or States.Started))
                 return Task.FromResult(new RenewLeaseResult("Stale"));
             locked.Dispatch.LeaseExpiresAt = locked.Now + AgentRunLiveness.LeaseDuration;
-            return Task.FromResult(new RenewLeaseResult(null, locked.Dispatch.LeaseExpiresAt));
+            return Task.FromResult(new RenewLeaseResult(null, locked.Dispatch.LeaseExpiresAt,
+                locked.Dispatch.CancelRequestedAt != null));
         }, cancellationToken);
 
     private static readonly string[] TerminalEventKinds =
@@ -85,6 +87,23 @@ public sealed partial class AgentDispatchService
             }
             if (!locked.Valid(instance, command) || locked.Dispatch.DispatchState is not (States.StartGranted or States.Started)) return new("Stale");
             if (locked.Dispatch.DispatchState == States.StartGranted && command.Status == AgentRunStatus.Succeeded) return new("Conflict");
+            var boardError = await ValidateBoardBindingAsync(locked, cancellationToken);
+            if (boardError != null) return new(boardError);
+            if (locked.Dispatch.SourceKind == AgentDispatchSourceKinds.BoardCard)
+            {
+                var task = JsonSerializer.Deserialize<AgentTask>(locked.Run.TaskJson, AgentJson.Options);
+                var repositoryId = task?.RepositoryId ?? task?.Workspace?.Primary?.RepositoryId;
+                var repository = repositoryId is { } id
+                    ? await locked.Db.Repository.AsNoTracking()
+                        .Include(row => row.ProviderInstance)
+                        .SingleOrDefaultAsync(row => row.TeamId == locked.Dispatch.TeamId && row.Id == id,
+                            cancellationToken)
+                    : null;
+                if (repositoryId != null && repository == null) return new("Stale");
+                if (!AgentDispatchBoardResultRules.TryValidateFirstCompletion(command.Status, command.Result,
+                        repository, repositoryId))
+                    return new("Invalid");
+            }
             locked.Dispatch.DispatchState = States.Settled;
             locked.Run.Status = command.Status;
             locked.Run.CompletedAt = locked.Now;
@@ -97,4 +116,30 @@ public sealed partial class AgentDispatchService
             await locked.AppendAsync(kind, cancellationToken, result: command.Result);
             return new();
         }, cancellationToken);
+
+    private static async Task<string?> ValidateBoardBindingAsync(LockedRun locked, CancellationToken cancellationToken)
+    {
+        var dispatch = locked.Dispatch;
+        if (dispatch.SourceKind != AgentDispatchSourceKinds.BoardCard)
+            return null;
+        if (dispatch.BoardId is not { } boardId || dispatch.AssignmentRevision is not > 0)
+            return await locked.Scope.Resolve<BoardDispatchLifecycleService>().IsAvailableAsync(cancellationToken)
+                ? "Stale"
+                : null;
+
+        var assignment = await locked.Db.AgentDispatchBoardAssignment.AsNoTracking()
+            .SingleOrDefaultAsync(row => row.TeamId == dispatch.TeamId
+                && row.ExecutionRequestId == dispatch.ExecutionRequestId, cancellationToken);
+        if (assignment == null)
+            return await locked.Scope.Resolve<BoardDispatchLifecycleService>().IsAvailableAsync(cancellationToken)
+                ? "Stale"
+                : null;
+        if (assignment.ClosedAt != null
+            || assignment.CurrentAgentRunId != dispatch.AgentRunId
+            || assignment.AssignmentRevision != dispatch.AssignmentRevision
+            || assignment.CardId != dispatch.SourceId
+            || assignment.BoardId != boardId)
+            return "Stale";
+        return null;
+    }
 }

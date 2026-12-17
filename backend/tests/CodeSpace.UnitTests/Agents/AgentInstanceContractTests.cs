@@ -118,6 +118,7 @@ public sealed class AgentInstanceContractTests
     [InlineData("not_found", FailureKind.NotFound)]
     [InlineData("agent_instance_version_conflict", FailureKind.Conflict)]
     [InlineData("agent_instance_state_conflict", FailureKind.Conflict)]
+    [InlineData("agent_instance_trial_request_expired", FailureKind.Conflict)]
     public void Management_errors_use_the_global_failure_classification(string code, FailureKind expected) =>
         AgentInstanceErrorCodes.KindFor(code).ShouldBe(expected);
 

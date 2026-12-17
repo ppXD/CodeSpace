@@ -21,10 +21,10 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
 {
     public async Task<ClaimDispatchResult> ClaimAsync(AuthenticatedAgentInstance instance, ClaimDispatchCommand command, CancellationToken cancellationToken)
     {
-        if (!instance.CanClaim || instance.AgentHostType is not (AgentHostTypes.Client or AgentHostTypes.Cloud)
+        if (instance.AgentHostType is not (AgentHostTypes.Client or AgentHostTypes.Cloud)
             || command.Mode is not (AgentClaimModes.Auto or AgentClaimModes.Manual)
-            || command.Mode == AgentClaimModes.Auto && !instance.AutoAcceptEnabled
-            || command.ClaimRequestId == Guid.Empty || command.ExecutionRequestId == Guid.Empty)
+            || command.ClaimRequestId == Guid.Empty || command.ExecutionRequestId == Guid.Empty
+            || !instance.CanMaintainLease)
             return new("Ineligible");
 
         await using var scope = owner.BeginLifetimeScope(builder =>
@@ -34,17 +34,33 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         var replay = await ReplayAsync(db, instance, command, cancellationToken);
         if (replay != null) return replay;
 
+        if (!instance.CanClaim || command.Mode == AgentClaimModes.Auto && !instance.AutoAcceptEnabled)
+            return new("Ineligible");
+
         var eligibility = await scope.Resolve<IAgentInstanceEligibilityReader>().CheckAsync(
             new(instance, command.ExecutionRequestId, command.Mode), cancellationToken);
         if (eligibility.Error != null || eligibility.Assignment is not { } assignment)
             return await ReplayAsync(db, instance, command, cancellationToken) ?? new(eligibility.Error ?? "Ineligible");
-        if (assignment.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
+        if (!IsValidAssignment(assignment, out var assignmentError))
+            return new(assignmentError);
 
-        var task = assignment.Task with { Harness = instance.Harness, AgentHostType = instance.AgentHostType };
+        var (boardError, boardAssignment) = await LoadBoardAssignmentAsync(scope, db, instance.TeamId,
+            command.ExecutionRequestId, assignment, requireBuiltinBoard: false, cancellationToken);
+        if (boardError != null) return new(boardError);
+        var effectiveAssignment = ApplyBoardAssignment(assignment, boardAssignment);
+        if (effectiveAssignment.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
+
+        var task = BuildTaskSnapshot(effectiveAssignment, boardAssignment, command.ExecutionRequestId,
+            instance.AgentHostType, instance.Harness);
         var target = new AgentRunInstanceTarget(instance.AgentInstanceId, instance.OwnerUserId);
         var (run, rejection) = await CreateRunAsync(scope, task, instance.TeamId, cancellationToken, target);
         if (run == null) return new(rejection);
-        var dispatch = CreateDispatch(run, command.ExecutionRequestId, assignment, Fingerprint(command));
+
+        var prepareError = await PrepareDispatchRequestIdentityAsync(scope, instance.TeamId,
+            command.ExecutionRequestId, effectiveAssignment, cancellationToken);
+        if (prepareError != null) return new(prepareError);
+
+        var dispatch = CreateDispatch(run, command.ExecutionRequestId, effectiveAssignment, Fingerprint(command));
         db.AgentRunDispatch.Add(dispatch);
         var now = await NowAsync(db, cancellationToken);
         if (dispatch.DispatchDeadlineAt <= now) return new("Stale");
@@ -55,6 +71,16 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         await new LockedRun(scope, db, dispatch, run, now).AppendAsync(Events.Claimed, cancellationToken);
         try
         {
+            if (boardAssignment != null)
+            {
+                var bindError = await BindBoardRunAsync(scope, instance.TeamId, command.ExecutionRequestId,
+                    run.Id, effectiveAssignment, cancellationToken);
+                if (bindError != null)
+                {
+                    await transaction.RollbackAsync(cancellationToken);
+                    return await ReplayAsync(db, instance, command, cancellationToken) ?? new(bindError);
+                }
+            }
             if (assignment.SourceKind == AgentDispatchSourceKinds.Trial)
                 await db.AgentInstanceTrial.Where(row => row.TeamId == instance.TeamId && row.AgentInstanceId == instance.AgentInstanceId
                     && row.ExecutionRequestId == command.ExecutionRequestId).ExecuteDeleteAsync(cancellationToken);
@@ -62,15 +88,222 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
             await transaction.CommitAsync(cancellationToken);
             return Claimed(dispatch, run);
         }
-        catch (DbUpdateException error) when (error.InnerException is PostgresException
-               { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "ux_agent_run_dispatch_active_board_card"
-                   or "ux_agent_run_dispatch_source_request" or "ux_agent_run_dispatch_active_instance_slot"
-                   or "ux_agent_run_dispatch_claim_request" } conflict)
+        catch (Exception error) when (IsUniqueViolation(error))
         {
             await transaction.RollbackAsync(cancellationToken);
             return await ReplayAsync(db, instance, command, cancellationToken)
-                ?? new(conflict.ConstraintName == "ux_agent_run_dispatch_active_instance_slot" ? "InstanceBusy" : "AlreadyClaimed");
+                ?? new(ConflictError(error));
         }
+    }
+
+    private static bool IsValidAssignment(DispatchAssignment assignment, out string error)
+    {
+        if (assignment.SourceKind == AgentDispatchSourceKinds.BoardCard)
+        {
+            if (assignment.SourceId == Guid.Empty || assignment.BoardId is not { } boardId
+                || boardId == Guid.Empty || assignment.AssignmentRevision is not > 0)
+            {
+                error = "Ineligible";
+                return false;
+            }
+        }
+        else if (assignment.SourceKind == AgentDispatchSourceKinds.Trial)
+        {
+            if (assignment.SourceId == Guid.Empty)
+            {
+                error = "Ineligible";
+                return false;
+            }
+        }
+        else
+        {
+            error = "Ineligible";
+            return false;
+        }
+        error = string.Empty;
+        return true;
+    }
+
+    private static async Task<(string? Error, AgentDispatchBoardAssignment? Assignment)> LoadBoardAssignmentAsync(
+        ILifetimeScope scope, CodeSpaceDbContext db, Guid teamId, Guid executionRequestId, DispatchAssignment assignment,
+        bool requireBuiltinBoard, CancellationToken cancellationToken)
+    {
+        if (assignment.SourceKind != AgentDispatchSourceKinds.BoardCard) return (null, null);
+        if (teamId == Guid.Empty || executionRequestId == Guid.Empty || assignment.SourceId == Guid.Empty
+            || assignment.BoardId is not { } boardId || boardId == Guid.Empty
+            || assignment.AssignmentRevision is not > 0)
+            return ("Invalid", null);
+
+        var boardAssignment = await db.AgentDispatchBoardAssignment.AsNoTracking()
+            .SingleOrDefaultAsync(row => row.TeamId == teamId && row.ExecutionRequestId == executionRequestId,
+                cancellationToken);
+        if (boardAssignment == null)
+        {
+            // 纯 B 或尚未安装真实看板表时保留历史路径；真实看板环境中的新任务必须存在持久化分派。
+            return await scope.Resolve<BoardDispatchLifecycleService>().IsAvailableAsync(cancellationToken)
+                ? ("Stale", null)
+                : (null, null);
+        }
+        if (boardAssignment.CardId != assignment.SourceId
+            || boardAssignment.BoardId != assignment.BoardId
+            || boardAssignment.AssignmentRevision != assignment.AssignmentRevision)
+            return ("Stale", null);
+        if (requireBuiltinBoard && boardAssignment.DispatchMode != AgentDispatchTargetModes.Builtin)
+            return ("Conflict", null);
+        if (!requireBuiltinBoard && boardAssignment.DispatchMode == AgentDispatchTargetModes.Builtin)
+            return ("Ineligible", null);
+        if (boardAssignment.ClosedAt != null) return ("Stale", null);
+        if (boardAssignment.CurrentAgentRunId != null) return ("AlreadyClaimed", null);
+        return (null, boardAssignment);
+    }
+
+    private static DispatchAssignment ApplyBoardAssignment(DispatchAssignment assignment,
+        AgentDispatchBoardAssignment? boardAssignment) =>
+        boardAssignment == null
+            ? assignment
+            : assignment with
+            {
+                BoardId = boardAssignment.BoardId,
+                AssignmentRevision = boardAssignment.AssignmentRevision,
+                DispatchDeadlineAt = boardAssignment.DispatchDeadlineAt
+            };
+
+    private static async Task<string?> PrepareDispatchRequestIdentityAsync(ILifetimeScope scope, Guid teamId,
+        Guid executionRequestId, DispatchAssignment assignment, CancellationToken cancellationToken)
+    {
+        if (teamId == Guid.Empty || executionRequestId == Guid.Empty) return "Invalid";
+        if (assignment.SourceKind != AgentDispatchSourceKinds.BoardCard
+            && assignment.SourceKind != AgentDispatchSourceKinds.Trial)
+            return "Invalid";
+
+        var identities = scope.Resolve<AgentDispatchRequestIdentityStore>();
+        var identity = await identities.GetAsync(executionRequestId, cancellationToken);
+        if (identity != null)
+        {
+            if (identity.TeamId != teamId
+                || identity.SourceKind != assignment.SourceKind
+                || identity.SourceId != assignment.SourceId
+                || identity.BoardId != assignment.BoardId)
+                return "Conflict";
+        }
+        else
+        {
+            var reserved = await identities.ReserveAsync(teamId, executionRequestId, assignment.SourceKind,
+                assignment.SourceId, assignment.BoardId, cancellationToken);
+            if (reserved.Error != null) return reserved.Error;
+        }
+        return null;
+    }
+
+    private static AgentTask BuildTaskSnapshot(DispatchAssignment assignment,
+        AgentDispatchBoardAssignment? boardAssignment, Guid executionRequestId, string hostType,
+        string? fallbackHarness)
+    {
+        var task = assignment.Task;
+        var harness = string.IsNullOrWhiteSpace(task.Harness) ? fallbackHarness : task.Harness;
+        task = task with { AgentHostType = hostType };
+        if (!string.IsNullOrWhiteSpace(harness)) task = task with { Harness = harness };
+
+        if (assignment.SourceKind == AgentDispatchSourceKinds.BoardCard)
+        {
+            var repositoryId = task.RepositoryId ?? task.Workspace?.Primary?.RepositoryId;
+            var commitSha = boardAssignment != null
+                ? NormalizeCommitSha(boardAssignment.CommitSha)
+                : NormalizeCommitSha(task.CommitSha)
+                    ?? NormalizeCommitSha(task.Workspace?.Primary?.PinnedSha);
+            var acceptanceCriteria = boardAssignment != null
+                ? boardAssignment.AcceptanceCriteria
+                : task.AcceptanceCriteria;
+            task = task with
+            {
+                ExecutionRequestId = executionRequestId,
+                BoardCardId = assignment.SourceId,
+                BoardId = boardAssignment?.BoardId ?? assignment.BoardId,
+                AssignmentRevision = boardAssignment?.AssignmentRevision ?? assignment.AssignmentRevision,
+                CommitSha = commitSha,
+                AcceptanceCriteria = acceptanceCriteria
+            };
+            if (repositoryId is { } repoId)
+            {
+                if (task.RepositoryId == null) task = task with { RepositoryId = repoId };
+                if (boardAssignment != null || commitSha != null)
+                    task = task with { Workspace = PinWorkspace(task.Workspace, repoId, commitSha) };
+            }
+        }
+        else if (assignment.SourceKind == AgentDispatchSourceKinds.Trial)
+        {
+            task = task with
+            {
+                ExecutionRequestId = null,
+                BoardCardId = null,
+                BoardId = null,
+                AssignmentRevision = null,
+                CommitSha = null,
+                AcceptanceCriteria = null
+            };
+        }
+        return task;
+    }
+
+    private static string? NormalizeCommitSha(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? null : value.Trim().ToLowerInvariant();
+
+    private static WorkspaceSpec? PinWorkspace(WorkspaceSpec? workspace, Guid repositoryId, string? commitSha)
+    {
+        if (workspace == null || workspace.Repositories.Count == 0)
+            return commitSha == null ? null : WorkspaceSpec.FromRepository(repositoryId, pinnedSha: commitSha);
+
+        var repositories = workspace.Repositories.ToList();
+        var index = repositories.FindIndex(repository => repository.RepositoryId == repositoryId);
+        if (index < 0)
+            return commitSha == null ? workspace : WorkspaceSpec.FromRepository(repositoryId, pinnedSha: commitSha);
+        repositories[index] = repositories[index] with { PinnedSha = commitSha };
+        return workspace with { Repositories = repositories };
+    }
+
+    private static async Task<string?> BindBoardRunAsync(ILifetimeScope scope, Guid teamId,
+        Guid executionRequestId, Guid agentRunId, DispatchAssignment assignment,
+        CancellationToken cancellationToken)
+    {
+        var bound = await scope.Resolve<BoardDispatchLifecycleService>().BindRunAsync(
+            new(teamId, executionRequestId, agentRunId, assignment.AssignmentRevision!.Value),
+            cancellationToken);
+        if (bound.Error != null) return bound.Error;
+        if (bound.Dispatch is not { } view
+            || view.TeamId != teamId
+            || view.ExecutionRequestId != executionRequestId
+            || view.CardId != assignment.SourceId
+            || view.BoardId != assignment.BoardId
+            || view.AssignmentRevision != assignment.AssignmentRevision
+            || view.CurrentAgentRunId != agentRunId
+            || view.ClosedAt != null)
+            return "Stale";
+        return null;
+    }
+
+    private static bool IsUniqueViolation(Exception error) => FindUniqueConstraint(error) != null;
+
+    private static string ConflictError(Exception error) =>
+        FindUniqueConstraint(error) switch
+        {
+            "ux_agent_run_dispatch_active_instance_slot" => "InstanceBusy",
+            "ux_agent_run_dispatch_active_board_card"
+                or "ux_agent_run_dispatch_source_request"
+                or "ux_agent_run_dispatch_claim_request"
+                or "ux_agent_dispatch_board_active_card"
+                or "ak_agent_dispatch_board_revision"
+                or "agent_dispatch_board_assignment_pkey" => "AlreadyClaimed",
+            _ => "Conflict"
+        };
+
+    private static string? FindUniqueConstraint(Exception error)
+    {
+        for (Exception? current = error; current != null; current = current.InnerException)
+        {
+            if (current is PostgresException { SqlState: PostgresErrorCodes.UniqueViolation } postgres)
+                return postgres.ConstraintName;
+        }
+        return null;
     }
 
     private sealed class InstanceOwner(Guid ownerId) : ICurrentUser
@@ -102,8 +335,16 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         var dispatch = await db.AgentRunDispatch.AsNoTracking().SingleOrDefaultAsync(row => row.TeamId == instance.TeamId
             && row.AgentInstanceId == instance.AgentInstanceId && row.ClaimRequestId == command.ClaimRequestId, cancellationToken);
         if (dispatch == null) return null;
+        var instanceRow = await db.AgentInstance.AsNoTracking()
+            .Where(row => row.TeamId == instance.TeamId && row.Id == instance.AgentInstanceId)
+            .Select(row => new { row.OwnerUserId, row.LifecycleStatus })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (instanceRow == null || instanceRow.OwnerUserId != instance.OwnerUserId
+            || instanceRow.LifecycleStatus == "Revoked")
+            return new("Ineligible");
         if (!dispatch.RequestFingerprint.SequenceEqual(Fingerprint(command))) return new("Conflict");
-        if (dispatch.LeaseGeneration != 1 || dispatch.DispatchState is States.Settled or States.Uncertain
+        if (dispatch.LeaseGeneration != 1 || dispatch.LeaseId == null || dispatch.LeaseExpiresAt == null
+            || dispatch.DispatchState is States.Settled or States.Uncertain
             || dispatch.LeaseExpiresAt <= await NowAsync(db, cancellationToken)) return new("Stale");
         var run = await db.AgentRun.AsNoTracking().SingleAsync(row => row.Id == dispatch.AgentRunId, cancellationToken);
         return Claimed(dispatch, run);

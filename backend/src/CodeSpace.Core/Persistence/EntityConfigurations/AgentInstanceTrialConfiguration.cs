@@ -12,6 +12,7 @@ public sealed class AgentInstanceTrialConfiguration : IEntityTypeConfiguration<A
         builder.HasKey(trial => trial.ExecutionRequestId);
         builder.Property(trial => trial.ExecutionRequestId).ValueGeneratedNever();
         builder.Property(trial => trial.Prompt).HasMaxLength(2000);
+        builder.Property(trial => trial.RequestFingerprint).HasColumnName("request_fingerprint");
         builder.HasOne<AgentInstance>().WithMany()
             .HasForeignKey(trial => new { trial.TeamId, trial.AgentInstanceId })
             .HasPrincipalKey(instance => new { instance.TeamId, instance.Id }).OnDelete(DeleteBehavior.Restrict);

@@ -67,7 +67,8 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
             seed.CardId = Guid.NewGuid();
             if (builtIn)
             {
-                var submitted = await service.SubmitBuiltInDispatchAsync(new(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment));
+                var command = await seed.BuiltinCommandAsync();
+                var submitted = await service.SubmitBuiltInDispatchAsync(command);
                 var runId = submitted.AgentRunId!.Value;
                 await db.AgentRun.Where(run => run.Id == runId).ExecuteUpdateAsync(update => update.SetProperty(run => run.Status, AgentRunStatus.Succeeded));
                 return runId;
@@ -362,9 +363,10 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var report = new ReportProgressCommand(old.AgentRunId, old.LeaseId, 1, Guid.NewGuid(), "prior receipt");
         (await service.ReportProgressAsync(seed.Instance, report)).EventSeq.ShouldBe(4);
         await MarkUncertainAsync(db, old.AgentRunId);
-        using var user = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
+        var otherUser = Guid.NewGuid();
+        using var user = fixture.BeginScopeAs(otherUser, seed.Instance.TeamId);
         (await user.Resolve<IAgentDispatchService>().ForceReleaseAsync(seed.Instance.TeamId, old.AgentRunId, "offline")).Error.ShouldBe("Forbidden");
-        using var admin = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId, Roles.Admin);
+        using var admin = fixture.BeginScopeAs(otherUser, seed.Instance.TeamId, Roles.Admin);
         (await admin.Resolve<IAgentDispatchService>().ForceReleaseAsync(seed.Instance.TeamId, old.AgentRunId, "offline")).Error.ShouldBeNull();
         (await service.ClaimAsync(seed.Instance, new(Guid.NewGuid(), Guid.NewGuid(), "Auto"))).Lease.ShouldNotBeNull();
         (await service.CompleteAsync(seed.Instance, DispatchFixture.Completion(old))).Error.ShouldBe("Stale");
@@ -382,7 +384,8 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         using var scope = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
         using var manual = scope.Resolve<InMemoryBackgroundJobClient>().ManualExecution();
         var service = scope.Resolve<IAgentDispatchService>();
-        var submitted = await service.SubmitBuiltInDispatchAsync(new(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment));
+        var command = await seed.BuiltinCommandAsync();
+        var submitted = await service.SubmitBuiltInDispatchAsync(command);
         submitted.Error.ShouldBeNull();
         var db = scope.Resolve<CodeSpaceDbContext>();
         var runs = db.AgentRun.Where(run => run.Id == submitted.AgentRunId);
@@ -407,7 +410,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         using var parent = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
         var jobs = parent.Resolve<InMemoryBackgroundJobClient>();
         using var manual = jobs.ManualExecution();
-        var command = new SubmitBuiltInDispatchCommand(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment);
+        var command = await seed.BuiltinCommandAsync();
         var competing = new SubmitDuringAdmission(parent.Resolve<IAgentDispatchService>(), command);
         using var scope = parent.BeginLifetimeScope(builder => builder.RegisterInstance(competing).As<IAdmissionController>());
 
@@ -434,7 +437,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         using var scope = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
         var jobs = scope.Resolve<InMemoryBackgroundJobClient>();
         using var manual = jobs.ManualExecution();
-        var command = new SubmitBuiltInDispatchCommand(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment);
+        var command = await seed.BuiltinCommandAsync();
         var service = scope.Resolve<IAgentDispatchService>();
         jobs.ThrowOnEnqueue = new InvalidOperationException("queue unavailable");
         await Should.ThrowAsync<InvalidOperationException>(() => service.SubmitBuiltInDispatchAsync(command));
@@ -458,7 +461,8 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         using var scope = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
         using var manual = scope.Resolve<InMemoryBackgroundJobClient>().ManualExecution();
         var service = scope.Resolve<IAgentDispatchService>();
-        var runId = (await service.SubmitBuiltInDispatchAsync(new(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment))).AgentRunId!.Value;
+        var command = await seed.BuiltinCommandAsync();
+        var runId = (await service.SubmitBuiltInDispatchAsync(command)).AgentRunId!.Value;
         var db = scope.Resolve<CodeSpaceDbContext>();
         var runs = db.AgentRun.AsNoTracking().Where(run => run.Id == runId);
         if (running)
@@ -484,7 +488,8 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         using var scope = fixture.BeginScopeAs(seed.Instance.OwnerUserId, seed.Instance.TeamId);
         using var manual = scope.Resolve<InMemoryBackgroundJobClient>().ManualExecution();
         var service = scope.Resolve<IAgentDispatchService>();
-        var runId = (await service.SubmitBuiltInDispatchAsync(new(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment))).AgentRunId!.Value;
+        var command = await seed.BuiltinCommandAsync();
+        var runId = (await service.SubmitBuiltInDispatchAsync(command)).AgentRunId!.Value;
         var db = scope.Resolve<CodeSpaceDbContext>();
         await using var transaction = await db.Database.BeginTransactionAsync();
         var runs = db.AgentRun.Where(run => run.Id == runId);
@@ -511,7 +516,7 @@ public sealed class AgentDispatchRecoveryAndOutboxFlowTests(PostgresFixture fixt
         var jobs = scope.Resolve<InMemoryBackgroundJobClient>();
         using var manual = jobs.ManualExecution();
         var service = scope.Resolve<IAgentDispatchService>();
-        var command = new SubmitBuiltInDispatchCommand(seed.Instance.TeamId, Guid.NewGuid(), seed.Assignment);
+        var command = await seed.BuiltinCommandAsync();
         var submitted = await service.SubmitBuiltInDispatchAsync(command);
         var runId = submitted.AgentRunId!.Value;
         (await service.SubmitBuiltInDispatchAsync(command)).ShouldBe(submitted);

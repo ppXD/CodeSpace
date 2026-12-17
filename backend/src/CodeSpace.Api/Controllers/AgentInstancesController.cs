@@ -21,6 +21,11 @@ public sealed class AgentInstancesController(IMediator mediator) : ControllerBas
     public async Task<IActionResult> Runs(Guid id, [FromQuery] string? cursor, CancellationToken ct) =>
         Ok(await mediator.Send(new ListAgentInstanceRunsQuery(id, cursor), ct));
 
+    [HttpGet("{id:guid}/board-tasks")]
+    public async Task<IActionResult> BoardTasks(Guid id, [FromQuery] Guid? boardId, [FromQuery] string? cursor,
+        [FromQuery] int? limit, CancellationToken ct) =>
+        Ok(await mediator.Send(new ListAgentInstanceBoardTasksQuery(id, boardId, cursor, limit), ct));
+
     public sealed record RotateInput(long Version);
     public sealed record LabelsInput(long Version, IReadOnlyList<string> Labels);
     public sealed record GrantsInput(long Version, IReadOnlyList<Guid> RepositoryIds);
@@ -52,6 +57,17 @@ public sealed class AgentInstancesController(IMediator mediator) : ControllerBas
     [HttpPost("{id:guid}/trials")]
     public async Task<IActionResult> SubmitTrial(Guid id, [FromBody] TrialInput? body, CancellationToken ct) =>
         Ok(await mediator.Send(new SubmitAgentInstanceTrialCommand(id, body?.Prompt, body?.RequestId), ct));
+
+    public sealed record ForceReleaseInput(string Reason);
+
+    [HttpPost("{id:guid}/runs/{agentRunId:guid}/cancel")]
+    public async Task<IActionResult> CancelRun(Guid id, Guid agentRunId, CancellationToken ct) =>
+        Ok(await mediator.Send(new RequestAgentRunCancelCommand(id, agentRunId), ct));
+
+    [HttpPost("{id:guid}/runs/{agentRunId:guid}/force-release")]
+    public async Task<IActionResult> ForceReleaseRun(Guid id, Guid agentRunId, [FromBody] ForceReleaseInput body,
+        CancellationToken ct) =>
+        Ok(await mediator.Send(new ForceReleaseAgentRunCommand(id, agentRunId, body.Reason), ct));
 
     [HttpPost("{id:guid}/{operation:regex(^(pause|resume|revoke)$)}")]
     public async Task<IActionResult> Change(Guid id, string operation, [FromBody] StateInput body, CancellationToken ct) =>

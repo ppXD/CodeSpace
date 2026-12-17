@@ -24,7 +24,7 @@ public sealed record ReportProgressCommand(Guid AgentRunId, Guid LeaseId, long L
 public sealed record ReportProgressResult(string? Error, Guid ReportId, long? EventSeq = null) : RunProgressAck(Error, ReportId, EventSeq);
 public sealed record RenewLeaseCommand(Guid AgentRunId, Guid LeaseId, long LeaseGeneration)
     : LeaseReference(AgentRunId, LeaseId, LeaseGeneration);
-public sealed record RenewLeaseResult(string? Error, DateTimeOffset? LeaseExpiresAt = null);
+public sealed record RenewLeaseResult(string? Error, DateTimeOffset? LeaseExpiresAt = null, bool CancelRequested = false);
 public sealed record CompleteRunCommand(Guid AgentRunId, Guid LeaseId, long LeaseGeneration, AgentRunStatus Status, JsonElement Result)
     : RunCompletedNotice(AgentRunId, LeaseId, LeaseGeneration, Status, Result);
 public sealed record CompleteRunResult(string? Error = null) : RunCompletedAck(Error);

@@ -181,6 +181,39 @@ public sealed partial class AgentInstanceManagementTests
         result.Task.ShouldNotBeNull().Goal.ShouldBe("ping");
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Trial_replay_never_extends_the_original_window_even_after_cleanup(bool deletePending)
+    {
+        var team = await DeviceTeam.Create(fixture);
+        var binding = await team.Send(team.Binding() with { AutoAcceptEnabled = true });
+        var command = new SubmitAgentInstanceTrialCommand(binding.InstanceId, "ping", Guid.NewGuid());
+        using var scope = fixture.BeginScopeAs(team.Member, team.Id);
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var pushes = 0;
+        using var connection = scope.Resolve<IAgentInstanceConnectionRegistry>().Register(binding.InstanceId,
+            (_, _) => { pushes++; return Task.CompletedTask; }, () => { });
+        var first = await team.Send(command);
+        var pending = db.AgentInstanceTrial.Where(row => row.ExecutionRequestId == first.ExecutionRequestId);
+        if (deletePending) await pending.ExecuteDeleteAsync();
+        (await team.Send(command)).ExpiresAt.ShouldBe(first.ExpiresAt);
+        pushes.ShouldBe(2);
+
+        if (deletePending) await pending.ExecuteDeleteAsync();
+        using var expired = scope.BeginLifetimeScope(builder => builder.RegisterInstance(
+            new TrialClock(first.ExpiresAt)).As<TimeProvider>());
+        var error = await Should.ThrowAsync<AgentInstanceException>(() => expired.Resolve<MediatR.IMediator>().Send(command));
+        error.Kind.ShouldBe(FailureKind.Conflict);
+        error.Code.ShouldBe("agent_instance_trial_request_expired");
+        pushes.ShouldBe(2);
+    }
+
+    private sealed class TrialClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+
     [Fact]
     public async Task Trial_pending_request_rejects_changed_parameters()
     {

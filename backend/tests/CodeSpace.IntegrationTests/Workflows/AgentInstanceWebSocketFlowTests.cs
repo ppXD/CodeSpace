@@ -175,6 +175,33 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
     }
 
     [Fact]
+    public async Task Trial_retry_resends_pending_work_on_the_same_socket()
+    {
+        var team = await DeviceTeam.Create(fixture);
+        var binding = await team.Send(team.Binding() with { AutoAcceptEnabled = true });
+        using var root = fixture.BeginScope();
+        await using var host = await StartBindingHostAsync(root);
+        var uri = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = "/ws/agent-instances" }.Uri;
+        using var client = Client();
+        await AuthenticateAsync(client, uri, binding.RawToken);
+        await ExchangeAsync(client, "Heartbeat", new { });
+        var requestId = Guid.NewGuid();
+        var command = new SubmitAgentInstanceTrialCommand(binding.InstanceId, "retry", requestId);
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            (await team.Send(command)).Dispatched.ShouldBeTrue();
+            var heartbeat = WsEnvelope.Create("Heartbeat", "barrier", new { });
+            await client.SendAsync(JsonSerializer.SerializeToUtf8Bytes(heartbeat, WsEnvelope.JsonOptions),
+                WebSocketMessageType.Text, true, _timeout.Token);
+            var notice = await ReceiveAsync(client);
+            notice.Type.ShouldBe("WorkAvailable");
+            notice.Payload.GetProperty("executionRequestId").GetGuid().ShouldBe(requestId);
+            (await ReceiveAsync(client)).Type.ShouldBe("HeartbeatAck");
+        }
+        await client.CloseAsync(WebSocketCloseStatus.NormalClosure, null, _timeout.Token);
+    }
+
+    [Fact]
     public async Task Trial_reconnect_resends_only_unexpired_pending_requests()
     {
         var team = await DeviceTeam.Create(fixture);

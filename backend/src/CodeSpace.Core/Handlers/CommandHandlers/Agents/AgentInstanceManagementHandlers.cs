@@ -13,11 +13,14 @@ namespace CodeSpace.Core.Handlers.CommandHandlers.Agents;
 
 public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, AgentInstanceAccess access,
     AgentInstanceCredentials credentials, AgentInstanceGrants grants, AgentInstanceProjection projection,
-    AgentInstanceTrialStore trials, IAgentInstanceConnectionRegistry connections, TransactionCompletionCallbacks completion) :
+    AgentInstanceTrialStore trials, IAgentInstanceConnectionRegistry connections, TransactionCompletionCallbacks completion,
+    IAgentDispatchService dispatches) :
     IRequestHandler<ReplaceAgentInstanceLabelsCommand, AgentInstanceDto>,
     IRequestHandler<ReplaceAgentInstanceGrantsCommand, AgentInstanceDto>,
     IRequestHandler<ChangeAgentInstanceStateCommand, AgentInstanceDto>,
-    IRequestHandler<SubmitAgentInstanceTrialCommand, AgentInstanceTrialResult>
+    IRequestHandler<SubmitAgentInstanceTrialCommand, AgentInstanceTrialResult>,
+    IRequestHandler<RequestAgentRunCancelCommand, AgentDispatchControlResult>,
+    IRequestHandler<ForceReleaseAgentRunCommand, AgentDispatchControlResult>
 {
     private const int MaxTrialPromptLength = 2000;
     private const string DefaultTrialPrompt =
@@ -138,4 +141,49 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
         }, ct));
         return result;
     }
+
+    public async Task<AgentDispatchControlResult> Handle(RequestAgentRunCancelCommand r, CancellationToken ct)
+    {
+        var item = await access.RequireOwnedAsync(r.Id, ct);
+        await RequireDispatchAsync(item, r.AgentRunId, ct);
+        var result = await dispatches.RequestCancelAsync(item.TeamId, r.AgentRunId, ct);
+        if (result.Error != null) throw ControlFailure(result.Error);
+        return await ControlResultAsync(item.TeamId, r.AgentRunId, "cancel", ct);
+    }
+
+    public async Task<AgentDispatchControlResult> Handle(ForceReleaseAgentRunCommand r, CancellationToken ct)
+    {
+        await access.RequireWriterAsync(ct);
+        var item = await AgentInstanceAccess.LockAsync(db, access.TeamId, r.Id, ct) ?? throw AgentInstanceException.Missing();
+        await RequireDispatchAsync(item, r.AgentRunId, ct);
+        var result = await dispatches.ForceReleaseAsync(item.TeamId, r.AgentRunId, r.Reason, ct);
+        if (result.Error != null) throw ControlFailure(result.Error);
+        return await ControlResultAsync(item.TeamId, r.AgentRunId, "force-release", ct);
+    }
+
+    private async Task RequireDispatchAsync(AgentInstance item, Guid agentRunId, CancellationToken ct)
+    {
+        var exists = await db.AgentRunDispatch.AsNoTracking().AnyAsync(row =>
+            row.TeamId == item.TeamId && row.AgentRunId == agentRunId && row.AgentInstanceId == item.Id, ct);
+        if (!exists) throw AgentInstanceException.Missing();
+    }
+
+    private async Task<AgentDispatchControlResult> ControlResultAsync(Guid teamId, Guid agentRunId, string action,
+        CancellationToken ct)
+    {
+        var state = await db.AgentRunDispatch.AsNoTracking()
+            .Where(row => row.TeamId == teamId && row.AgentRunId == agentRunId)
+            .Select(row => row.DispatchState)
+            .SingleAsync(ct);
+        return new(agentRunId, action, state);
+    }
+
+    private static AgentInstanceException ControlFailure(string error) => error switch
+    {
+        "Forbidden" => AgentInstanceException.Denied(),
+        "NotFound" => AgentInstanceException.Missing(),
+        _ => AgentInstanceException.Conflict(error == "Conflict"
+            ? "当前运行状态不允许该操作。"
+            : "运行控制请求未能应用。"),
+    };
 }

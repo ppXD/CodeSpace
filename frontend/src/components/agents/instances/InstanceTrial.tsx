@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, Info, Play, Terminal } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react";
 import { agentInstancesApi as api, type AgentInstanceDto } from "@/api/agentInstances";
+import { ApiError } from "@/api/request";
 
 const HISTORY_POLL_MS = 3000;
 const HISTORY_POLL_WINDOW_MS = 15_000;
@@ -14,6 +15,12 @@ export function InstanceTrial({ instance, teamSlug }: { instance: AgentInstanceD
     mutationFn: ({ text, requestId }: { text: string; requestId: string }) =>
       api.submitTrial(instance.id, { ...(text ? { prompt: text } : {}), requestId }),
     onSuccess: () => { requestIdRef.current = null; },
+    onError: error => {
+      // 超时等结果未明的失败仍需复用原请求号，避免重复派发。
+      if (error instanceof ApiError && error.code === "agent_instance_trial_request_expired") {
+        requestIdRef.current = null;
+      }
+    },
   });
   const result = trial.data;
   const blocked = [instance.connectionStatus !== "Online" && "the device to be online", !instance.autoAcceptEnabled && "auto-accept to be enabled"].filter(Boolean);

@@ -18,3 +18,6 @@ public sealed record ListAgentInstancesQuery : IRequest<AgentInstancePage<AgentI
 
 public sealed record ListAgentInstanceRunsQuery(Guid Id, string? Cursor = null)
     : IRequest<AgentInstancePage<AgentInstanceRunDto>>, IRequireTeamMembership;
+
+public sealed record ListAgentInstanceBoardTasksQuery(Guid Id, Guid? BoardId = null, string? Cursor = null, int? Limit = null)
+    : IRequest<AgentInstanceBoardTaskPage>, IRequireTeamMembership;

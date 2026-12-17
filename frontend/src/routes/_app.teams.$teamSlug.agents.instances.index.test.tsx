@@ -162,6 +162,30 @@ it("试运行成功后反馈派发结果并在 15 秒内刷新历史", async () 
   }
 });
 
+it.each(["", "ping"])("提示词不变时超时复用请求号，明确过期后下次点击换号：%s", async prompt => {
+  setup();
+  vi.spyOn(api, "getInstance").mockResolvedValue({ ...device, connectionStatus: "Online", autoAcceptEnabled: true });
+  const submit = vi.spyOn(api, "submitTrial")
+    .mockRejectedValueOnce(new Error("timeout"))
+    .mockRejectedValueOnce(new ApiError(409, "agent_instance_trial_request_expired", "请求已过期"))
+    .mockResolvedValueOnce({ executionRequestId: "22222222-2222-4222-8222-222222222222", dispatched: true, expiresAt: "2026-12-15T01:00:00Z" });
+  await renderRoute(`${root}/device-one`);
+  const run = await screen.findByRole("button", { name: /Run trial/ });
+  if (prompt) fireEvent.change(screen.getByLabelText("Trial prompt"), { target: { value: prompt } });
+  fireEvent.click(run);
+  await screen.findByText("Trial failed: timeout");
+  fireEvent.click(run);
+  await screen.findByText("Trial failed: 请求已过期");
+  expect(submit).toHaveBeenCalledTimes(2);
+  const first = submit.mock.calls[0][1];
+  expect(first?.requestId).toEqual(expect.any(String));
+  expect(submit.mock.calls[1][1]).toEqual(first);
+  fireEvent.click(run);
+  await screen.findByText(/Trial 22222222 dispatched to device/);
+  expect(submit.mock.calls[2][1]).toEqual({ ...first, requestId: expect.any(String) });
+  expect(submit.mock.calls[2][1]?.requestId).not.toBe(first?.requestId);
+});
+
 it("留空提示词使用后端默认值，失败时展示错误并复用 requestId 重试", async () => {
   setup();
   vi.spyOn(api, "getInstance").mockResolvedValue({ ...device, connectionStatus: "Online", autoAcceptEnabled: true });

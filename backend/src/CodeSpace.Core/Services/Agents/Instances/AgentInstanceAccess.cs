@@ -21,6 +21,7 @@ public abstract class AgentInstanceException(string message) : Exception(message
     public static AgentInstanceException Denied() => new AccessDeniedException();
     public static AgentInstanceException LoginRequired() => new LoginRequiredException();
     public static AgentInstanceException VersionConflict() => new VersionConflictException();
+    public static AgentInstanceException TrialRequestExpired() => new TrialRequestExpiredException();
     public static AgentInstanceException Conflict(string message = "当前执行端状态不允许该操作。") =>
         new StateConflictException(message);
 
@@ -47,6 +48,11 @@ public abstract class AgentInstanceException(string message) : Exception(message
     private sealed class VersionConflictException() : AgentInstanceException("执行端已更新，请刷新后重试。")
     {
         public override string Code => AgentInstanceErrorCodes.VersionConflict;
+    }
+
+    private sealed class TrialRequestExpiredException() : AgentInstanceException("试运行请求已过期，请重新提交。")
+    {
+        public override string Code => AgentInstanceErrorCodes.TrialRequestExpired;
     }
 
     private sealed class StateConflictException(string message) : AgentInstanceException(message)

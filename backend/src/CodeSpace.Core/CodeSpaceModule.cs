@@ -3,6 +3,7 @@ using Autofac;
 using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Mediation;
 using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Services.Agents.Dispatch.BoardEvents;
 using CodeSpace.Core.Services.Agents.Dispatch.Ports;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Core.Services.Identity;
@@ -59,7 +60,7 @@ public class CodeSpaceModule : Autofac.Module
         RegisterDependency(builder);
         builder.RegisterType<UnavailableInstancePorts>().AsImplementedInterfaces()
             .InstancePerLifetimeScope().PreserveExistingDefaults();
-        builder.RegisterType<UnavailableBoardSink>().As<IBoardExecutionEventSink>()
+        builder.RegisterType<BoardExecutionEventSink>().As<IBoardExecutionEventSink>()
             .InstancePerLifetimeScope().PreserveExistingDefaults();
         RegisterDecorators(builder);
         RegisterCurrentUser(builder);
