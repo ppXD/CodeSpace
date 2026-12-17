@@ -108,6 +108,23 @@ public class BuiltinPluginModuleTests
     }
 
     [Fact]
+    public void Board_plugin_lists_the_board_nodes()
+    {
+        var module = new BoardPlugin();
+
+        module.Name.ShouldBe("AI Board");
+        module.Nodes.ShouldContain(typeof(CodeSpace.Core.Services.Workflows.Nodes.Builtin.BoardCreateCardNode));
+        module.Nodes.ShouldContain(typeof(CodeSpace.Core.Services.Workflows.Nodes.Builtin.BoardUpdateCardNode));
+        module.Nodes.ShouldContain(typeof(CodeSpace.Core.Services.Workflows.Nodes.Builtin.BoardAssignCardNode));
+        module.Nodes.ShouldContain(typeof(CodeSpace.Core.Services.Workflows.Nodes.Builtin.BoardCommentCardNode));
+        module.Nodes.ShouldContain(typeof(CodeSpace.Core.Services.Workflows.Nodes.Builtin.BoardSetStatusNode));
+        module.Nodes.ShouldContain(typeof(CodeSpace.Core.Services.Workflows.Nodes.Builtin.BoardArchiveCardNode));
+        module.Nodes.ShouldContain(typeof(CodeSpace.Core.Services.Workflows.Nodes.Builtin.BoardListCardsNode));
+        module.Nodes.ShouldContain(typeof(CodeSpace.Core.Services.Workflows.Nodes.Builtin.BoardWaitCardNode));
+        module.Nodes.Count.ShouldBe(8);
+    }
+
+    [Fact]
     public void All_builtin_plugins_together_cover_every_builtin_node()
     {
         // If a node escapes its domain plugin OR a new node lands without being assigned to one,
@@ -120,9 +137,10 @@ public class BuiltinPluginModuleTests
             new LlmCompletePlugin(),
             new ChatPlugin(),
             new AgentPlugin(),
+            new BoardPlugin(),
         };
 
         var total = all.SelectMany(p => p.Nodes).Distinct().Count();
-        total.ShouldBe(44, "44 builtin node types across 6 domain plugins — adjust this number when adding a builtin");
+        total.ShouldBe(52, "52 builtin node types across 7 domain plugins — adjust this number when adding a builtin");
     }
 }

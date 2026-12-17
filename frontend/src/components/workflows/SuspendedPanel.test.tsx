@@ -12,11 +12,16 @@ import { SuspendedPanel } from "./RunDetailView";
  *   3. a Timer wait shows a wake hint, NOT approval buttons.
  */
 
-const { mutate, useWorkflowRunMock, reveal, permissions } = vi.hoisted(() => ({
+const { mutate, useWorkflowRunMock, useBoardCardDetailMock, reveal, permissions } = vi.hoisted(() => ({
   mutate: vi.fn(),
   useWorkflowRunMock: vi.fn(),
+  useBoardCardDetailMock: vi.fn(),
   reveal: { mutateAsync: vi.fn(), reset: vi.fn(), isPending: false, error: null as unknown },
   permissions: { held: new Set<string>() },
+}));
+
+vi.mock("@/hooks/use-boards", () => ({
+  useBoardCardDetail: (cardId: string | undefined) => useBoardCardDetailMock(cardId),
 }));
 
 vi.mock("@/hooks/use-workflows", () => ({
@@ -173,5 +178,36 @@ describe("SuspendedPanel", () => {
 
     expect(screen.getByText("deep-child")).toBeTruthy();
     expect(useWorkflowRunMock).not.toHaveBeenCalled();
+  });
+
+  it("renders live card status and active lease for a BoardCard wait", () => {
+    useBoardCardDetailMock.mockReturnValue({
+      isLoading: false,
+      error: null,
+      data: {
+        card: {
+          id: "card-99",
+          cardNumber: 42,
+          title: "Implement OAuth callback",
+          status: "InProgress",
+          activeLease: { agentName: "Local Agent", clientInstanceId: "workstation-1" },
+        },
+        timeline: [],
+      },
+    });
+
+    render(
+      <SuspendedPanel
+        runId="run-board"
+        wait={{ id: "wait-bc", nodeId: "wait_card", kind: "BoardCard", token: "card-99", wakeAt: "2026-12-15T12:00:00Z", payload: {} }}
+      />,
+    );
+
+    expect(useBoardCardDetailMock).toHaveBeenCalledWith("card-99");
+    expect(screen.getByText("Waiting for board card")).toBeTruthy();
+    expect(screen.getByText("#42")).toBeTruthy();
+    expect(screen.getByText(/Implement OAuth callback/)).toBeTruthy();
+    expect(screen.getByText("Local Agent")).toBeTruthy();
+    expect(screen.getByText(/Times out around/)).toBeTruthy();
   });
 });

@@ -33,7 +33,7 @@ export function WaitFooter(props: NodeFooterProps) {
 }
 
 type WaitSignal = NonNullable<NodeLiveSignals["wait"]>;
-type WaitKind = "approval" | "planConfirm" | "action" | "callback" | "timer" | "decision" | "subworkflow" | "message" | "generic";
+type WaitKind = "approval" | "planConfirm" | "action" | "callback" | "timer" | "decision" | "subworkflow" | "message" | "boardCard" | "generic";
 
 /**
  * The canonical wait kind. The node's typeKey is the authoritative classifier for the builtin family (a
@@ -50,9 +50,11 @@ function classifyWaitKind(typeKey: string, liveKind?: string): WaitKind {
     case "flow.decision": return "decision";
     case "flow.subworkflow": return "subworkflow";
     case "chat.post_message": return "message";
+    case "board.wait_card": return "boardCard";
   }
 
   const k = (liveKind ?? "").toLowerCase();
+  if (k.includes("boardcard") || k.includes("board_card")) return "boardCard";
   if (k.includes("approv")) return "approval";
   if (k.includes("action")) return "action";
   if (k.includes("callback")) return "callback";
@@ -75,6 +77,7 @@ function kindPresentation(kind: WaitKind): { label: string; glyph: ReactNode } {
     case "decision": return { label: "Awaiting decision", glyph: <Ic.Help size={12} /> };
     case "subworkflow": return { label: "Awaiting subworkflow", glyph: <Ic.ArrowOut size={12} /> };
     case "message": return { label: "Waiting", glyph: <Ic.Bell size={12} /> };
+    case "boardCard": return { label: "Awaiting board card", glyph: <Ic.Board size={12} /> };
     default: return { label: "Waiting", glyph: <Ic.Pause size={12} /> };
   }
 }

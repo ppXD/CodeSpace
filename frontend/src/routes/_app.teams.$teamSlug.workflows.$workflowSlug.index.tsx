@@ -61,7 +61,7 @@ import { WorkflowNode, type WorkflowNodeData } from "@/components/workflows/Work
 import { NodeAddContext, type NodeAddRequest } from "@/components/workflows/nodeAddContext";
 import { NodeAddMenu } from "@/components/workflows/NodeAddMenu";
 import { NodeBadges } from "@/components/workflows/NodeBadges";
-import { nodeIconFor, nodeToneFor } from "@/components/workflows/nodeIcon";
+import { nodeIconFor, nodeToneFor, type NodeTone } from "@/components/workflows/nodeIcon";
 import { definitionToRfNodes, fitLoopSizes, LOOP_CONTAINER_W, LOOP_CONTAINER_H } from "@/components/workflows/definitionToRfNodes";
 import { bodyStartTypeKey, CATCH_HANDLE, isBodyStartTypeKey, isContainerKind, sameContainerScope } from "@/components/workflows/workflowContainers";
 import { useAlert } from "@/components/dialog";
@@ -312,17 +312,8 @@ function Editor({ workflow, manifests, saving, onSave }: EditorProps) {
   const [unsaved, setUnsaved] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   // Palette grouped by the same category "tone" nodes are coloured by (nodeToneFor), narrowed by the
-  // search box (name / type / description / category). Body-start markers are auto-created, never added.
-  const paletteGroups = useMemo(() => {
-    const q = paletteQuery.trim().toLowerCase();
-    const matches = (m: NodeManifestDto) =>
-      !q || m.displayName.toLowerCase().includes(q) || m.typeKey.toLowerCase().includes(q)
-      || (m.description ?? "").toLowerCase().includes(q) || m.category.toLowerCase().includes(q);
-    const visible = manifests.filter((m) => !isBodyStartTypeKey(m.typeKey) && matches(m));
-    return PALETTE_GROUPS
-      .map((g) => ({ ...g, items: visible.filter((m) => nodeToneFor(m) === g.tone) }))
-      .filter((g) => g.items.length > 0);
-  }, [manifests, paletteQuery]);
+  // search box (name / type / description / category / group label). Body-start markers are auto-created, never added.
+  const paletteGroups = useMemo(() => buildPaletteGroups(manifests, paletteQuery), [manifests, paletteQuery]);
   // The node picker opened by a node's "+" — anchored at the click point, sourced from `fromId`.
   const [addMenu, setAddMenu] = useState<{ at: { x: number; y: number }; fromId: string } | null>(null);
   // A node's "+" was clicked → select it (so the new node auto-links from it) and open the picker.
@@ -1207,19 +1198,39 @@ function InspectorEmptyHint() {
 // ─── Palette ──────────────────────────────────────────────────────────────────
 
 /**
- * Palette groups, in display order, keyed on the node "tone" (nodeToneFor) so each group's rows share
- * the colour they carry on the canvas. A node lands in a group purely by its manifest category/kind, so a
- * new/plugin node slots in automatically — an unmapped category falls to "tool" (Tools).
+ * Palette groups, in display order, keyed exhaustively on `NodeTone` (from `nodeToneFor`) so each group's
+ * rows share the colour they carry on the canvas — and TypeScript refuses to compile if a new tone is added
+ * to `nodeToneFor` without a palette section. Unmapped categories fall to `"tool"` (Tools).
  */
-const PALETTE_GROUPS: ReadonlyArray<{ tone: string; label: string }> = [
-  { tone: "start", label: "Triggers" },
-  { tone: "ai", label: "AI & Agents" },
-  { tone: "flow", label: "Flow & Data" },
-  { tone: "git", label: "Git" },
-  { tone: "human", label: "Human" },
-  { tone: "tool", label: "Tools" },
-  { tone: "end", label: "Endpoints" },
-];
+const PALETTE_GROUP_LABELS: Record<NodeTone, string> = {
+  start: "Triggers",
+  ai: "AI & Agents",
+  flow: "Flow & Data",
+  git: "Git",
+  board: "AI Board",
+  human: "Human",
+  tool: "Tools",
+  end: "Endpoints",
+};
+
+export const PALETTE_GROUPS: ReadonlyArray<{ tone: NodeTone; label: string }> = (
+  Object.entries(PALETTE_GROUP_LABELS) as [NodeTone, string][]
+).map(([tone, label]) => ({ tone, label }));
+
+export function buildPaletteGroups(manifests: readonly NodeManifestDto[], query: string) {
+  const q = query.trim().toLowerCase();
+  const matches = (m: NodeManifestDto) =>
+    !q
+    || m.displayName.toLowerCase().includes(q)
+    || m.typeKey.toLowerCase().includes(q)
+    || (m.description ?? "").toLowerCase().includes(q)
+    || m.category.toLowerCase().includes(q)
+    || PALETTE_GROUP_LABELS[nodeToneFor(m)].toLowerCase().includes(q);
+  const visible = manifests.filter((m) => !isBodyStartTypeKey(m.typeKey) && matches(m));
+  return PALETTE_GROUPS
+    .map((g) => ({ ...g, items: visible.filter((m) => nodeToneFor(m) === g.tone) }))
+    .filter((g) => g.items.length > 0);
+}
 
 /** Legend for the corner dots each tile carries: one line above the sections mapping colour → effect,
  * with dots identical to the tiles' so the mapping reads at a glance. Same order as the tiles (approval

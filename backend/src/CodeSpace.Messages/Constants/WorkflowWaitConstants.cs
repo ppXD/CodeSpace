@@ -81,6 +81,13 @@ public static class WorkflowWaitKinds
     public const string SupervisorInfraPark = "SupervisorInfraPark";
 
     /// <summary>
+    /// Waits for an AI Board card (<c>board.wait_card</c>) to reach a target state (Delivered / PendingReview / Done).
+    /// The wait's <c>Token</c> is the card's UUID; <c>BoardService</c> wakes matching pending waits via
+    /// <c>IWorkflowResumeService</c> when the card transitions.
+    /// </summary>
+    public const string BoardCard = "BoardCard";
+
+    /// <summary>
     /// The wait kinds an operator may FORCE-REISSUE via the reissue verb — the SIGNAL-driven waits that can strand with
     /// no backstop: a <see cref="Timer"/> whose scheduled wake was dropped (a lost Hangfire job — there is no reconciler
     /// sweep for it, unlike <see cref="SupervisorDecision"/>), and a <see cref="Callback"/> whose external system never

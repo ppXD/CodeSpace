@@ -786,7 +786,7 @@ function TierRow({ label, tier }: { label: string; tier: string }) {
 }
 
 function RowPop({ label, value, children }: { label: string; value: string; children: ReactNode }) {
-  const { open, setOpen, btnRef, popRef, pos } = usePopover();
+  const { open, setOpen, btnRef, popRef, pos } = usePopover({ minWidth: 260 });
   return (
     <>
       <button ref={btnRef} type="button" className="lt3-srow" data-open={open} onClick={() => setOpen(v => !v)}>
@@ -795,7 +795,18 @@ function RowPop({ label, value, children }: { label: string; value: string; chil
         <Ic.ChevronRight size={15} />
       </button>
       {open && pos && createPortal(
-        <div ref={popRef} className="lt3-pop lt3-rowpop" style={{ position: "fixed", left: pos.left, top: pos.top, minWidth: Math.max(pos.width, 260) }}>
+        <div
+          ref={popRef}
+          className="lt3-pop lt3-rowpop"
+          style={{
+            position: "fixed",
+            left: pos.left,
+            ...(pos.bottom != null ? { bottom: pos.bottom } : { top: pos.top }),
+            minWidth: Math.max(pos.width, 260),
+            maxHeight: pos.maxHeight,
+            overflowY: "auto",
+          }}
+        >
           {children}
         </div>,
         document.body,

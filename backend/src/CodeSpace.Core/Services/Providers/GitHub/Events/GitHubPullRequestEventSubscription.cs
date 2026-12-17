@@ -182,6 +182,7 @@ public sealed class GitHubPullRequestEventSubscription : IProviderEventSubscript
             MergedByExternalId = sender.GetProperty("id").GetRawText(),
             MergedByName = sender.GetProperty("login").GetString()!,
             MergeCommitSha = pr.TryGetProperty("merge_commit_sha", out var sha) && sha.ValueKind != JsonValueKind.Null ? sha.GetString() : null,
+            WebUrl = ReadString(pr, "html_url"),
             Labels = ExtractLabels(pr)
         };
     }

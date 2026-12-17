@@ -28,6 +28,7 @@ public static class TeamPermissions
     public const string AgentsWrite = "agents.write";
     public const string VariablesWrite = "variables.write";
     public const string ChatWrite = "chat.write";
+    public const string BoardsWrite = "boards.write";
 
     /// <summary>Spend a bound credential to act on the provider as the team (open a PR, post a review).</summary>
     public const string CredentialsUse = "credentials.use";

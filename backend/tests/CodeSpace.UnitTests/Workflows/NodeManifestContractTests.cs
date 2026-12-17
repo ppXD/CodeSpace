@@ -200,6 +200,12 @@ public class NodeManifestContractTests
         yield return new object[] { new HttpRequestNode(null!) };
         yield return new object[] { new LlmCompleteNode(null!, null!) };
         yield return new object[] { new GitPostPrCommentNode(null!) };
+        yield return new object[] { new BoardCreateCardNode(null!) };
+        yield return new object[] { new BoardUpdateCardNode(null!) };
+        yield return new object[] { new BoardAssignCardNode(null!) };
+        yield return new object[] { new BoardCommentCardNode(null!) };
+        yield return new object[] { new BoardSetStatusNode(null!) };
+        yield return new object[] { new BoardArchiveCardNode(null!) };
     }
 
     [Theory]
@@ -375,6 +381,7 @@ public class NodeManifestContractTests
         new FlowSubworkflowNode().Manifest.CanSuspend.ShouldBeTrue("flow.subworkflow parks on a Subworkflow wait");
         new AgentCodeNode().Manifest.CanSuspend.ShouldBeTrue("agent.run parks on an AgentRun wait");
         new ChatPostMessageNode(null!, null!, null!).Manifest.CanSuspend.ShouldBeTrue("chat.post_message can park on an Action wait when waitForResponse is on");
+        new BoardWaitCardNode(null!).Manifest.CanSuspend.ShouldBeTrue("board.wait_card parks on a BoardCard wait");
     }
 
     [Fact]
@@ -386,6 +393,8 @@ public class NodeManifestContractTests
         new TerminalNode().Manifest.CanSuspend.ShouldBeFalse("a terminal never suspends");
         new LogicMergeNode().Manifest.CanSuspend.ShouldBeFalse("logic.merge runs synchronously");
         new HttpRequestNode(null!).Manifest.CanSuspend.ShouldBeFalse("http.request runs synchronously (side-effecting but not parking)");
+        new BoardListCardsNode(null!).Manifest.CanSuspend.ShouldBeFalse("board.list_cards queries synchronously");
+        new BoardCreateCardNode(null!).Manifest.CanSuspend.ShouldBeFalse("board.create_card writes synchronously");
     }
 
     // PR-trigger schema dedup: the triggers an outsider can cause (opened, updated) share ONE ConfigSchema, and it is the

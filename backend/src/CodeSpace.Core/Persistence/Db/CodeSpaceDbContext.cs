@@ -34,6 +34,11 @@ public class CodeSpaceDbContext : DbContext, IUnitOfWork, IDataProtectionKeyCont
     public DbSet<ConnectionWebhookAttempt> ConnectionWebhookAttempt => Set<ConnectionWebhookAttempt>();
     public DbSet<Project> Project => Set<Project>();
     public DbSet<ProjectRepository> ProjectRepository => Set<ProjectRepository>();
+    public DbSet<BoardGroup> BoardGroup => Set<BoardGroup>();
+    public DbSet<Board> Board => Set<Board>();
+    public DbSet<BoardCard> BoardCard => Set<BoardCard>();
+    public DbSet<BoardCardLease> BoardCardLease => Set<BoardCardLease>();
+    public DbSet<BoardCardEvent> BoardCardEvent => Set<BoardCardEvent>();
     public DbSet<Role> Role => Set<Role>();
     public DbSet<Permission> Permission => Set<Permission>();
     public DbSet<RoleUser> RoleUser => Set<RoleUser>();
