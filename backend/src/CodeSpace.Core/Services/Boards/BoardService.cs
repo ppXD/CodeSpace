@@ -1070,27 +1070,46 @@ public sealed class BoardService : IBoardService, IScopedDependency
         return new BoardCardDetailDto { Card = card, Timeline = events };
     }
 
-    public async Task<(BoardCardDto Card, IReadOnlyList<BoardCardWaitTransitionEvent> TransitionEvents, bool BoardLive)?> GetCardForWaitEvaluationAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken)
+    public async Task<BoardCardWaitEvaluation?> GetCardForWaitEvaluationAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken)
     {
         var entity = await _db.BoardCard.AsNoTracking()
             .FirstOrDefaultAsync(c => c.Id == cardId && c.TeamId == teamId && c.DeletedDate == null, cancellationToken)
             .ConfigureAwait(false);
         if (entity == null) return null;
 
-        var boardLive = await (
+        var boardMeta = await (
                 from b in _db.Board.AsNoTracking()
                 join g in _db.BoardGroup.AsNoTracking() on b.GroupId equals g.Id
-                where b.Id == entity.BoardId && b.TeamId == teamId && b.DeletedDate == null && g.DeletedDate == null
-                select b.Id)
-            .AnyAsync(cancellationToken)
+                where b.Id == entity.BoardId && b.TeamId == teamId
+                select new { BoardDeletedAt = b.DeletedDate, GroupDeletedAt = g.DeletedDate })
+            .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
+
+        var boardDeletedAt = boardMeta?.BoardDeletedAt;
+        var groupDeletedAt = boardMeta?.GroupDeletedAt;
+        var boardLive = boardMeta != null && boardDeletedAt == null && groupDeletedAt == null;
+
+        DateTimeOffset? unavailableAt = entity.ArchivedAt;
+        if (boardDeletedAt.HasValue && (!unavailableAt.HasValue || boardDeletedAt.Value < unavailableAt.Value))
+            unavailableAt = boardDeletedAt.Value;
+        if (groupDeletedAt.HasValue && (!unavailableAt.HasValue || groupDeletedAt.Value < unavailableAt.Value))
+            unavailableAt = groupDeletedAt.Value;
 
         var hydrated = await HydrateCardsAsync(teamId, [entity], cancellationToken).ConfigureAwait(false);
         var eventsByCard = await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, [cardId], cancellationToken).ConfigureAwait(false);
         var transitionEvents = eventsByCard.TryGetValue(cardId, out var evs)
             ? evs
             : Array.Empty<BoardCardWaitTransitionEvent>();
-        return (hydrated[0], transitionEvents, boardLive);
+
+        return new BoardCardWaitEvaluation
+        {
+            Card = hydrated[0],
+            TransitionEvents = transitionEvents,
+            BoardLive = boardLive,
+            BoardDeletedAt = boardDeletedAt,
+            GroupDeletedAt = groupDeletedAt,
+            UnavailableAt = unavailableAt,
+        };
     }
 
     public async Task<CreateBoardCardResult> CreateCardAsync(Guid teamId, CreateBoardCardInput input, BoardActor actor, CancellationToken cancellationToken)

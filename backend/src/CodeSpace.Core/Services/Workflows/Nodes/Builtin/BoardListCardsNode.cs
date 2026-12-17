@@ -40,7 +40,7 @@ public sealed class BoardListCardsNode : INodeRuntime
                 "groupId": { "type": "string", "format": "uuid", "x-selector": "boardGroup", "description": "Optional group filter." },
                 "sourceId": { "type": "string", "description": "Exact external source event ID (for deduplication)." },
                 "prUrl": { "type": "string", "description": "Exact PR URL (e.g. from trigger.pr.merged)." },
-                "status": { "type": "string", "enum": ["PendingDispatch", "InProgress", "PendingReview", "Done"], "description": "Optional status filter." },
+                "status": { "type": "string", "enum": ["PendingDispatch", "InProgress", "PendingReview", "Done"], "x-enumLabels": { "PendingDispatch": "Pending dispatch", "InProgress": "In progress", "PendingReview": "Pending review", "Done": "Done" }, "description": "Optional status filter." },
                 "labels": { "type": "array", "items": { "type": "string" }, "description": "Optional required labels filter." },
                 "search": { "type": "string", "description": "Optional substring filter across title, #cardNumber, sourceId, or labels." },
                 "includeArchived": { "type": "boolean", "default": false, "description": "Include archived cards." },

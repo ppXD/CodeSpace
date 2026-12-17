@@ -159,6 +159,16 @@ public sealed record BoardActor
     public static BoardActor System(string name = "System") => new() { Type = BoardEventActorType.System, Name = name };
 }
 
+public sealed record BoardCardWaitEvaluation
+{
+    public required BoardCardDto Card { get; init; }
+    public required IReadOnlyList<BoardCardWaitTransitionEvent> TransitionEvents { get; init; }
+    public required bool BoardLive { get; init; }
+    public DateTimeOffset? BoardDeletedAt { get; init; }
+    public DateTimeOffset? GroupDeletedAt { get; init; }
+    public DateTimeOffset? UnavailableAt { get; init; }
+}
+
 public interface IBoardService
 {
     Task<IReadOnlyList<BoardGroupSummary>> ListGroupsAsync(Guid teamId, CancellationToken cancellationToken);
@@ -178,7 +188,7 @@ public interface IBoardService
     Task<BoardCardPage> ListCardsPageAsync(Guid teamId, ListBoardCardsFilter filter, CancellationToken cancellationToken);
     Task<BoardCardDto?> GetCardAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken);
     Task<BoardCardDetailDto?> GetCardDetailAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken);
-    Task<(BoardCardDto Card, IReadOnlyList<BoardCardWaitTransitionEvent> TransitionEvents, bool BoardLive)?> GetCardForWaitEvaluationAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken);
+    Task<BoardCardWaitEvaluation?> GetCardForWaitEvaluationAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken);
     Task<CreateBoardCardResult> CreateCardAsync(Guid teamId, CreateBoardCardInput input, BoardActor actor, CancellationToken cancellationToken);
     Task<BoardCardDto> UpdateCardAsync(Guid teamId, Guid cardId, UpdateBoardCardInput input, BoardActor actor, CancellationToken cancellationToken);
     Task<BoardCardDto> AssignCardAsync(Guid teamId, Guid cardId, Guid? assigneeUserId, BoardActor actor, CancellationToken cancellationToken);

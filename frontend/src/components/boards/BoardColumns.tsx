@@ -63,6 +63,12 @@ function BoardCardTile({
   onClick: () => void;
 }) {
   const prTag = extractPrTag(card.prUrl);
+  const showActiveLease = card.status === "InProgress" && Boolean(card.activeLease);
+  const showPrTag = card.status === "PendingReview" && Boolean(prTag);
+  const showDone = card.status === "Done";
+  const showAssignee = card.status === "PendingDispatch" && Boolean(card.assigneeUserName);
+  const showArchived = Boolean(card.archivedAt);
+  const hasFooter = showActiveLease || showPrTag || showDone || showAssignee || showArchived;
 
   return (
     <button
@@ -85,41 +91,43 @@ function BoardCardTile({
         </div>
       )}
 
-      <div className="brd-card-foot">
-        {card.status === "InProgress" && card.activeLease && (
-          <span className="brd-card-chip" data-tone="live" title={`Leased by ${card.activeLease.agentName ?? card.activeLease.clientInstanceId}`}>
-            <Ic.Bot size={12} />
-            {card.activeLease.agentName ?? card.activeLease.clientInstanceId}
-          </span>
-        )}
+      {hasFooter && (
+        <div className="brd-card-foot">
+          {showActiveLease && card.activeLease && (
+            <span className="brd-card-chip" data-tone="live" title={`Leased by ${card.activeLease.agentName ?? card.activeLease.clientInstanceId}`}>
+              <Ic.Bot size={12} />
+              {card.activeLease.agentName ?? card.activeLease.clientInstanceId}
+            </span>
+          )}
 
-        {card.status === "PendingReview" && prTag && (
-          <span className="brd-card-chip" data-tone="warn">
-            <Ic.PrOpen size={12} />
-            {prTag}
-          </span>
-        )}
+          {showPrTag && prTag && (
+            <span className="brd-card-chip" data-tone="warn">
+              <Ic.PrOpen size={12} />
+              {prTag}
+            </span>
+          )}
 
-        {card.status === "Done" && (
-          <span className="brd-card-chip" data-tone="good">
-            <Ic.Check size={12} />
-            {prTag ? `${prTag} · Done` : "Done"}
-          </span>
-        )}
+          {showDone && (
+            <span className="brd-card-chip" data-tone="good">
+              <Ic.Check size={12} />
+              {prTag ? `${prTag} · Done` : "Done"}
+            </span>
+          )}
 
-        {card.status === "PendingDispatch" && card.assigneeUserName && (
-          <span className="brd-card-chip">
-            <Ic.Users size={12} />
-            {card.assigneeUserName}
-          </span>
-        )}
+          {showAssignee && card.assigneeUserName && (
+            <span className="brd-card-chip">
+              <Ic.Users size={12} />
+              {card.assigneeUserName}
+            </span>
+          )}
 
-        {card.archivedAt && (
-          <span className="brd-card-chip">
-            <Ic.Archive size={11} /> Archived
-          </span>
-        )}
-      </div>
+          {showArchived && (
+            <span className="brd-card-chip">
+              <Ic.Archive size={11} /> Archived
+            </span>
+          )}
+        </div>
+      )}
     </button>
   );
 }

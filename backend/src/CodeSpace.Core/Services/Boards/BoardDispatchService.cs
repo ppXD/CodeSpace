@@ -161,26 +161,57 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
 
     public async Task<BoardCardLeaseDto> HeartbeatLeaseAsync(Guid teamId, Guid callerUserId, Guid leaseId, string leaseToken, int? extendTtlSeconds, CancellationToken cancellationToken)
     {
+        await using var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null;
+
+        if (_db.Database.IsNpgsql())
+        {
+            var targetCardId = await _db.BoardCardLease.AsNoTracking()
+                .Where(l => l.Id == leaseId && l.TeamId == teamId && l.OwnerUserId == callerUserId)
+                .Select(l => (Guid?)l.CardId)
+                .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+            if (targetCardId.HasValue)
+                await LockCardForUpdateAsync(teamId, targetCardId.Value, cancellationToken).ConfigureAwait(false);
+        }
+
         var lease = await LoadVerifiedActiveLeaseAsync(teamId, callerUserId, leaseId, leaseToken, cancellationToken).ConfigureAwait(false);
         var now = DateTimeOffset.UtcNow;
 
         if (lease.ExpiresAt <= now)
             throw BoardException.Conflict("Lease has already expired.");
 
-        var boardDefaultTtl = await (
+        var cardState = await (
                 from c in _db.BoardCard.AsNoTracking()
                 join b in _db.Board.AsNoTracking() on c.BoardId equals b.Id
-                where c.Id == lease.CardId
-                select (int?)b.DefaultLeaseTtlSeconds)
-            .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false) ?? 1800;
+                join g in _db.BoardGroup.AsNoTracking() on b.GroupId equals g.Id
+                where c.Id == lease.CardId && c.TeamId == teamId
+                select new
+                {
+                    c.ActiveLeaseId,
+                    c.DeletedDate,
+                    c.ArchivedAt,
+                    BoardDeletedDate = b.DeletedDate,
+                    GroupDeletedDate = g.DeletedDate,
+                    b.DefaultLeaseTtlSeconds,
+                })
+            .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+
+        if (cardState == null || cardState.DeletedDate != null || cardState.ArchivedAt != null || cardState.BoardDeletedDate != null || cardState.GroupDeletedDate != null)
+            throw BoardException.Conflict("Board card is no longer active and its lease cannot be renewed.");
+        if (cardState.ActiveLeaseId != lease.Id)
+            throw BoardException.Conflict("This lease no longer owns the card.");
+
         var currentWindow = (int)Math.Clamp((lease.ExpiresAt - lease.HeartbeatAt).TotalSeconds, BoardInputRules.MinLeaseTtlSeconds, BoardInputRules.MaxLeaseTtlSeconds);
-        var ttl = BoardInputRules.ResolveLeaseTtl(extendTtlSeconds ?? currentWindow, boardDefaultTtl);
+        var ttl = BoardInputRules.ResolveLeaseTtl(extendTtlSeconds ?? currentWindow, cardState.DefaultLeaseTtlSeconds);
 
         lease.HeartbeatAt = now;
         lease.ExpiresAt = now.AddSeconds(ttl);
         await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
-
-        return await MapLeaseDtoAsync(teamId, lease, cancellationToken).ConfigureAwait(false);
+        var dto = await MapLeaseDtoAsync(teamId, lease, cancellationToken).ConfigureAwait(false);
+        if (tx != null)
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return dto;
     }
 
     public async Task<BoardCardDto> ReleaseLeaseAsync(Guid teamId, Guid callerUserId, Guid leaseId, string leaseToken, string? reason, CancellationToken cancellationToken)

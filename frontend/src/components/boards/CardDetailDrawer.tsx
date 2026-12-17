@@ -47,11 +47,12 @@ export function CardDetailDrawer({
                 </span>
               )}
               {card && (
-                <span className="brd-policy-pill">
+                <span className="brd-drawer-badge">
+                  <span className="brd-policy-dot" data-policy={card.completionPolicy} aria-hidden="true" />
                   {card.completionPolicy === "OnDelivery" ? "Complete on delivery" : "External confirm"}
                 </span>
               )}
-              {card?.archivedAt && <span className="brd-policy-pill">Archived</span>}
+              {card?.archivedAt && <span className="brd-drawer-badge">Archived</span>}
             </div>
             <button type="button" className="mdl-x" onClick={onClose} aria-label="Close">
               <Ic.X size={14} />
@@ -149,11 +150,11 @@ export function CardDetailDrawer({
 
               {/* Active Lease Banner */}
               {card.activeLease && (
-                <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--wf-flow-soft)", border: "1px solid color-mix(in srgb, var(--wf-flow) 25%, transparent)" }}>
-                  <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--wf-flow)", display: "flex", alignItems: "center", gap: 6 }}>
+                <div className="brd-lease-banner">
+                  <div className="brd-lease-banner-h">
                     <Ic.Bot size={13} /> Active lease · {card.activeLease.agentName ?? card.activeLease.clientInstanceId}
                   </div>
-                  <div style={{ fontSize: 11.5, color: "var(--ink-2)", marginTop: 4 }}>
+                  <div className="brd-lease-banner-p">
                     Owner: {card.activeLease.ownerUserName ?? card.activeLease.ownerUserId} · Client: {card.activeLease.clientInstanceId} · Expires: {formatTime(card.activeLease.expiresAt)}
                   </div>
                 </div>
@@ -163,14 +164,14 @@ export function CardDetailDrawer({
               {card.deliverySummary && (
                 <div>
                   <div className="brd-sec-title">Delivery summary</div>
-                  <div className="brd-tl-body"><CardMarkdown>{card.deliverySummary}</CardMarkdown></div>
+                  <div className="brd-section-card"><CardMarkdown>{card.deliverySummary}</CardMarkdown></div>
                 </div>
               )}
 
               {/* Description */}
               <div>
                 <div className="brd-sec-title">Description</div>
-                <div style={{ background: "var(--bg)", border: "1px solid var(--line)", borderRadius: 8, padding: "10px 12px", fontSize: 12.5 }}>
+                <div className="brd-section-card">
                   {card.descriptionMd.trim() ? (
                     <CardMarkdown>{card.descriptionMd}</CardMarkdown>
                   ) : (
@@ -187,7 +188,7 @@ export function CardDetailDrawer({
                 ) : (
                   <div className="brd-timeline">
                     {timeline.map((ev) => (
-                      <div key={ev.id} className="brd-tl-item">
+                      <div key={ev.id} className="brd-tl-item" data-event={ev.eventType}>
                         <div className="brd-tl-head">
                           <span>
                             <span className="brd-tl-actor">{ev.actorNameSnapshot ?? ev.actorType}</span>

@@ -20,8 +20,11 @@ describe("SearchSelect — single", () => {
     render(<SearchSelect options={opts} value={[]} onChange={onChange} placeholder="Pick…" />);
 
     fireEvent.focus(screen.getByRole("textbox", { name: "Pick…" }));
+    expect(document.querySelector(".wf-userpick-control")?.getAttribute("data-open")).toBe("true");
+    expect(document.querySelector(".wf-userpick-caret")).not.toBeNull();
     fireEvent.mouseDown(screen.getByRole("option", { name: /Beta/ }));
     expect(onChange).toHaveBeenCalledWith(["b"]);   // single = array of one
+    expect(document.querySelector(".wf-userpick-control")?.getAttribute("data-open")).toBeNull();
   });
 
   it("renders the chosen value as a chip but keeps the input so you can switch directly", () => {

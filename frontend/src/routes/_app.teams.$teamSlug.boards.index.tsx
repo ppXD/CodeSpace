@@ -65,6 +65,16 @@ function BoardGroupsListPage() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
+          {query && (
+            <button
+              type="button"
+              className="brd-search-clear brd-search-clear-inline"
+              onClick={() => setQuery("")}
+              aria-label="Clear search"
+            >
+              <Ic.X size={11} />
+            </button>
+          )}
         </div>
         <div className="ct-spacer" />
         <span style={{ fontSize: 12, color: "var(--muted)" }}>
@@ -143,16 +153,20 @@ function BoardGroupsListPage() {
 
                 <div className="brd-group-card-stats">
                   <span className="brd-stat-chip" data-status="PendingDispatch">
-                    <span className="brd-col-dot" /> Pending {g.pendingDispatchCount}
+                    <span className="brd-stat-chip-l"><span className="brd-col-dot" /> Pending</span>
+                    <span className="brd-stat-chip-n">{g.pendingDispatchCount}</span>
                   </span>
                   <span className="brd-stat-chip" data-status="InProgress">
-                    <span className="brd-col-dot" /> In progress {g.inProgressCount}
+                    <span className="brd-stat-chip-l"><span className="brd-col-dot" /> In progress</span>
+                    <span className="brd-stat-chip-n">{g.inProgressCount}</span>
                   </span>
                   <span className="brd-stat-chip" data-status="PendingReview">
-                    <span className="brd-col-dot" /> Review {g.pendingReviewCount}
+                    <span className="brd-stat-chip-l"><span className="brd-col-dot" /> Review</span>
+                    <span className="brd-stat-chip-n">{g.pendingReviewCount}</span>
                   </span>
                   <span className="brd-stat-chip" data-status="Done">
-                    <span className="brd-col-dot" /> Done {g.doneCount}
+                    <span className="brd-stat-chip-l"><span className="brd-col-dot" /> Done</span>
+                    <span className="brd-stat-chip-n">{g.doneCount}</span>
                   </span>
                 </div>
               </button>

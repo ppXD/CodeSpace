@@ -82,6 +82,13 @@ describe("BoardColumns", () => {
     // Cards must NOT be draggable (UI disallows drag-and-drop status changes).
     expect(container.querySelectorAll("[draggable='true']").length).toBe(0);
 
+    // Card c1 (PendingDispatch, no assignee, not archived) has no footer chips so it omits .brd-card-foot.
+    const c1Card = screen.getByText("Login validation").closest("button")!;
+    expect(c1Card.querySelector(".brd-card-foot")).toBeNull();
+    // Card c2 (InProgress with active lease) renders its footer chip.
+    const c2Card = screen.getByText("Payment webhook").closest("button")!;
+    expect(c2Card.querySelector(".brd-card-foot")).not.toBeNull();
+
     fireEvent.click(screen.getByText("Login validation"));
     expect(onSelect).toHaveBeenCalledWith(cards[0]);
   });

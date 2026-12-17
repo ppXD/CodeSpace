@@ -458,8 +458,10 @@ public class BoardWorkflowNodesTests
         }), CancellationToken.None);
         archivedPark.Status.ShouldBe(NodeStatus.Failure);
 
-        // 5. Timeout wakeup after board deletion: an unsatisfied card on the deleted board returns card=null, timedOut=true,
-        //    while a card already delivered before deadline still preserves timedOut=false.
+        // 5. Timeout wakeup after board deletion:
+        //    - board deleted BEFORE deadline fails terminally;
+        //    - board deleted AFTER deadline resolves as timedOut=true with card=null;
+        //    - a card already delivered before deadline still preserves timedOut=false.
         var undeliveredBeforeDelete = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Unsatisfied before delete" }, BoardActor.Workflow(), CancellationToken.None);
         var undeliveredPark = await waitNode.RunAsync(BuildContext(teamId, new()
         {
@@ -467,16 +469,31 @@ public class BoardWorkflowNodesTests
             ["waitFor"] = "Delivered",
             ["timeoutMinutes"] = 10,
         }), CancellationToken.None);
+        var expiredDeadlineMarker = JsonSerializer.SerializeToElement(new
+        {
+            cardId = undeliveredBeforeDelete.Card.Id,
+            waitFor = "Delivered",
+            timedOut = true,
+            deadlineAt = DateTimeOffset.UtcNow.AddMinutes(-1),
+        });
         await boardService.DeleteBoardAsync(teamId, board.Id, userId, CancellationToken.None);
 
-        var deletedTimeout = await waitNode.RunAsync(BuildContext(teamId, new()
+        var deletedBeforeDeadline = await waitNode.RunAsync(BuildContext(teamId, new()
         {
             ["cardId"] = undeliveredBeforeDelete.Card.Id.ToString(),
             ["waitFor"] = "Delivered",
         }, undeliveredPark.SuspendUntil!.TimeoutPayload!.Value.Clone()), CancellationToken.None);
-        deletedTimeout.Status.ShouldBe(NodeStatus.Success);
-        deletedTimeout.Outputs["timedOut"].GetBoolean().ShouldBeTrue();
-        deletedTimeout.Outputs["card"].ValueKind.ShouldBe(JsonValueKind.Null);
+        deletedBeforeDeadline.Status.ShouldBe(NodeStatus.Failure);
+        deletedBeforeDeadline.Error!.ShouldContain("deleted");
+
+        var deletedAfterDeadline = await waitNode.RunAsync(BuildContext(teamId, new()
+        {
+            ["cardId"] = undeliveredBeforeDelete.Card.Id.ToString(),
+            ["waitFor"] = "Delivered",
+        }, expiredDeadlineMarker.Clone()), CancellationToken.None);
+        deletedAfterDeadline.Status.ShouldBe(NodeStatus.Success);
+        deletedAfterDeadline.Outputs["timedOut"].GetBoolean().ShouldBeTrue();
+        deletedAfterDeadline.Outputs["card"].ValueKind.ShouldBe(JsonValueKind.Null);
 
         var preDeadlineDeletedRes = await waitNode.RunAsync(BuildContext(teamId, new()
         {
@@ -656,5 +673,159 @@ public class BoardWorkflowNodesTests
             .Status.ShouldBe(NodeStatus.Failure);
         (await listNode.RunAsync(BuildContext(teamId, new() { ["boardId"] = board.Id.ToString(), ["cursor"] = "not-a-valid-cursor" }), CancellationToken.None))
             .Status.ShouldBe(NodeStatus.Failure);
+    }
+
+    [Fact]
+    public async Task BoardWaitCardNode_timeout_rehydration_fails_when_card_missing_or_unavailable_before_deadline()
+    {
+        await using var db = CreateDb();
+        var boardService = new BoardService(db, new NoopNotifier(), new NoopPostCommit(), NullLogger<BoardService>.Instance);
+
+        var teamId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var group = await boardService.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "G" }, userId, CancellationToken.None);
+        var board = await boardService.CreateBoardAsync(teamId, new CreateBoardInput { GroupId = group.Id, Name = "B" }, userId, CancellationToken.None);
+        var waitNode = new BoardWaitCardNode(boardService);
+
+        // 1. Missing card fails terminally on timeout resume instead of returning Ok(timedOut: true).
+        var missingCardId = Guid.NewGuid();
+        var futureDeadline = DateTimeOffset.UtcNow.AddMinutes(5);
+        var missingRes = await waitNode.RunAsync(BuildContext(
+            teamId,
+            new() { ["cardId"] = missingCardId.ToString(), ["waitFor"] = "Delivered" },
+            resumePayload: JsonSerializer.SerializeToElement(new { cardId = missingCardId, waitFor = "Delivered", timedOut = true, deadlineAt = futureDeadline })),
+            CancellationToken.None);
+        missingRes.Status.ShouldBe(NodeStatus.Failure);
+        missingRes.Error!.ShouldContain("no longer exists");
+
+        // 2. Card archived BEFORE deadline fails terminally on timeout resume.
+        var archivedCard = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Archived before deadline" }, BoardActor.Workflow(), CancellationToken.None);
+        await boardService.ArchiveCardAsync(teamId, archivedCard.Card.Id, "Archived early", BoardActor.User(userId), CancellationToken.None);
+        var archivedBeforeRes = await waitNode.RunAsync(BuildContext(
+            teamId,
+            new() { ["cardId"] = archivedCard.Card.Id.ToString(), ["waitFor"] = "Delivered" },
+            resumePayload: JsonSerializer.SerializeToElement(new { cardId = archivedCard.Card.Id, waitFor = "Delivered", timedOut = true, deadlineAt = DateTimeOffset.UtcNow.AddMinutes(5) })),
+            CancellationToken.None);
+        archivedBeforeRes.Status.ShouldBe(NodeStatus.Failure);
+        archivedBeforeRes.Error!.ShouldContain("archived");
+
+        // 3. Card archived AFTER deadline still resolves as timedOut=true (deadline expired before archive).
+        var archivedAfterRes = await waitNode.RunAsync(BuildContext(
+            teamId,
+            new() { ["cardId"] = archivedCard.Card.Id.ToString(), ["waitFor"] = "Delivered" },
+            resumePayload: JsonSerializer.SerializeToElement(new { cardId = archivedCard.Card.Id, waitFor = "Delivered", timedOut = true, deadlineAt = DateTimeOffset.UtcNow.AddMinutes(-5) })),
+            CancellationToken.None);
+        archivedAfterRes.Status.ShouldBe(NodeStatus.Success);
+        archivedAfterRes.Outputs["timedOut"].GetBoolean().ShouldBeTrue();
+
+        // 4. Board deleted BEFORE deadline fails terminally on timeout resume.
+        var board2 = await boardService.CreateBoardAsync(teamId, new CreateBoardInput { GroupId = group.Id, Name = "B2" }, userId, CancellationToken.None);
+        var cardOnDeletedBoard = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board2.Id, Title = "On deleted board" }, BoardActor.Workflow(), CancellationToken.None);
+        await boardService.DeleteBoardAsync(teamId, board2.Id, userId, CancellationToken.None);
+        var deletedBoardRes = await waitNode.RunAsync(BuildContext(
+            teamId,
+            new() { ["cardId"] = cardOnDeletedBoard.Card.Id.ToString(), ["waitFor"] = "Delivered" },
+            resumePayload: JsonSerializer.SerializeToElement(new { cardId = cardOnDeletedBoard.Card.Id, waitFor = "Delivered", timedOut = true, deadlineAt = DateTimeOffset.UtcNow.AddMinutes(5) })),
+            CancellationToken.None);
+        deletedBoardRes.Status.ShouldBe(NodeStatus.Failure);
+        deletedBoardRes.Error!.ShouldContain("Board");
+        deletedBoardRes.Error!.ShouldContain("deleted");
+
+        // 5. Group deleted BEFORE deadline fails terminally with group-deletion diagnostic.
+        var group2 = await boardService.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "G2" }, userId, CancellationToken.None);
+        var board3 = await boardService.CreateBoardAsync(teamId, new CreateBoardInput { GroupId = group2.Id, Name = "B3" }, userId, CancellationToken.None);
+        var cardOnDeletedGroup = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board3.Id, Title = "On deleted group" }, BoardActor.Workflow(), CancellationToken.None);
+        await boardService.DeleteGroupAsync(teamId, group2.Id, userId, CancellationToken.None);
+        var deletedGroupRes = await waitNode.RunAsync(BuildContext(
+            teamId,
+            new() { ["cardId"] = cardOnDeletedGroup.Card.Id.ToString(), ["waitFor"] = "Delivered" },
+            resumePayload: JsonSerializer.SerializeToElement(new { cardId = cardOnDeletedGroup.Card.Id, waitFor = "Delivered", timedOut = true, deadlineAt = DateTimeOffset.UtcNow.AddMinutes(5) })),
+            CancellationToken.None);
+        deletedGroupRes.Status.ShouldBe(NodeStatus.Failure);
+        deletedGroupRes.Error!.ShouldContain("group");
+        deletedGroupRes.Error!.ShouldContain("deleted");
+    }
+
+    [Fact]
+    public async Task Heartbeat_rejects_lease_when_card_becomes_archived_or_loses_active_ownership()
+    {
+        await using var db = CreateDb();
+        var boardService = new BoardService(db, new NoopNotifier(), new NoopPostCommit(), NullLogger<BoardService>.Instance);
+        var dispatchService = new BoardDispatchService(db, boardService, new NoopNotifier(), new NoopPostCommit(), NullLogger<BoardDispatchService>.Instance);
+
+        var teamId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var group = await boardService.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "G" }, userId, CancellationToken.None);
+        var board = await boardService.CreateBoardAsync(teamId, new CreateBoardInput { GroupId = group.Id, Name = "B" }, userId, CancellationToken.None);
+
+        // Case A: detached active_lease_id while lease row is still marked Active.
+        var detachedCard = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Detached target", Labels = ["frontend"] }, BoardActor.Workflow(), CancellationToken.None);
+        var detachedClaim = await dispatchService.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+        {
+            ClientInstanceId = "cli-1",
+            AgentName = "Agent",
+            Labels = ["frontend"],
+            Scope = BoardDispatchScope.TeamPool,
+        }, CancellationToken.None);
+        detachedClaim.ShouldNotBeNull();
+
+        var detachedRow = await db.BoardCard.FindAsync(detachedCard.Card.Id);
+        detachedRow!.ActiveLeaseId = null;
+        await db.SaveChangesAsync();
+
+        var detachedEx = await Should.ThrowAsync<BoardException>(() =>
+            dispatchService.HeartbeatLeaseAsync(teamId, userId, detachedClaim!.Lease.Id, detachedClaim.LeaseToken, 600, CancellationToken.None));
+        detachedEx.Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Conflict);
+
+        // Case B: card is archived while a stale lease row still points at it.
+        var archivedCard = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Archived target", Labels = ["backend"] }, BoardActor.Workflow(), CancellationToken.None);
+        var archivedClaim = await dispatchService.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+        {
+            ClientInstanceId = "cli-2",
+            AgentName = "Agent",
+            Labels = ["backend"],
+            Scope = BoardDispatchScope.TeamPool,
+        }, CancellationToken.None);
+        archivedClaim.ShouldNotBeNull();
+
+        var archivedRow = await db.BoardCard.FindAsync(archivedCard.Card.Id);
+        archivedRow!.ArchivedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync();
+
+        var archivedEx = await Should.ThrowAsync<BoardException>(() =>
+            dispatchService.HeartbeatLeaseAsync(teamId, userId, archivedClaim!.Lease.Id, archivedClaim.LeaseToken, 600, CancellationToken.None));
+        archivedEx.Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Conflict);
+    }
+
+    [Fact]
+    public void Board_node_manifests_declare_friendly_enum_labels_for_all_enum_inputs()
+    {
+        var nodes = new INodeRuntime[]
+        {
+            new BoardCreateCardNode(null!),
+            new BoardSetStatusNode(null!),
+            new BoardWaitCardNode(null!),
+            new BoardListCardsNode(null!),
+        };
+
+        foreach (var node in nodes)
+        {
+            var props = node.Manifest.InputSchema.GetProperty("properties");
+            foreach (var prop in props.EnumerateObject())
+            {
+                if (!prop.Value.TryGetProperty("enum", out var enumEl)) continue;
+
+                prop.Value.TryGetProperty("x-enumLabels", out var labelsEl)
+                    .ShouldBeTrue($"{node.TypeKey}.{prop.Name} must declare x-enumLabels");
+
+                foreach (var val in enumEl.EnumerateArray())
+                {
+                    var key = val.GetString()!;
+                    labelsEl.TryGetProperty(key, out var friendly)
+                        .ShouldBeTrue($"{node.TypeKey}.{prop.Name} missing x-enumLabels entry for '{key}'");
+                    friendly.GetString().ShouldNotBeNullOrWhiteSpace();
+                }
+            }
+        }
     }
 }

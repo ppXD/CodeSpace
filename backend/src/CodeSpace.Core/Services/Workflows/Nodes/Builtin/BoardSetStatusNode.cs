@@ -37,7 +37,7 @@ public sealed class BoardSetStatusNode : INodeRuntime
               "type": "object",
               "properties": {
                 "cardId": { "type": "string", "format": "uuid", "description": "Card UUID." },
-                "status": { "type": "string", "enum": ["PendingDispatch", "PendingReview", "Done"], "description": "Target status. In progress is set only when an agent claims the card." },
+                "status": { "type": "string", "enum": ["PendingDispatch", "PendingReview", "Done"], "x-control": "segmented", "x-enumLabels": { "PendingDispatch": "Pending dispatch", "PendingReview": "Pending review", "Done": "Done" }, "description": "Target status. In progress is set only when an agent claims the card." },
                 "reason": { "type": "string", "description": "Optional audit reason written to the card timeline." },
                 "expectedPrUrl": { "type": "string", "description": "Optional PR URL guard (e.g. {{trigger.webUrl}} from trigger.pr.merged). When provided, applies only if the card is still bound to this PR without an active lease (and in PendingReview when completing), preventing stale merge events from completing reworked cards or revoking a new lease." }
               },

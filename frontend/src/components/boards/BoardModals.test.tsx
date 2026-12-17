@@ -207,8 +207,8 @@ describe("BoardModals — validation and accurate copy", () => {
 
     render(<BoardModal mode="edit" groupId="group-1" board={board90} onClose={onClose} />);
     const ttlInput = screen.getByLabelText(/Default lease timeout/i) as HTMLInputElement;
-    const unitSelect = screen.getByLabelText(/Lease timeout unit/i) as HTMLSelectElement;
-    expect(unitSelect.value).toBe("seconds");
+    const unitTrigger = screen.getByRole("button", { name: /Lease timeout unit/i });
+    expect(unitTrigger).toHaveTextContent("seconds");
     expect(ttlInput.value).toBe("90");
 
     for (const invalid of ["", "59", "0", "-5", "86401", "90.5"]) {
@@ -236,7 +236,8 @@ describe("BoardModals — validation and accurate copy", () => {
 
     render(<BoardModal mode="create" groupId="group-1" onClose={onClose} />);
     fireEvent.change(screen.getByLabelText(/Board name/i), { target: { value: "Fast" } });
-    fireEvent.change(screen.getByLabelText(/Lease timeout unit/i), { target: { value: "seconds" } });
+    fireEvent.click(screen.getByRole("button", { name: /Lease timeout unit/i }));
+    fireEvent.click(screen.getByRole("option", { name: "seconds" }));
     expect((screen.getByLabelText(/Default lease timeout/i) as HTMLInputElement).value).toBe("1800");
 
     fireEvent.change(screen.getByLabelText(/Default lease timeout/i), { target: { value: "95" } });
@@ -267,8 +268,26 @@ describe("BoardModals — validation and accurate copy", () => {
     // Even if a caller swaps board prop to boardB without a key, draft resets to boardB instead of leaking A's draft.
     rerender(<BoardModal mode="edit" groupId="group-1" board={boardB} onClose={vi.fn()} />);
     expect((screen.getByLabelText(/Board name/i) as HTMLInputElement).value).toBe("Board B");
-    expect((screen.getByLabelText(/Lease timeout unit/i) as HTMLSelectElement).value).toBe("minutes");
+    expect(screen.getByRole("button", { name: /Lease timeout unit/i })).toHaveTextContent("minutes");
     expect((screen.getByLabelText(/Default lease timeout/i) as HTMLInputElement).value).toBe("5");
+  });
+
+  it("uses custom warm Combo for lease unit (no native select) and Escape closes only the dropdown", () => {
+    const onClose = vi.fn();
+    render(<BoardModal mode="create" groupId="group-1" onClose={onClose} />);
+
+    expect(document.querySelector("select")).toBeNull();
+    const unitTrigger = screen.getByRole("button", { name: /Lease timeout unit/i });
+    fireEvent.click(unitTrigger);
+    expect(screen.getByRole("listbox", { name: /Lease timeout unit/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("listbox", { name: /Lease timeout unit/i })).toBeNull();
+    expect(document.activeElement).toBe(unitTrigger);
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("blocks BoardGroupModal submit when targetDeleted is set, syncs untouched fields, and submits partial patches", async () => {

@@ -22,8 +22,14 @@ interface SearchSelectProps {
   loading?: boolean;
   /** Placeholder for the search input when nothing is chosen. */
   placeholder?: string;
+  /** Optional explicit aria-label for the search input (defaults to `placeholder`). */
+  inputAriaLabel?: string;
   /** Help line under the control (e.g. multi-select "empty = all"). Omit for none. */
   hint?: string;
+  loadingText?: string;
+  emptyQueryText?: string;
+  emptyAllText?: string;
+  unavailableLabel?: string;
 }
 
 /** How many filtered candidates the dropdown shows before asking the operator to keep typing. */
@@ -36,7 +42,20 @@ const MAX_VISIBLE = 8;
  * backspace / escape) and capped at {@link MAX_VISIBLE}. A saved id no longer in `options` stays visible as
  * a flagged chip so the field never silently blanks. The stored value is unchanged (an id / array of ids).
  */
-export function SearchSelect({ options, value, onChange, multi = false, loading = false, placeholder = "Search…", hint }: SearchSelectProps) {
+export function SearchSelect({
+  options,
+  value,
+  onChange,
+  multi = false,
+  loading = false,
+  placeholder = "Search…",
+  inputAriaLabel,
+  hint,
+  loadingText = "Loading…",
+  emptyQueryText = "No match.",
+  emptyAllText = "Nothing to add.",
+  unavailableLabel = "Unavailable",
+}: SearchSelectProps) {
   const byId = useMemo(() => new Map(options.map((o) => [o.id, o])), [options]);
 
   const [query, setQuery] = useState("");
@@ -72,10 +91,10 @@ export function SearchSelect({ options, value, onChange, multi = false, loading 
 
   return (
     <div className="wf-userpick">
-      <div className="wf-userpick-control">
+      <div className="wf-userpick-control" data-open={open || undefined}>
         {value.map((id) => {
           const opt = byId.get(id);
-          const label = opt ? opt.label : "Unavailable";
+          const label = opt ? opt.label : unavailableLabel;
           const av = opt?.avatar;
 
           return (
@@ -94,21 +113,24 @@ export function SearchSelect({ options, value, onChange, multi = false, loading 
           className="wf-userpick-input"
           value={query}
           placeholder={value.length === 0 ? placeholder : (multi ? "Add another…" : "Change…")}
-          aria-label={placeholder}
+          aria-label={inputAriaLabel ?? placeholder}
           onChange={(e) => { setQuery(e.target.value); setOpen(true); setActiveIndex(0); }}
           onFocus={() => setOpen(true)}
           onClick={() => setOpen(true)}
           onBlur={() => setOpen(false)}
           onKeyDown={onKeyDown}
         />
+        <span className="wf-userpick-caret" aria-hidden="true">
+          <Ic.ChevronDown size={12} />
+        </span>
       </div>
 
       {open && (
         <div className="wf-userpick-pop" role="listbox">
           {loading ? (
-            <div className="wf-userpick-empty">Loading…</div>
+            <div className="wf-userpick-empty">{loadingText}</div>
           ) : visible.length === 0 ? (
-            <div className="wf-userpick-empty">{query ? "No match." : "Nothing to add."}</div>
+            <div className="wf-userpick-empty">{query ? emptyQueryText : emptyAllText}</div>
           ) : (
             <>
               {visible.map((o, i) => (

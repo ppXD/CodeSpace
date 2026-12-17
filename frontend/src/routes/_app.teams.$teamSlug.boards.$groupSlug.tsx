@@ -325,6 +325,7 @@ export function BoardGroupPage() {
             <button
               type="button"
               className="brd-group-switch-btn"
+              data-open={groupMenuOpen || undefined}
               aria-haspopup="listbox"
               aria-expanded={groupMenuOpen}
               onClick={() => setGroupMenuOpen((o) => !o)}
@@ -353,7 +354,10 @@ export function BoardGroupPage() {
                       }}
                     >
                       <span className="brd-group-pop-name">{g.name}</span>
-                      <span className="brd-tab-count">{g.boardCount}</span>
+                      <span className="brd-group-pop-right">
+                        {g.id === group.id && <span className="brd-status-check" aria-hidden="true"><Ic.Check size={12} /></span>}
+                        <span className="brd-tab-count">{g.boardCount}</span>
+                      </span>
                     </button>
                   ))}
                 </div>
@@ -488,7 +492,7 @@ export function BoardGroupPage() {
                     setSearchText(next);
                     if (!next.trim()) setDebouncedSearch("");
                   }}
-                  placeholder="Filter by title, #number, or source…"
+                  placeholder="Filter cards, #number, source…"
                   aria-label="Filter cards"
                 />
                 {searchText && (

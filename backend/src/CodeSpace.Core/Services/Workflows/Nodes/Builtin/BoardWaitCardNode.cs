@@ -44,7 +44,7 @@ public sealed class BoardWaitCardNode : INodeRuntime
               "type": "object",
               "properties": {
                 "cardId": { "type": "string", "format": "uuid", "description": "Card UUID to wait on." },
-                "waitFor": { "type": "string", "enum": ["Delivered", "PendingReview", "Done"], "default": "Delivered", "description": "Condition that wakes this workflow." },
+                "waitFor": { "type": "string", "enum": ["Delivered", "PendingReview", "Done"], "default": "Delivered", "x-control": "segmented", "x-enumLabels": { "Delivered": "Delivered", "PendingReview": "Pending review", "Done": "Done" }, "description": "Condition that wakes this workflow." },
                 "timeoutMinutes": { "type": "integer", "minimum": 1, "description": "Optional deadline in minutes. If reached before the card satisfies waitFor, resumes with timedOut=true." }
               },
               "required": ["cardId"]
@@ -88,18 +88,37 @@ public sealed class BoardWaitCardNode : INodeRuntime
                         return NodeResult.Fail($"Invalid waitFor '{invalidWaitRaw}'. Expected Delivered, PendingReview, or Done.");
 
                     var eval = await _boardService.GetCardForWaitEvaluationAsync(resumeTeamId, resumeCardId, cancellationToken).ConfigureAwait(false);
-                    if (eval != null && BoardCardWaitPayload.TryReadDeadlineAt(payload, out var persistedDeadline))
+                    var hasDeadline = BoardCardWaitPayload.TryReadDeadlineAt(payload, out var persistedDeadline);
+                    if (eval != null && hasDeadline)
                     {
                         var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
-                            eval.Value.Card.Status, eval.Value.Card.DeliveredAt, eval.Value.Card.CompletedAt, eval.Value.Card.LastModifiedDate,
-                            eval.Value.TransitionEvents, resumeWaitFor);
+                            eval.Card.Status, eval.Card.DeliveredAt, eval.Card.CompletedAt, eval.Card.LastModifiedDate,
+                            eval.TransitionEvents, resumeWaitFor);
                         if (BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, persistedDeadline))
                         {
-                            return NodeResult.Ok(BoardCardWaitPayload.ToNodeOutputs(eval.Value.Card, timedOut: false));
+                            return NodeResult.Ok(BoardCardWaitPayload.ToNodeOutputs(eval.Card, timedOut: false));
                         }
                     }
 
-                    var liveCard = eval is { BoardLive: true } ? eval.Value.Card : null;
+                    // Keep the timeout-resume contract consistent with BoardCardWaitNotifier and StuckRunReconciler:
+                    // a missing card or one that became unavailable (archived / board deleted / group deleted) on or
+                    // before the deadline must fail terminally instead of silently succeeding with timedOut=true.
+                    if (eval == null)
+                        return NodeResult.Fail($"Board card '{resumeCardId}' no longer exists and cannot reach '{resumeWaitFor}'.");
+
+                    var becameUnavailableBeforeOrAtDeadline = !eval.BoardLive && !eval.UnavailableAt.HasValue
+                        || (eval.UnavailableAt.HasValue && (!hasDeadline || eval.UnavailableAt.Value <= persistedDeadline));
+                    if (becameUnavailableBeforeOrAtDeadline)
+                    {
+                        var reason = eval.GroupDeletedAt.HasValue && eval.GroupDeletedAt == eval.UnavailableAt
+                            ? $"Board group for card #{eval.Card.CardNumber} ('{eval.Card.Title}') was deleted and can no longer reach '{resumeWaitFor}'."
+                            : (eval.BoardDeletedAt.HasValue && eval.BoardDeletedAt == eval.UnavailableAt) || (!eval.BoardLive && !eval.UnavailableAt.HasValue)
+                                ? $"Board for card #{eval.Card.CardNumber} ('{eval.Card.Title}') was deleted and can no longer reach '{resumeWaitFor}'."
+                                : $"Board card #{eval.Card.CardNumber} ('{eval.Card.Title}') was archived and can no longer reach '{resumeWaitFor}'.";
+                        return NodeResult.Fail(reason);
+                    }
+
+                    var liveCard = eval.BoardLive ? eval.Card : null;
                     return NodeResult.Ok(BoardCardWaitPayload.ToNodeOutputs(liveCard, timedOut: true));
                 }
             }

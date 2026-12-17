@@ -19,6 +19,11 @@ const COMPLETION_POLICY_OPTIONS: Option[] = [
   { value: "OnDelivery", label: "Complete on delivery", desc: "Agent delivery completes the card immediately." },
 ];
 
+const LEASE_TTL_UNIT_OPTIONS: Option[] = [
+  { value: "minutes", label: "minutes" },
+  { value: "seconds", label: "seconds" },
+];
+
 function ModalShell({
   title,
   sub,
@@ -43,7 +48,7 @@ function ModalShell({
   }, [onClose, escapeDisabled]);
 
   return createPortal(
-    <div className="acs-root">
+    <>
       <div className="mdl-mask" onClick={onClose} />
       <div className="mdl" role="dialog" aria-modal="true" aria-label={title} style={{ width: 520, maxWidth: "94vw" }}>
         <div className="mdl-head">
@@ -58,7 +63,7 @@ function ModalShell({
         <div className="mdl-body">{children}</div>
         {foot}
       </div>
-    </div>,
+    </>,
     document.body,
   );
 }
@@ -192,14 +197,14 @@ export function BoardGroupModal({
           <div className="cn-banner-p">{error}</div>
         </div>
       )}
-      <div className="wf-form">
+      <div className="wf-form brd-modal-form">
         <div className="wf-form-row">
           <label className="wf-form-label" htmlFor="bg-name">Group name<span className="wf-form-required">*</span></label>
-          <input id="bg-name" className="wf-form-input" value={name} onChange={(e) => { setName(e.target.value); setNameDirty(true); }} placeholder="e.g. Frontend, Backend, QA" autoFocus disabled={blocked} />
+          <input id="bg-name" className="wf-form-input brd-modal-input" value={name} onChange={(e) => { setName(e.target.value); setNameDirty(true); }} placeholder="e.g. Frontend, Backend, QA" autoFocus disabled={blocked} />
         </div>
         <div className="wf-form-row">
           <label className="wf-form-label" htmlFor="bg-desc">Description</label>
-          <input id="bg-desc" className="wf-form-input" value={description} onChange={(e) => { setDescription(e.target.value); setDescriptionDirty(true); }} placeholder="Optional description for this group" disabled={blocked} />
+          <textarea id="bg-desc" rows={2} className="wf-form-textarea brd-modal-textarea" value={description} onChange={(e) => { setDescription(e.target.value); setDescriptionDirty(true); }} placeholder="Optional description for this group" disabled={blocked} />
         </div>
       </div>
     </ModalShell>
@@ -419,29 +424,37 @@ export function BoardModal({
           <div className="cn-banner-p">{error}</div>
         </div>
       )}
-      <div className="wf-form">
+      <div className="wf-form brd-modal-form">
         <div className="wf-form-row">
           <label className="wf-form-label" htmlFor="b-name">Board name<span className="wf-form-required">*</span></label>
-          <input id="b-name" className="wf-form-input" value={name} onChange={(e) => { setName(e.target.value); setNameDirty(true); }} placeholder="e.g. Feature backlog, Bug triage, Sprint 12" autoFocus disabled={blocked} />
+          <input id="b-name" className="wf-form-input brd-modal-input" value={name} onChange={(e) => { setName(e.target.value); setNameDirty(true); }} placeholder="e.g. Feature backlog, Bug triage, Sprint 12" autoFocus disabled={blocked} />
         </div>
         <div className="wf-form-row">
           <label className="wf-form-label" htmlFor="b-desc">Description</label>
-          <input id="b-desc" className="wf-form-input" value={description} onChange={(e) => { setDescription(e.target.value); setDescriptionDirty(true); }} placeholder="Optional board description" disabled={blocked} />
+          <textarea id="b-desc" rows={2} className="wf-form-textarea brd-modal-textarea" value={description} onChange={(e) => { setDescription(e.target.value); setDescriptionDirty(true); }} placeholder="Optional board description" disabled={blocked} />
         </div>
         <div className="wf-form-row">
           <span className="wf-form-label">Default completion policy</span>
-          <Combo value={policy} options={COMPLETION_POLICY_OPTIONS} disabled={blocked} onChange={(v) => { setPolicy(v as BoardCompletionPolicy); setPolicyDirty(true); }} />
+          <Combo
+            listboxLabel="Default completion policy"
+            value={policy}
+            options={COMPLETION_POLICY_OPTIONS}
+            buttonClassName="lt3-combo-btn brd-modal-combo"
+            disabled={blocked}
+            onChange={(v) => { setPolicy(v as BoardCompletionPolicy); setPolicyDirty(true); }}
+          />
           <span className="wf-form-help">{COMPLETION_POLICY_OPTIONS.find((o) => o.value === policy)?.desc}</span>
         </div>
         <div className="wf-form-row">
           <label className="wf-form-label" htmlFor="b-ttl">Default lease timeout ({ttlUnit})</label>
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <div className="brd-ttl-row">
             <input
               id="b-ttl"
               type="number"
+              inputMode="numeric"
               min={ttlUnit === "minutes" ? 1 : 60}
               max={ttlUnit === "minutes" ? 1440 : 86400}
-              className="wf-form-input"
+              className="wf-form-input brd-modal-input brd-num-input"
               style={{ flex: 1 }}
               value={leaseValue}
               onChange={(e) => {
@@ -450,17 +463,15 @@ export function BoardModal({
               }}
               disabled={blocked}
             />
-            <select
-              aria-label="Lease timeout unit"
-              className="wf-form-input"
-              style={{ width: 116, flexShrink: 0 }}
+            <Combo
+              ariaLabel="Lease timeout unit"
               value={ttlUnit}
-              onChange={(e) => handleUnitChange(e.target.value as LeaseTtlUnit)}
+              options={LEASE_TTL_UNIT_OPTIONS}
+              buttonClassName="lt3-combo-btn brd-modal-combo brd-ttl-unit-combo"
+              popoverMinWidth={128}
               disabled={blocked}
-            >
-              <option value="minutes">minutes</option>
-              <option value="seconds">seconds</option>
-            </select>
+              onChange={(v) => handleUnitChange(v as LeaseTtlUnit)}
+            />
           </div>
           <span className="wf-form-help">Cards whose agent lease expires without heartbeat automatically return to Pending dispatch (60–86400 seconds).</span>
         </div>
