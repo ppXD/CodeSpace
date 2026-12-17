@@ -814,6 +814,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
         foreach (var card in cards)
         {
             await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, "Board deleted", cancellationToken).ConfigureAwait(false);
+            CloseUnclaimedWp5DispatchIfAny(card, now, "BoardDeleted");
             card.ArchivedAt = now;
             card.LastModifiedDate = now;
             card.LastModifiedBy = actorUserId;
@@ -1440,6 +1441,8 @@ public sealed class BoardService : IBoardService, IScopedDependency
             ?? throw BoardException.NotFound("Board card not found.");
         if (card.ArchivedAt.HasValue)
             throw BoardException.Conflict("Archived cards cannot be modified.");
+        if (card.CurrentExecutionRequestId.HasValue || card.CurrentAgentRunId.HasValue)
+            throw BoardException.Conflict("Card has an active WP5 dispatch; close or re-dispatch via the WP5 dispatch entry instead of mutating assignee directly.");
 
         await ValidateOptionalRefsAsync(teamId, null, assigneeUserId, cancellationToken).ConfigureAwait(false);
 
@@ -1573,7 +1576,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
                 if (decision.Kind != StatusTransitionKind.AlreadyCompletedNoOp)
                 {
-                    if (card.ActiveLeaseId.HasValue)
+                    if (card.ActiveLeaseId.HasValue || card.CurrentAgentRunId.HasValue || card.CurrentExecutionRequestId.HasValue)
                         throw BoardException.Conflict("Card currently holds an active lease and cannot be transitioned by a PR-guarded status update.");
                     if (targetStatus == BoardCardStatus.Done && card.Status != BoardCardStatus.PendingReview)
                         throw BoardException.Conflict("PR-guarded completion requires the card to be in Pending review for the expected PR.");
@@ -1606,11 +1609,16 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 };
             }
 
+            if (card.CurrentAgentRunId.HasValue)
+                throw BoardException.Conflict("Card currently has an active WP5 agent run; cancel or wait for completion before changing status.");
+
             var now = DateTimeOffset.UtcNow;
             var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
 
             // Rule: if the card currently holds an Active lease, revoke it BEFORE applying the status change.
             leaseRevoked = await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? $"Status changed to {targetStatus}", cancellationToken).ConfigureAwait(false);
+            if (targetStatus != BoardCardStatus.PendingDispatch)
+                CloseUnclaimedWp5DispatchIfAny(card, now, "StatusChanged");
 
             card.Status = targetStatus;
             if (targetStatus == BoardCardStatus.Done && !card.CompletedAt.HasValue)
@@ -1736,6 +1744,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
             var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
 
             await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? "Card archived", cancellationToken).ConfigureAwait(false);
+            CloseUnclaimedWp5DispatchIfAny(card, now, "Archived");
 
             card.ArchivedAt = now;
             card.LastModifiedDate = now;
@@ -1855,6 +1864,14 @@ public sealed class BoardService : IBoardService, IScopedDependency
         value.Replace("\\", "\\\\", StringComparison.Ordinal)
              .Replace("%", "\\%", StringComparison.Ordinal)
              .Replace("_", "\\_", StringComparison.Ordinal);
+
+    private static void CloseUnclaimedWp5DispatchIfAny(BoardCard card, DateTimeOffset now, string reason)
+    {
+        if (!card.CurrentExecutionRequestId.HasValue || card.CurrentAgentRunId.HasValue) return;
+        card.CurrentExecutionRequestId = null;
+        card.DispatchClosedAt = now;
+        card.DispatchClosedReason = reason;
+    }
 
     private async Task<bool> RevokeActiveLeaseIfAnyAsync(BoardCard card, DateTimeOffset now, BoardActor actor, string? actorName, string reason, CancellationToken cancellationToken)
     {

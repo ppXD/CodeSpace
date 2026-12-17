@@ -175,3 +175,39 @@ public sealed class ReportBoardCardProgressCommandHandler : IRequestHandler<Repo
             ExtendTtlSeconds = request.ExtendTtlSeconds,
         }, ct);
 }
+
+public sealed class DispatchBoardCardCommandHandler : IRequestHandler<DispatchBoardCardCommand, DispatchBoardCardResult>
+{
+    private readonly IBoardCardDispatchService _dispatch;
+    private readonly ICurrentTeam _team;
+    private readonly ICurrentUser _user;
+    public DispatchBoardCardCommandHandler(IBoardCardDispatchService dispatch, ICurrentTeam team, ICurrentUser user) { _dispatch = dispatch; _team = team; _user = user; }
+    public Task<DispatchBoardCardResult> Handle(DispatchBoardCardCommand request, CancellationToken ct) =>
+        _dispatch.DispatchCardAsync(_team.Id!.Value, request.CardId, new DispatchBoardCardInput
+        {
+            TargetMode = request.TargetMode,
+            TargetUserId = request.TargetUserId,
+            TargetAgentInstanceId = request.TargetAgentInstanceId,
+            ExecutionRequestId = request.ExecutionRequestId,
+            DispatchDeadlineAt = request.DispatchDeadlineAt,
+            DispatchTimeoutSeconds = request.DispatchTimeoutSeconds,
+            CommitSha = request.CommitSha,
+            AcceptanceCriteria = request.AcceptanceCriteria,
+            Harness = request.Harness,
+            Model = request.Model,
+        }, BoardActor.User(_user.Id!.Value, _user.Name), ct);
+}
+
+public sealed class CloseBoardCardDispatchCommandHandler : IRequestHandler<CloseBoardCardDispatchCommand, CloseBoardCardDispatchResult>
+{
+    private readonly IBoardCardDispatchService _dispatch;
+    private readonly ICurrentTeam _team;
+    public CloseBoardCardDispatchCommandHandler(IBoardCardDispatchService dispatch, ICurrentTeam team) { _dispatch = dispatch; _team = team; }
+    public Task<CloseBoardCardDispatchResult> Handle(CloseBoardCardDispatchCommand request, CancellationToken ct) =>
+        _dispatch.CloseCardDispatchAsync(_team.Id!.Value, request.CardId, new CloseBoardCardDispatchInput
+        {
+            ExecutionRequestId = request.ExecutionRequestId,
+            Reason = request.Reason,
+            ReturnToPending = request.ReturnToPending,
+        }, ct);
+}

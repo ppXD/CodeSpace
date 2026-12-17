@@ -50,4 +50,5 @@ public interface IAgentDispatchService
     Task<ForceReleaseResult> ForceReleaseAsync(Guid teamId, Guid agentRunId, string reason, CancellationToken cancellationToken = default);
     Task<SubmitBuiltInDispatchResult> SubmitBuiltInDispatchAsync(SubmitBuiltInDispatchCommand command, CancellationToken cancellationToken = default);
     Task<int> SyncBuiltInDispatchesAsync(CancellationToken cancellationToken = default);
+    Task<int> SyncBuiltInDispatchAsync(Guid agentRunId, CancellationToken cancellationToken = default);
 }

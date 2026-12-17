@@ -24,7 +24,10 @@ public sealed record CreateBoardDispatchCommand(
     DateTimeOffset? DispatchDeadlineAt,
     string? CommitSha,
     string? AcceptanceCriteria,
-    Guid ActorUserId);
+    Guid ActorUserId,
+    string ActorType = "User",
+    Guid? ActorId = null,
+    string? ActorName = null);
 
 public sealed record BindBoardDispatchCommand(Guid TeamId, Guid ExecutionRequestId, Guid AgentRunId, long AssignmentRevision);
 public sealed record CloseBoardDispatchCommand(Guid TeamId, Guid ExecutionRequestId, string Reason, bool ReturnToPending);
@@ -52,7 +55,7 @@ public sealed record BoardDispatchMutationResult(string? Error, BoardDispatchVie
 /// </summary>
 public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
     AgentDispatchRequestIdentityStore identities,
-    TransactionCompletionCallbacks completion,
+    IPostCommitActions postCommit,
     IAgentInstanceConnectionRegistry connections) : IScopedDependency
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -63,7 +66,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         CancellationToken cancellationToken)
     {
         if (command.TeamId == Guid.Empty || command.CardId == Guid.Empty || command.ActorUserId == Guid.Empty
-            || !AgentDispatchTargetModes.IsDefined(command.TargetMode))
+            || !AgentDispatchTargetModes.IsDefined(command.TargetMode)
+            || command.ActorType is not ("User" or "Workflow" or "System"))
             return new("Invalid");
         if (!await IsAvailableAsync(cancellationToken)) return new("BoardUnavailable");
 
@@ -78,7 +82,6 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             ? supplied
             : Guid.NewGuid();
 
-        var ownsTransaction = db.Database.CurrentTransaction == null;
         await using var transaction = await ScopedTransaction.OwnOrJoinAsync(db.Database, cancellationToken);
         var card = await LockCardAsync(command.TeamId, command.CardId, cancellationToken);
         if (card == null) return new("NotFound");
@@ -218,14 +221,16 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                 commitSha,
                 acceptanceCriteria = acceptance.Value
             }, JsonOptions);
+            var eventActorId = command.ActorType == "User" ? command.ActorUserId : command.ActorId;
+            var eventActorName = string.IsNullOrWhiteSpace(command.ActorName) ? "WP5" : command.ActorName.Trim();
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO board_card_event (
                     id, team_id, card_id, event_type, actor_type, actor_id,
                     actor_name_snapshot, payload_jsonb, created_date
                 )
                 VALUES (
-                    {Guid.NewGuid()}, {command.TeamId}, {command.CardId}, 'Dispatched', 'User',
-                    {command.ActorUserId}, 'WP5', CAST({payload} AS jsonb), {now}
+                    {Guid.NewGuid()}, {command.TeamId}, {command.CardId}, 'Dispatched', {command.ActorType},
+                    {eventActorId}, {eventActorName}, CAST({payload} AS jsonb), {now}
                 )
                 """, cancellationToken);
             if (savepoint != null)
@@ -248,10 +253,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         var result = await RequireViewAsync(command.TeamId, requestId, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         await transaction.DisposeAsync();
-        if (ownsTransaction)
-            await NotifyPendingAsync(command.TeamId, requestId, cancellationToken);
-        else
-            completion.RegisterAfterCommit(ct => NotifyPendingAsync(command.TeamId, requestId, ct));
+        if (command.TargetMode != AgentDispatchTargetModes.Builtin)
+            await postCommit.RunAfterCommitAsync(ct => NotifyPendingAsync(command.TeamId, requestId, ct), cancellationToken);
         return new((string?)null, result);
     }
 

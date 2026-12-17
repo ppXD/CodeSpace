@@ -62,6 +62,9 @@ public class CodeSpaceModule : Autofac.Module
             .InstancePerLifetimeScope().PreserveExistingDefaults();
         builder.RegisterType<BoardExecutionEventSink>().As<IBoardExecutionEventSink>()
             .InstancePerLifetimeScope().PreserveExistingDefaults();
+        builder.RegisterType<Services.Workflows.Engine.WorkflowResumeAgentRunCompletionNotifier>()
+            .AsSelf().As<Services.Agents.IAgentRunCompletionConsumer>()
+            .InstancePerLifetimeScope();
         RegisterDecorators(builder);
         RegisterCurrentUser(builder);
         RegisterAmbient(builder);

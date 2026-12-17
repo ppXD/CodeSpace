@@ -1,4 +1,5 @@
 using Autofac;
+using System.Text.Json;
 using CodeSpace.Core.Constants;
 using CodeSpace.Core.Middlewares.Transactional;
 using CodeSpace.Core.Persistence.Db;
@@ -32,18 +33,18 @@ public sealed partial class AgentDispatchService
         var fingerprint = Fingerprint(command);
         void Enqueue(Guid runId) => scope.Resolve<ICodeSpaceBackgroundJobClient>().Enqueue<IAgentRunExecutor>(executor =>
             executor.ExecuteAsync(runId, CancellationToken.None), HangfireConstants.AgentQueue);
-        void EnqueueAfterCommit(Guid runId)
+        Task EnqueueAfterCommitAsync(Guid runId)
         {
             if (ambient == null)
             {
                 Enqueue(runId);
-                return;
+                return Task.CompletedTask;
             }
-            scope.Resolve<TransactionCompletionCallbacks>().RegisterAfterCommit(_ =>
+            return scope.Resolve<IPostCommitActions>().RunAfterCommitAsync(_ =>
             {
                 Enqueue(runId);
                 return Task.CompletedTask;
-            });
+            }, CancellationToken.None);
         }
 
         async Task<SubmitBuiltInDispatchResult?> ReplayAsync()
@@ -60,7 +61,7 @@ public sealed partial class AgentDispatchService
                 && existing.Status == AgentRunStatus.Queued)
             {
                 if (existing.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
-                EnqueueAfterCommit(existing.AgentRunId);
+                await EnqueueAfterCommitAsync(existing.AgentRunId);
             }
             return new(null, existing.AgentRunId);
         }
@@ -154,7 +155,7 @@ public sealed partial class AgentDispatchService
         }
         else
         {
-            EnqueueAfterCommit(run.Id);
+            await EnqueueAfterCommitAsync(run.Id);
         }
         return new(null, run.Id);
     }
@@ -164,10 +165,13 @@ public sealed partial class AgentDispatchService
         await using var scope = owner.BeginLifetimeScope();
         var db = scope.Resolve<CodeSpaceDbContext>();
         var logger = scope.Resolve<ILogger<AgentDispatchService>>();
+        var now = await NowAsync(db, cancellationToken);
         var candidates = await (from dispatch in db.AgentRunDispatch
             join run in db.AgentRun on dispatch.AgentRunId equals run.Id
             where dispatch.AgentHostType == AgentHostTypes.BuiltIn && dispatch.DispatchState != States.Settled
-                && run.Status != AgentRunStatus.Queued && (run.Status != AgentRunStatus.Running || dispatch.DispatchState != States.Started)
+                && (run.Status != AgentRunStatus.Queued
+                    || dispatch.DispatchDeadlineAt <= now)
+                && (run.Status != AgentRunStatus.Running || dispatch.DispatchState != States.Started)
             orderby dispatch.CreatedAt, dispatch.AgentRunId
             select new { dispatch.TeamId, run.Id }).Take(100).ToListAsync(cancellationToken);
         var updated = 0;
@@ -185,11 +189,32 @@ public sealed partial class AgentDispatchService
         return updated;
     }
 
+    public async Task<int> SyncBuiltInDispatchAsync(Guid agentRunId, CancellationToken cancellationToken = default)
+    {
+        if (agentRunId == Guid.Empty) return 0;
+        await using var scope = owner.BeginLifetimeScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var row = await db.AgentRunDispatch.AsNoTracking()
+            .Where(dispatch => dispatch.AgentRunId == agentRunId
+                && dispatch.AgentHostType == AgentHostTypes.BuiltIn
+                && dispatch.DispatchState != States.Settled)
+            .Select(dispatch => new { dispatch.TeamId, dispatch.AgentRunId })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (row == null) return 0;
+        return await SyncBuiltInDispatchAsync(row.TeamId, row.AgentRunId, cancellationToken);
+    }
+
     private Task<int> SyncBuiltInDispatchAsync(Guid teamId, Guid runId, CancellationToken cancellationToken) =>
         WithLockAsync(teamId, runId, 0, async locked =>
         {
             var row = locked.Dispatch;
             if (row.DispatchState == States.Settled) return 0;
+            if (locked.Run.Status == AgentRunStatus.Queued && row.DispatchDeadlineAt <= locked.Now)
+            {
+                const string reason = "Built-in dispatch deadline expired before execution started.";
+                await locked.Scope.Resolve<IAgentRunService>().CancelQueuedAsync(runId, reason, cancellationToken);
+                await locked.Db.Entry(locked.Run).ReloadAsync(cancellationToken);
+            }
             if (AgentRunStateMachine.IsTerminal(locked.Run.Status))
             {
                 await SettleBuiltInAsync(locked, cancellationToken);
@@ -206,6 +231,10 @@ public sealed partial class AgentDispatchService
     private static Task<long> SettleBuiltInAsync(LockedRun locked, CancellationToken cancellationToken)
     {
         locked.Dispatch.DispatchState = States.Settled;
-        return locked.AppendAsync(TerminalKind(locked.Run.Status), cancellationToken);
+        JsonElement? fallbackResult = string.IsNullOrWhiteSpace(locked.Run.ResultJson)
+            && !string.IsNullOrWhiteSpace(locked.Run.Error)
+            ? JsonSerializer.SerializeToElement(new { summary = locked.Run.Error, error = locked.Run.Error }, AgentJson.Options)
+            : null;
+        return locked.AppendAsync(TerminalKind(locked.Run.Status), cancellationToken, result: fallbackResult);
     }
 }

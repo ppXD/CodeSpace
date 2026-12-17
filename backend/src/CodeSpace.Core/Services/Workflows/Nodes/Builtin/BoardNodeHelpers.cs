@@ -50,6 +50,102 @@ internal static class BoardNodeHelpers
         return true;
     }
 
+    internal static bool TryReadOptionalDateTimeOffset(NodeRunContext context, string key, out DateTimeOffset? value, out string? error)
+    {
+        value = null;
+        error = null;
+        if (!context.Inputs.TryGetValue(key, out var el) || el.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+            return true;
+        if (el.ValueKind != JsonValueKind.String)
+        {
+            error = $"Input '{key}' must be an ISO-8601 timestamp string.";
+            return false;
+        }
+        var raw = el.GetString()?.Trim();
+        if (string.IsNullOrEmpty(raw)) return true;
+        if (!DateTimeOffset.TryParse(raw, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var parsed))
+        {
+            error = $"Input '{key}' must be a valid ISO-8601 timestamp.";
+            return false;
+        }
+        value = parsed;
+        return true;
+    }
+
+    internal static bool TryReadOptionalDispatchInput(
+        NodeRunContext context,
+        Guid? assigneeUserId,
+        out DispatchBoardCardInput? dispatchInput,
+        out string? error)
+    {
+        dispatchInput = null;
+        error = null;
+
+        if (!TryReadOptionalEnumToken(context, "dispatchMode", out var rawMode, out error))
+            return false;
+        if (!TryReadOptionalGuid(context, "targetAgentInstanceId", out var targetInstanceId, out error))
+            return false;
+        if (!TryReadOptionalGuid(context, "executionRequestId", out var executionRequestId, out error))
+            return false;
+        if (!TryReadOptionalDateTimeOffset(context, "dispatchDeadlineAt", out var deadlineAt, out error))
+            return false;
+        if (!TryReadOptionalPositiveInt(context, "dispatchTimeoutSeconds", out var timeoutSeconds, out error))
+            return false;
+
+        var commitSha = ReadOptionalString(context, "commitSha");
+        var acceptanceCriteria = ReadOptionalString(context, "acceptanceCriteria");
+        var harness = ReadOptionalString(context, "harness");
+        var model = ReadOptionalString(context, "model");
+
+        var hasWp5DispatchFields = rawMode != null
+            || targetInstanceId.HasValue
+            || executionRequestId.HasValue
+            || deadlineAt.HasValue
+            || timeoutSeconds.HasValue
+            || commitSha != null
+            || acceptanceCriteria != null
+            || harness != null
+            || model != null;
+
+        if (!hasWp5DispatchFields)
+            return true;
+
+        string resolvedMode;
+        if (rawMode != null)
+        {
+            resolvedMode = rawMode;
+        }
+        else if (targetInstanceId.HasValue)
+        {
+            resolvedMode = CodeSpace.Messages.Agents.AgentDispatchTargetModes.Instance;
+        }
+        else if (assigneeUserId.HasValue)
+        {
+            resolvedMode = CodeSpace.Messages.Agents.AgentDispatchTargetModes.Member;
+        }
+        else
+        {
+            error = "Input 'dispatchMode' (Member, Instance, or Builtin) is required when using WP5 dispatch parameters without assigneeUserId or targetAgentInstanceId.";
+            return false;
+        }
+
+        var isMember = string.Equals(resolvedMode, CodeSpace.Messages.Agents.AgentDispatchTargetModes.Member, StringComparison.OrdinalIgnoreCase);
+        dispatchInput = new DispatchBoardCardInput
+        {
+            TargetMode = resolvedMode,
+            TargetUserId = isMember ? assigneeUserId : null,
+            TargetAgentInstanceId = targetInstanceId,
+            ExecutionRequestId = executionRequestId,
+            DispatchDeadlineAt = deadlineAt,
+            DispatchTimeoutSeconds = timeoutSeconds,
+            CommitSha = commitSha,
+            AcceptanceCriteria = acceptanceCriteria,
+            Harness = harness,
+            Model = model,
+        };
+        return true;
+    }
+
     internal static bool TryReadNonEmpty(NodeRunContext context, string key, out string text)
     {
         text = string.Empty;
