@@ -22,6 +22,7 @@ public static class FailureCodes
     public const string AgentRunEnded = "agent-run-ended";
     public const string AgentInstanceVersionConflict = "agent_instance_version_conflict";
     public const string AgentInstanceStateConflict = "agent_instance_state_conflict";
+    public const string AgentInstanceTrialRequestExpired = "agent_instance_trial_request_expired";
     public const string AgentRunLaunchAcknowledgementLost = "agent-run-launch-acknowledgement-lost";
     public const string AgentAuthorityDenied = "agent.authority_denied";
     // ── Identity and access ────────────────────────────────────────────────────────

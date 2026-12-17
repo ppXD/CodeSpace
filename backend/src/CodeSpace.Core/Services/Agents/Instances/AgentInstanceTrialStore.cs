@@ -98,7 +98,7 @@ public sealed class AgentInstanceTrialStore(CodeSpaceDbContext db, TimeProvider 
         // 待领取行可能已清理或因推送失败被删除，只有请求登记时间不会随重试变化。
         var expiresAt = reserved.CreatedAt.AddMinutes(5);
         if (expiresAt <= now)
-            throw AgentInstanceException.Conflict("试运行请求已过期，请使用新的请求号。");
+            throw AgentInstanceException.TrialRequestExpired();
 
         var trial = new AgentInstanceTrial
         {

@@ -205,6 +205,7 @@ public sealed partial class AgentInstanceManagementTests
             new TrialClock(first.ExpiresAt)).As<TimeProvider>());
         var error = await Should.ThrowAsync<AgentInstanceException>(() => expired.Resolve<MediatR.IMediator>().Send(command));
         error.Kind.ShouldBe(FailureKind.Conflict);
+        error.Code.ShouldBe("agent_instance_trial_request_expired");
         pushes.ShouldBe(2);
     }
 
