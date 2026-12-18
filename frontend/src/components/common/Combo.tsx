@@ -88,6 +88,7 @@ export function Combo({ label, value, options, onChange, placeholder, searchable
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
     const count = filtered.length;
     if (e.key === "ArrowDown" && count > 0) {
       e.preventDefault();

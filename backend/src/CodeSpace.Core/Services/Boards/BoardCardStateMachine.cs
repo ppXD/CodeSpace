@@ -63,38 +63,43 @@ public static class BoardCardStateMachine
     };
 
     /// <summary>
-    /// Parses a <see cref="BoardCardWaitCondition"/> and rejects undefined numeric values (such as <c>"999"</c>)
-    /// that <see cref="Enum.TryParse{TEnum}(string?, bool, out TEnum)"/> otherwise accepts.
+    /// Parses a single canonical enum member name (case-insensitive) and rejects undefined values,
+    /// numeric strings (such as <c>"0"</c> or <c>"999"</c>), and comma-separated bitwise combinations
+    /// (such as <c>"InProgress, PendingReview"</c>, which <see cref="Enum.TryParse{TEnum}(string?, bool, out TEnum)"/>
+    /// otherwise bitwise-ORs to <see cref="BoardCardStatus.Done"/>).
     /// </summary>
-    public static bool TryParseWaitCondition(string? raw, out BoardCardWaitCondition condition)
+    private static bool TryParseSingleEnumName<TEnum>(string? raw, out TEnum value) where TEnum : struct, Enum
     {
-        if (string.IsNullOrWhiteSpace(raw))
+        value = default;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+
+        var trimmed = raw.Trim();
+        if (trimmed.Contains(',') || char.IsAsciiDigit(trimmed[0]) || trimmed[0] is '+' or '-')
+            return false;
+
+        if (!Enum.TryParse(trimmed, ignoreCase: true, out value) || !Enum.IsDefined(value))
         {
-            condition = default;
+            value = default;
             return false;
         }
-        return Enum.TryParse(raw.Trim(), ignoreCase: true, out condition) && Enum.IsDefined(condition);
+
+        if (!string.Equals(Enum.GetName(value), trimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            value = default;
+            return false;
+        }
+
+        return true;
     }
 
-    public static bool TryParseCardStatus(string? raw, out BoardCardStatus status)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            status = default;
-            return false;
-        }
-        return Enum.TryParse(raw.Trim(), ignoreCase: true, out status) && Enum.IsDefined(status);
-    }
+    public static bool TryParseWaitCondition(string? raw, out BoardCardWaitCondition condition) =>
+        TryParseSingleEnumName(raw, out condition);
 
-    public static bool TryParseCompletionPolicy(string? raw, out BoardCompletionPolicy policy)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-        {
-            policy = default;
-            return false;
-        }
-        return Enum.TryParse(raw.Trim(), ignoreCase: true, out policy) && Enum.IsDefined(policy);
-    }
+    public static bool TryParseCardStatus(string? raw, out BoardCardStatus status) =>
+        TryParseSingleEnumName(raw, out status);
+
+    public static bool TryParseCompletionPolicy(string? raw, out BoardCompletionPolicy policy) =>
+        TryParseSingleEnumName(raw, out policy);
 
     /// <summary>
     /// Normalizes labels: trims, lowercases, truncates to 64 Unicode code points, deduplicates, drops empties,

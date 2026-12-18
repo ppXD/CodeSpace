@@ -68,18 +68,18 @@ public sealed class BoardListCardsNode : INodeRuntime
         if (!NodeScopeReader.TryReadTeamId(context, out var teamId))
             return NodeResult.Fail("This run has no team context.");
 
-        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "boardId", out var boardId, out var boardError))
+        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "boardId", out var boardId, out var boardError, failOnBoundEmpty: true))
             return NodeResult.Fail(boardError!);
-        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "groupId", out var groupId, out var groupError))
+        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "groupId", out var groupId, out var groupError, failOnBoundEmpty: true))
             return NodeResult.Fail(groupError!);
 
-        if (!BoardNodeHelpers.TryReadOptionalPositiveInt(context, "limit", out var limit, out var limitError))
+        if (!BoardNodeHelpers.TryReadOptionalPositiveInt(context, "limit", out var limit, out var limitError, failOnBoundEmpty: true))
             return NodeResult.Fail(limitError!);
         if (limit.HasValue && limit.Value > BoardInputRules.MaxCardPageSize)
             return NodeResult.Fail($"Input 'limit' cannot exceed {BoardInputRules.MaxCardPageSize}.");
 
         BoardCardStatus? status = null;
-        if (!BoardNodeHelpers.TryReadOptionalEnumToken(context, "status", out var statusRaw, out var statusTypeError))
+        if (!BoardNodeHelpers.TryReadOptionalEnumToken(context, "status", out var statusRaw, out var statusTypeError, failOnBoundEmpty: true))
             return NodeResult.Fail(statusTypeError!);
         if (!string.IsNullOrEmpty(statusRaw))
         {
@@ -88,19 +88,32 @@ public sealed class BoardListCardsNode : INodeRuntime
             status = parsed;
         }
 
+        if (!BoardNodeHelpers.TryReadOptionalSourceId(context, "sourceId", out var sourceId, out var sourceIdError))
+            return NodeResult.Fail(sourceIdError!);
+        if (!BoardNodeHelpers.TryReadOptionalHttpUrl(context, "prUrl", out var prUrl, out var prUrlError, failOnBoundEmpty: true))
+            return NodeResult.Fail(prUrlError!);
+        if (!BoardNodeHelpers.TryReadOptionalLabels(context, "labels", out var labels, out var labelsError, failOnBoundEmpty: true))
+            return NodeResult.Fail(labelsError!);
+        if (!BoardNodeHelpers.TryReadOptionalString(context, "search", out var search, out var searchError, failOnBoundEmpty: true))
+            return NodeResult.Fail(searchError!);
+        if (!BoardNodeHelpers.TryReadOptionalBool(context, "includeArchived", out var includeArchived, out var includeArchivedError, fallback: false, failOnBoundEmpty: true))
+            return NodeResult.Fail(includeArchivedError!);
+        if (!BoardNodeHelpers.TryReadOptionalString(context, "cursor", out var cursor, out var cursorError, failOnBoundEmpty: false))
+            return NodeResult.Fail(cursorError!);
+
         try
         {
             var page = await _boardService.ListCardsPageAsync(teamId, new ListBoardCardsFilter
             {
                 BoardId = boardId,
                 GroupId = groupId,
-                SourceId = BoardNodeHelpers.ReadOptionalString(context, "sourceId"),
-                PrUrl = BoardNodeHelpers.ReadOptionalString(context, "prUrl"),
+                SourceId = sourceId,
+                PrUrl = prUrl,
                 Status = status,
-                Labels = BoardNodeHelpers.ReadOptionalStringArray(context, "labels"),
-                Search = BoardNodeHelpers.ReadOptionalString(context, "search"),
-                IncludeArchived = BoardNodeHelpers.ReadOptionalBool(context, "includeArchived"),
-                Cursor = BoardNodeHelpers.ReadOptionalString(context, "cursor"),
+                Labels = labels,
+                Search = search,
+                IncludeArchived = includeArchived,
+                Cursor = cursor,
                 Limit = limit ?? BoardInputRules.MaxCardPageSize,
             }, cancellationToken).ConfigureAwait(false);
 

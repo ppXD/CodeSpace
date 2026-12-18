@@ -58,15 +58,19 @@ public sealed class BoardArchiveCardNode : INodeRuntime
     {
         if (!NodeScopeReader.TryReadTeamId(context, out var teamId))
             return NodeResult.Fail("This run has no team context.");
+        if (!BoardNodeHelpers.TryEnsureNoSecretsInFields(context, ["reason"], out var secretError))
+            return NodeResult.Fail(secretError!);
         if (!BoardNodeHelpers.TryReadGuid(context, "cardId", out var cardId))
             return NodeResult.Fail("Input 'cardId' is required and must be a UUID.");
+        if (!BoardNodeHelpers.TryReadOptionalString(context, "reason", out var reason, out var reasonError, failOnBoundEmpty: false))
+            return NodeResult.Fail(reasonError!);
 
         try
         {
             var card = await _boardService.ArchiveCardAsync(
                 teamId,
                 cardId,
-                BoardNodeHelpers.ReadOptionalString(context, "reason"),
+                reason,
                 BoardNodeHelpers.WorkflowActor(context),
                 cancellationToken).ConfigureAwait(false);
 

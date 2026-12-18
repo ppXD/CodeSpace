@@ -89,15 +89,18 @@ public sealed class BoardWaitCardNode : INodeRuntime
 
                     var eval = await _boardService.GetCardForWaitEvaluationAsync(resumeTeamId, resumeCardId, cancellationToken).ConfigureAwait(false);
                     var hasDeadline = BoardCardWaitPayload.TryReadDeadlineAt(payload, out var persistedDeadline);
-                    if (eval != null && hasDeadline)
+                    var parkedAtSeq = BoardCardWaitPayload.TryReadParkedAtEventSequence(payload, out var parsedSeq) ? parsedSeq : (long?)null;
+                    if (eval != null && hasDeadline
+                        && BoardCardWaitEvaluator.TryResolveSatisfiedCard(
+                            eval.Card,
+                            eval.TransitionEvents,
+                            resumeWaitFor,
+                            persistedDeadline,
+                            parkedAtSeq,
+                            out var matchedCard,
+                            out _))
                     {
-                        var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
-                            eval.Card.Status, eval.Card.DeliveredAt, eval.Card.CompletedAt, eval.Card.LastModifiedDate,
-                            eval.TransitionEvents, resumeWaitFor);
-                        if (BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, persistedDeadline))
-                        {
-                            return NodeResult.Ok(BoardCardWaitPayload.ToNodeOutputs(eval.Card, timedOut: false));
-                        }
+                        return NodeResult.Ok(BoardCardWaitPayload.ToNodeOutputs(matchedCard, timedOut: false));
                     }
 
                     // Keep the timeout-resume contract consistent with BoardCardWaitNotifier and StuckRunReconciler:
@@ -138,10 +141,10 @@ public sealed class BoardWaitCardNode : INodeRuntime
             return NodeResult.Fail("This run has no team context.");
         if (!BoardNodeHelpers.TryReadGuid(context, "cardId", out var cardId))
             return NodeResult.Fail("Input 'cardId' is required and must be a UUID.");
-        if (!BoardNodeHelpers.TryReadOptionalPositiveInt(context, "timeoutMinutes", out var timeoutMinutes, out var timeoutError))
+        if (!BoardNodeHelpers.TryReadOptionalPositiveInt(context, "timeoutMinutes", out var timeoutMinutes, out var timeoutError, failOnBoundEmpty: true))
             return NodeResult.Fail(timeoutError!);
 
-        if (!BoardNodeHelpers.TryReadOptionalEnumToken(context, "waitFor", out var waitForRaw, out var waitForTypeError))
+        if (!BoardNodeHelpers.TryReadOptionalEnumToken(context, "waitFor", out var waitForRaw, out var waitForTypeError, failOnBoundEmpty: true))
             return NodeResult.Fail(waitForTypeError!);
         var effectiveWaitForRaw = waitForRaw ?? nameof(BoardCardWaitCondition.Delivered);
         if (!BoardCardStateMachine.TryParseWaitCondition(effectiveWaitForRaw, out var waitFor))
@@ -165,14 +168,16 @@ public sealed class BoardWaitCardNode : INodeRuntime
         if (timeoutMinutes.HasValue)
         {
             deadlineAt = DateTimeOffset.UtcNow.AddMinutes(timeoutMinutes.Value);
-            // Store only a lightweight timeout marker plus the authoritative deadline; the resumed pass
-            // re-hydrates live card state and checks satisfaction timestamps against deadlineAt.
+            // Store only a lightweight timeout marker plus the authoritative cardId, waitFor, deadlineAt,
+            // and parkedAtEventSequence; the resumed pass re-hydrates live card state and checks satisfaction
+            // timestamps against deadlineAt without being affected by mid-wait variable edits.
             timeoutPayload = BoardNodeHelpers.ToElement(new
             {
                 cardId = card.Id,
                 waitFor = waitFor.ToString(),
                 timedOut = true,
                 deadlineAt = deadlineAt.Value,
+                parkedAtEventSequence = card.LatestEventSequence,
             });
         }
 
@@ -190,24 +195,22 @@ public sealed class BoardWaitCardNode : INodeRuntime
                 title = card.Title,
                 waitFor = waitFor.ToString(),
                 deadlineAt,
+                parkedAtEventSequence = card.LatestEventSequence,
             }),
         });
     }
 
     private static bool TryResolveResumeCardId(NodeRunContext context, JsonElement payload, out Guid cardId)
     {
-        if (BoardNodeHelpers.TryReadGuid(context, "cardId", out cardId)) return true;
-        if (payload.TryGetProperty("cardId", out var idEl) && idEl.ValueKind == JsonValueKind.String
-            && Guid.TryParse(idEl.GetString(), out cardId) && cardId != Guid.Empty)
-        {
+        // Prioritize the original cardId recorded when the wait was parked so a project/team variable
+        // modified while waiting can never redirect timeout rehydration to a different card.
+        if (BoardCardWaitPayload.TryReadCardId(payload, out cardId))
             return true;
-        }
-        if (payload.TryGetProperty("card", out var cardEl) && cardEl.ValueKind == JsonValueKind.Object
-            && cardEl.TryGetProperty("id", out var nestedId) && nestedId.ValueKind == JsonValueKind.String
-            && Guid.TryParse(nestedId.GetString(), out cardId) && cardId != Guid.Empty)
-        {
+
+        // Legacy payload fallback (waits serialized before cardId was embedded in timeout payloads).
+        if (BoardNodeHelpers.TryReadGuid(context, "cardId", out cardId))
             return true;
-        }
+
         cardId = Guid.Empty;
         return false;
     }
@@ -215,6 +218,33 @@ public sealed class BoardWaitCardNode : INodeRuntime
     private static bool TryResolveResumeWaitCondition(NodeRunContext context, JsonElement payload, out BoardCardWaitCondition condition, out string? invalidRaw)
     {
         invalidRaw = null;
+
+        // Prioritize the original waitFor recorded in the wait/timeout payload; fall back to re-evaluated
+        // inputs ONLY for legacy payloads that did not record waitFor.
+        if (payload.ValueKind == JsonValueKind.Object
+            && payload.TryGetProperty("waitFor", out var waitEl)
+            && waitEl.ValueKind != JsonValueKind.Null)
+        {
+            if (waitEl.ValueKind == JsonValueKind.String)
+            {
+                var raw = waitEl.GetString()?.Trim();
+                if (!string.IsNullOrEmpty(raw))
+                {
+                    if (BoardCardStateMachine.TryParseWaitCondition(raw, out condition))
+                        return true;
+                    invalidRaw = raw;
+                    condition = default;
+                    return false;
+                }
+            }
+            else
+            {
+                invalidRaw = waitEl.GetRawText();
+                condition = default;
+                return false;
+            }
+        }
+
         if (!BoardNodeHelpers.TryReadOptionalEnumToken(context, "waitFor", out var inputRaw, out _))
         {
             invalidRaw = context.Inputs.TryGetValue("waitFor", out var rawEl) ? rawEl.GetRawText() : "<invalid>";
@@ -225,14 +255,6 @@ public sealed class BoardWaitCardNode : INodeRuntime
         {
             if (BoardCardStateMachine.TryParseWaitCondition(inputRaw, out condition)) return true;
             invalidRaw = inputRaw;
-            condition = default;
-            return false;
-        }
-        if (payload.TryGetProperty("waitFor", out var waitEl) && waitEl.ValueKind != JsonValueKind.Null)
-        {
-            if (waitEl.ValueKind == JsonValueKind.String && BoardCardStateMachine.TryParseWaitCondition(waitEl.GetString(), out condition))
-                return true;
-            invalidRaw = waitEl.ValueKind == JsonValueKind.String ? waitEl.GetString() : waitEl.GetRawText();
             condition = default;
             return false;
         }

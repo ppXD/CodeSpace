@@ -130,23 +130,27 @@ export function useBoardCardActivity(
   boardId: string | undefined,
   cards: BoardCardDto[],
   selectedCardId: string | null,
-  opts?: { canSeedBaseline?: boolean },
+  opts?: { canSeedBaseline?: boolean; boardLatestEventSequence?: number | null },
 ): {
   unreadCardIds: ReadonlySet<string>;
   justClaimedIds: ReadonlySet<string>;
   markCardSeen: (cardId: string, sequence: number) => void;
 } {
   const canSeedBaseline = opts?.canSeedBaseline ?? true;
+  const boardLatestEventSequence = opts?.boardLatestEventSequence;
   const meId = useOptionalMeId();
   const storageKey = buildStorageKey(teamId, meId, boardId);
 
   const [scopeKey, setScopeKey] = useState<string | null>(storageKey);
   const [watermark, setWatermark] = useState<StoredBoardWatermark | null>(() => readWatermark(storageKey));
 
-  const initialMaxSeq = useMemo(
-    () => cards.reduce((max, c) => Math.max(max, c.latestEventSequence ?? 0), 0),
-    [cards],
-  );
+  const initialMaxSeq = useMemo(() => {
+    const pageMax = cards.reduce((max, c) => Math.max(max, c.latestEventSequence ?? 0), 0);
+    const serverWatermark = typeof boardLatestEventSequence === "number" && Number.isFinite(boardLatestEventSequence)
+      ? Math.max(0, boardLatestEventSequence)
+      : 0;
+    return Math.max(pageMax, serverWatermark);
+  }, [cards, boardLatestEventSequence]);
 
   // Mutually exclusive render-time state reconciliation so a board/team/user switch NEVER
   // merges the old board's watermark into the new board's storageKey.

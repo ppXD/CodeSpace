@@ -61,6 +61,8 @@ public sealed class BoardSetStatusNode : INodeRuntime
     {
         if (!NodeScopeReader.TryReadTeamId(context, out var teamId))
             return NodeResult.Fail("This run has no team context.");
+        if (!BoardNodeHelpers.TryEnsureNoSecretsInFields(context, ["reason", "expectedPrUrl"], out var secretError))
+            return NodeResult.Fail(secretError!);
         if (!BoardNodeHelpers.TryReadGuid(context, "cardId", out var cardId))
             return NodeResult.Fail("Input 'cardId' is required and must be a UUID.");
         if (!BoardNodeHelpers.TryReadNonEmpty(context, "status", out var statusRaw)
@@ -68,6 +70,10 @@ public sealed class BoardSetStatusNode : INodeRuntime
         {
             return NodeResult.Fail("Input 'status' must be PendingDispatch, PendingReview, or Done.");
         }
+        if (!BoardNodeHelpers.TryReadOptionalString(context, "reason", out var reason, out var reasonError, failOnBoundEmpty: false))
+            return NodeResult.Fail(reasonError!);
+        if (!BoardNodeHelpers.TryReadOptionalHttpUrl(context, "expectedPrUrl", out var expectedPrUrl, out var expectedPrError, failOnBoundEmpty: true))
+            return NodeResult.Fail(expectedPrError!);
 
         try
         {
@@ -75,9 +81,9 @@ public sealed class BoardSetStatusNode : INodeRuntime
                 teamId,
                 cardId,
                 targetStatus,
-                BoardNodeHelpers.ReadOptionalString(context, "reason"),
+                reason,
                 BoardNodeHelpers.WorkflowActor(context),
-                BoardNodeHelpers.ReadOptionalString(context, "expectedPrUrl"),
+                expectedPrUrl,
                 cancellationToken).ConfigureAwait(false);
 
             return NodeResult.Ok(new Dictionary<string, JsonElement>
