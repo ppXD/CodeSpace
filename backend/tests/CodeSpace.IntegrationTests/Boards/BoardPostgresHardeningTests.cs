@@ -8,6 +8,7 @@ using CodeSpace.Core.Services.Boards;
 using CodeSpace.Core.Services.Workflows;
 using CodeSpace.Core.Services.Workflows.Engine;
 using CodeSpace.Core.Services.Workflows.Nodes;
+using CodeSpace.Core.Services.Workflows.Nodes.Builtin;
 using CodeSpace.Core.Services.Workflows.Reconciliation;
 using CodeSpace.Core.Services.Workflows.Runtime;
 using CodeSpace.IntegrationTests.Infrastructure;
@@ -3036,6 +3037,192 @@ public class BoardPostgresHardeningTests
 
         await VerifyPathAsync(timeoutMinutes: null, label: "unbounded");
         await VerifyPathAsync(timeoutMinutes: 10, label: "bounded");
+    }
+
+    [Fact]
+    public async Task Postgres_post_deadline_pr_url_update_preserves_matched_delivery_pr_across_notifier_timeout_and_reconciler()
+    {
+        var (teamId, userId, boardId) = await SeedTeamAndBoardAsync();
+        var deadline = DateTimeOffset.UtcNow - StuckRunReconcilerService.BoardCardDeadlineLostAfter - TimeSpan.FromMinutes(3);
+
+        Guid cardId;
+        BoardCardDto deliveredCardSnapshot;
+        using (var scope = _fixture.BeginScope())
+        {
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            var postCommit = scope.Resolve<IPostCommitActions>();
+            var boards = new BoardService(db, new NoopBoardCardWaitNotifier(), postCommit, NullLogger<BoardService>.Instance);
+            var dispatch = new BoardDispatchService(db, boards, new NoopBoardCardWaitNotifier(), postCommit, NullLogger<BoardDispatchService>.Instance);
+
+            var created = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+            {
+                BoardId = boardId,
+                Title = "Postgres post-deadline PR URL edit",
+                Labels = ["pg-pr-edit"],
+            }, BoardActor.Workflow(), CancellationToken.None);
+            cardId = created.Card.Id;
+
+            var claim = await dispatch.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+            {
+                ClientInstanceId = "pg-pr-worker",
+                AgentName = "PG Worker",
+                Labels = ["pg-pr-edit"],
+                Scope = BoardDispatchScope.TeamPool,
+                BoardIds = [boardId],
+            }, CancellationToken.None);
+            var delivered = await dispatch.DeliverLeaseAsync(teamId, userId, claim!.Lease.Id, new DeliverBoardCardLeaseInput
+            {
+                LeaseToken = claim.LeaseToken,
+                Summary = "PG delivered PR A before deadline",
+                PrUrl = "https://github.com/acme/repo/pull/910",
+            }, CancellationToken.None);
+            deliveredCardSnapshot = delivered.Card;
+
+            var deliveredEv = await db.BoardCardEvent.SingleAsync(e => e.CardId == cardId && e.EventType == "Delivered");
+            deliveredEv.CreatedDate = deadline.AddMinutes(-1);
+            await db.SaveChangesAsync();
+
+            var updated = await boards.UpdateCardAsync(teamId, cardId, new UpdateBoardCardInput
+            {
+                PrUrl = "https://github.com/acme/repo/pull/920",
+            }, BoardActor.Workflow(), CancellationToken.None);
+            updated.Status.ShouldBe(BoardCardStatus.PendingReview);
+            updated.PrUrl.ShouldBe("https://github.com/acme/repo/pull/920");
+
+            var updatedEv = await db.BoardCardEvent.SingleAsync(e => e.CardId == cardId && e.EventType == "Updated");
+            updatedEv.CreatedDate = deadline.AddMinutes(1);
+            await db.SaveChangesAsync();
+        }
+
+        // 1. Timeout resume via BoardWaitCardNode.
+        using (var scope = _fixture.BeginScope())
+        {
+            var boards = scope.Resolve<IBoardService>();
+            var waitNode = new BoardWaitCardNode(boards);
+            var timeoutPayload = JsonSerializer.SerializeToElement(new
+            {
+                cardId,
+                waitFor = "Delivered",
+                timedOut = true,
+                deadlineAt = deadline,
+            });
+            var ctx = new NodeRunContext
+            {
+                NodeId = "wait_pr_edit",
+                Config = new Dictionary<string, JsonElement>(),
+                RawConfig = JsonDocument.Parse("{}").RootElement,
+                RawInputs = JsonDocument.Parse("{}").RootElement,
+                Inputs = new Dictionary<string, JsonElement>
+                {
+                    ["cardId"] = JsonSerializer.SerializeToElement(cardId.ToString()),
+                    ["waitFor"] = JsonSerializer.SerializeToElement("Delivered"),
+                },
+                Scope = new NodeRunScope
+                {
+                    Trigger = new Dictionary<string, JsonElement>(),
+                    Sys = new Dictionary<string, JsonElement>
+                    {
+                        [SystemScopeKeys.TeamId] = JsonSerializer.SerializeToElement(teamId.ToString()),
+                        [SystemScopeKeys.WorkflowRunId] = JsonSerializer.SerializeToElement(Guid.NewGuid().ToString()),
+                    },
+                },
+                ResumePayload = timeoutPayload,
+                Logger = NullLogger.Instance,
+                Observability = NodeObservability.NoOp,
+            };
+
+            var res = await waitNode.RunAsync(ctx, CancellationToken.None);
+            res.Status.ShouldBe(NodeStatus.Success);
+            res.Outputs["timedOut"].GetBoolean().ShouldBeFalse();
+            res.Outputs["status"].GetString().ShouldBe("PendingReview");
+            res.Outputs["prUrl"].GetString().ShouldBe("https://github.com/acme/repo/pull/910");
+            res.Outputs["deliverySummary"].GetString().ShouldBe("PG delivered PR A before deadline");
+            res.Outputs["card"].GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/910");
+        }
+
+        var workflowId = await SeedMinimalWorkflowAsync(teamId, userId);
+        var notifierRunId = await WorkflowsTestSeed.SeedManualRunAsync(_fixture, workflowId, teamId);
+        var reconcilerRunId = await WorkflowsTestSeed.SeedManualRunAsync(_fixture, workflowId, teamId);
+        var notifierWaitId = Guid.NewGuid();
+        var reconcilerWaitId = Guid.NewGuid();
+
+        var jobClient = ResolveJobClient();
+        var prevAuto = jobClient.AutoExecute;
+        jobClient.Clear();
+        jobClient.AutoExecute = false;
+        try
+        {
+            // 2. Notifier path (delayed callback running after post-deadline board.update_card).
+            using (var scope = _fixture.BeginScope())
+            {
+                var db = scope.Resolve<CodeSpaceDbContext>();
+                await db.WorkflowRun.Where(r => r.Id == notifierRunId)
+                    .ExecuteUpdateAsync(s => s.SetProperty(r => r.Status, WorkflowRunStatus.Suspended));
+                db.WorkflowRunWait.Add(new WorkflowRunWait
+                {
+                    Id = notifierWaitId,
+                    RunId = notifierRunId,
+                    NodeId = "wait",
+                    IterationKey = "",
+                    WaitKind = WorkflowWaitKinds.BoardCard,
+                    Token = cardId.ToString(),
+                    Status = WorkflowWaitStatuses.Pending,
+                    WakeAt = deadline,
+                    PayloadJson = JsonSerializer.Serialize(new { cardId, waitFor = "Delivered", deadlineAt = deadline }),
+                    CreatedAt = deadline.AddMinutes(-10),
+                });
+                await db.SaveChangesAsync();
+
+                var notifier = scope.Resolve<IBoardCardWaitNotifier>();
+                await notifier.NotifyCardChangedAsync(deliveredCardSnapshot, CancellationToken.None);
+            }
+
+            // 3. Reconciler background sweep path.
+            using (var scope = _fixture.BeginScope())
+            {
+                var db = scope.Resolve<CodeSpaceDbContext>();
+                await db.WorkflowRun.Where(r => r.Id == reconcilerRunId)
+                    .ExecuteUpdateAsync(s => s.SetProperty(r => r.Status, WorkflowRunStatus.Suspended));
+                db.WorkflowRunWait.Add(new WorkflowRunWait
+                {
+                    Id = reconcilerWaitId,
+                    RunId = reconcilerRunId,
+                    NodeId = "wait",
+                    IterationKey = "",
+                    WaitKind = WorkflowWaitKinds.BoardCard,
+                    Token = cardId.ToString(),
+                    Status = WorkflowWaitStatuses.Pending,
+                    WakeAt = deadline,
+                    PayloadJson = JsonSerializer.Serialize(new { cardId, waitFor = "Delivered", deadlineAt = deadline }),
+                    CreatedAt = deadline.AddMinutes(-10),
+                });
+                await db.SaveChangesAsync();
+
+                var reconciler = scope.Resolve<StuckRunReconcilerService>();
+                var recovered = await reconciler.RecoverStrandedBoardCardWaitsAsync(CancellationToken.None);
+                recovered.ShouldBeGreaterThanOrEqualTo(1);
+            }
+
+            using (var verify = _fixture.BeginScope())
+            {
+                var db = verify.Resolve<CodeSpaceDbContext>();
+                foreach (var waitId in new[] { notifierWaitId, reconcilerWaitId })
+                {
+                    var w = await db.WorkflowRunWait.AsNoTracking().SingleAsync(x => x.Id == waitId);
+                    w.Status.ShouldBe(WorkflowWaitStatuses.Resolved);
+                    using var doc = JsonDocument.Parse(w.PayloadJson!);
+                    doc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeFalse();
+                    doc.RootElement.GetProperty("status").GetString().ShouldBe("PendingReview");
+                    doc.RootElement.GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/910");
+                    doc.RootElement.GetProperty("deliverySummary").GetString().ShouldBe("PG delivered PR A before deadline");
+                    doc.RootElement.GetProperty("card").GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/910");
+                }
+            }
+        }
+        finally
+        {
+            jobClient.AutoExecute = prevAuto;
+        }
     }
 
     private static WorkflowDefinition TwoParallelTopLevelWaitCardsDefinition(Guid cardAId, Guid cardBId) => new()

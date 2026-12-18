@@ -1722,6 +1722,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
                     to = targetStatus.ToString(),
                     leaseRevoked,
                     expectedPrUrl = normalizedExpectedPrUrl,
+                    prUrl = card.PrUrl,
                 }, JsonOptions),
                 CreatedDate = now,
             });

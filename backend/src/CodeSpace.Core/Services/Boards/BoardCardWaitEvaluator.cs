@@ -30,7 +30,9 @@ public readonly record struct BoardCardWaitMatch(
     DateTimeOffset? MatchedDeliveredAt,
     DateTimeOffset? MatchedCompletedAt,
     bool UseMatchedRoundProjection,
-    string? MatchedAgentName = null);
+    string? MatchedAgentName = null,
+    bool UseMatchedPrUrl = false,
+    bool UseMatchedDeliveryFields = false);
 
 /// <summary>
 /// Single source of truth for evaluating whether — and at what timestamp and round state — a board card
@@ -49,9 +51,9 @@ public static class BoardCardWaitEvaluator
             ? card with
             {
                 Status = match.MatchedStatus,
-                PrUrl = match.MatchedPrUrl,
-                DeliverySummary = match.MatchedDeliverySummary,
-                DeliveredAt = match.MatchedDeliveredAt,
+                PrUrl = match.UseMatchedPrUrl ? match.MatchedPrUrl : card.PrUrl,
+                DeliverySummary = match.UseMatchedDeliveryFields ? match.MatchedDeliverySummary : card.DeliverySummary,
+                DeliveredAt = match.UseMatchedDeliveryFields ? match.MatchedDeliveredAt : card.DeliveredAt,
                 CompletedAt = match.MatchedCompletedAt,
                 ActiveLeaseId = null,
                 ActiveLease = null,
@@ -137,10 +139,15 @@ public static class BoardCardWaitEvaluator
                 if (windowSatisfiedAt.HasValue)
                 {
                     var liveStillSatisfies = BoardCardStateMachine.SatisfiesWaitCondition(status, deliveredAt, condition);
-                    var useMatchedRoundProjection = !liveStillSatisfies || HasPostDeadlineRoundChange(events, deadlineAt.Value);
+                    var postDeadlineRoundChanged = !liveStillSatisfies || HasPostDeadlineRoundChange(events, deadlineAt.Value);
                     var matchedStatus = windowReplay.RoundStatus
                         ?? (condition == BoardCardWaitCondition.Done ? BoardCardStatus.Done : BoardCardStatus.PendingReview);
 
+                    // Always project reconstructable fields from the matched pre-deadline transition history
+                    // rather than trusting live card columns — so post-deadline board.update_card(prUrl),
+                    // status promotion, rework, or a subsequent delivery can never pollute the recovered round.
+                    // Fields absent from legacy status-only events fall back to live card only when no
+                    // post-deadline round change occurred.
                     return new BoardCardWaitMatch(
                         windowSatisfiedAt.Value,
                         matchedStatus,
@@ -148,8 +155,10 @@ public static class BoardCardWaitEvaluator
                         windowReplay.RoundDeliverySummary,
                         windowReplay.RoundDeliveredAt,
                         windowReplay.RoundCompletedAt,
-                        useMatchedRoundProjection,
-                        windowReplay.RoundAgentName);
+                        UseMatchedRoundProjection: true,
+                        windowReplay.RoundAgentName,
+                        UseMatchedPrUrl: windowReplay.HasRoundPrUrl || postDeadlineRoundChanged,
+                        UseMatchedDeliveryFields: windowReplay.HasDeliveryEvent || postDeadlineRoundChanged);
                 }
 
                 // If no transition event satisfied `condition` within `<= deadlineAt`, check whether the
@@ -231,8 +240,10 @@ public static class BoardCardWaitEvaluator
         long LatestDoneSequence,
         BoardCardStatus? RoundStatus,
         string? RoundPrUrl,
+        bool HasRoundPrUrl,
         string? RoundDeliverySummary,
         DateTimeOffset? RoundDeliveredAt,
+        bool HasDeliveryEvent,
         DateTimeOffset? RoundCompletedAt,
         string? RoundAgentName,
         bool AllSequenced);
@@ -277,8 +288,10 @@ public static class BoardCardWaitEvaluator
         long latestDoneSeq = 0;
         BoardCardStatus? roundStatus = null;
         string? roundPrUrl = null;
+        var hasRoundPrUrl = false;
         string? roundDeliverySummary = null;
         DateTimeOffset? roundDeliveredAt = null;
+        var hasDeliveryEvent = false;
         DateTimeOffset? roundCompletedAt = null;
         string? roundAgentName = null;
 
@@ -296,8 +309,10 @@ public static class BoardCardWaitEvaluator
                     latestDoneSeq = 0;
                     roundStatus = BoardCardStatus.PendingDispatch;
                     roundPrUrl = null;
+                    hasRoundPrUrl = false;
                     roundDeliverySummary = null;
                     roundDeliveredAt = null;
+                    hasDeliveryEvent = false;
                     roundCompletedAt = null;
                     roundAgentName = null;
                 }
@@ -306,7 +321,7 @@ public static class BoardCardWaitEvaluator
                     reachedPendingReviewOrDoneAt ??= ev.CreatedDate;
                     if (ev.Sequence > latestPendingReviewOrDoneSeq) latestPendingReviewOrDoneSeq = ev.Sequence;
                     if (roundStatus != BoardCardStatus.Done) roundStatus = BoardCardStatus.PendingReview;
-                    roundPrUrl ??= TryReadStringProperty(ev.PayloadJson, "expectedPrUrl");
+                    ApplyTransitionPrUrl(ev.PayloadJson, ref roundPrUrl, ref hasRoundPrUrl);
                 }
                 else if (string.Equals(target, nameof(BoardCardStatus.Done), StringComparison.OrdinalIgnoreCase))
                 {
@@ -316,16 +331,21 @@ public static class BoardCardWaitEvaluator
                     if (ev.Sequence > latestDoneSeq) latestDoneSeq = ev.Sequence;
                     roundStatus = BoardCardStatus.Done;
                     roundCompletedAt ??= ev.CreatedDate;
-                    roundPrUrl ??= TryReadStringProperty(ev.PayloadJson, "expectedPrUrl");
+                    ApplyTransitionPrUrl(ev.PayloadJson, ref roundPrUrl, ref hasRoundPrUrl);
                 }
             }
             else if (string.Equals(ev.EventType, "Delivered", StringComparison.OrdinalIgnoreCase))
             {
                 reachedPendingReviewOrDoneAt ??= ev.CreatedDate;
                 if (ev.Sequence > latestPendingReviewOrDoneSeq) latestPendingReviewOrDoneSeq = ev.Sequence;
+                hasDeliveryEvent = true;
                 roundDeliveredAt = ev.CreatedDate;
                 roundDeliverySummary = ev.BodyMd;
-                roundPrUrl = TryReadStringProperty(ev.PayloadJson, "prUrl") ?? roundPrUrl;
+                if (TryReadOptionalStringProperty(ev.PayloadJson, "prUrl", out var deliveredPrUrl))
+                {
+                    roundPrUrl = deliveredPrUrl;
+                    hasRoundPrUrl = true;
+                }
                 roundAgentName = TryReadStringProperty(ev.PayloadJson, "agentName")
                     ?? TryReadStringProperty(ev.PayloadJson, "clientInstanceId")
                     ?? roundAgentName;
@@ -351,7 +371,7 @@ public static class BoardCardWaitEvaluator
                 if (ev.Sequence > latestDoneSeq) latestDoneSeq = ev.Sequence;
                 roundStatus = BoardCardStatus.Done;
                 roundCompletedAt ??= ev.CreatedDate;
-                roundPrUrl ??= TryReadStringProperty(ev.PayloadJson, "expectedPrUrl");
+                ApplyTransitionPrUrl(ev.PayloadJson, ref roundPrUrl, ref hasRoundPrUrl);
             }
         }
 
@@ -362,8 +382,10 @@ public static class BoardCardWaitEvaluator
             latestDoneSeq,
             roundStatus,
             roundPrUrl,
+            hasRoundPrUrl,
             roundDeliverySummary,
             roundDeliveredAt,
+            hasDeliveryEvent,
             roundCompletedAt,
             roundAgentName,
             allSequenced);
@@ -427,6 +449,50 @@ public static class BoardCardWaitEvaluator
                 min = v.Value;
         }
         return min;
+    }
+
+    private static void ApplyTransitionPrUrl(string? payloadJson, ref string? roundPrUrl, ref bool hasRoundPrUrl)
+    {
+        if (TryReadOptionalStringProperty(payloadJson, "prUrl", out var prUrl))
+        {
+            roundPrUrl = prUrl;
+            hasRoundPrUrl = true;
+            return;
+        }
+
+        var expectedPrUrl = TryReadStringProperty(payloadJson, "expectedPrUrl");
+        if (expectedPrUrl != null)
+        {
+            roundPrUrl = expectedPrUrl;
+            hasRoundPrUrl = true;
+        }
+    }
+
+    private static bool TryReadOptionalStringProperty(string? payloadJson, string propertyName, out string? value)
+    {
+        value = null;
+        if (string.IsNullOrWhiteSpace(payloadJson)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
+            if (!doc.RootElement.TryGetProperty(propertyName, out var prop)) return false;
+            if (prop.ValueKind == JsonValueKind.Null)
+            {
+                value = null;
+                return true;
+            }
+            if (prop.ValueKind == JsonValueKind.String)
+            {
+                value = prop.GetString();
+                return true;
+            }
+            return false;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private static string? TryReadStringProperty(string? payloadJson, string propertyName)
