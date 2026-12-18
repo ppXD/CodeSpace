@@ -10,6 +10,7 @@ import type {
   BoardGroupDetail,
   BoardGroupSummary,
   BoardSummary,
+  CreateBoardCardInput,
   ListBoardCardsOptions,
 } from "@/api/boards";
 import { ApiError } from "@/api/request";
@@ -18,6 +19,7 @@ const mockListGroups = vi.fn<() => Promise<BoardGroupSummary[]>>();
 const mockGetGroup = vi.fn<(idOrSlug: string) => Promise<BoardGroupDetail>>();
 const mockListCards = vi.fn<(boardId: string, opts?: ListBoardCardsOptions) => Promise<BoardCardDto[]>>();
 const mockListCardsPage = vi.fn<(boardId: string, opts?: ListBoardCardsOptions) => Promise<BoardCardPage>>();
+const mockCreateCard = vi.fn<(boardId: string, input: CreateBoardCardInput) => Promise<BoardCardDto>>();
 const mockGetCardDetail = vi.fn<(cardId: string) => Promise<BoardCardDetailDto>>();
 const mockReorderBoards = vi.fn<(groupId: string, boardIds: string[], expectedBoardIds?: string[]) => Promise<BoardSummary[]>>();
 
@@ -27,6 +29,7 @@ vi.mock("@/api/boards", () => ({
     getGroup: (idOrSlug: string) => mockGetGroup(idOrSlug),
     listCards: (boardId: string, opts?: ListBoardCardsOptions) => mockListCards(boardId, opts),
     listCardsPage: (boardId: string, opts?: ListBoardCardsOptions) => mockListCardsPage(boardId, opts),
+    createCard: (boardId: string, input: CreateBoardCardInput) => mockCreateCard(boardId, input),
     getCardDetail: (cardId: string) => mockGetCardDetail(cardId),
     reorderBoards: (groupId: string, boardIds: string[], expectedBoardIds?: string[]) =>
       mockReorderBoards(groupId, boardIds, expectedBoardIds),
@@ -766,6 +769,34 @@ describe("useBoardMutations.reorderBoards serialization and cache isolation", ()
       .toEqual(["b-c", "b-a"]);
     expect(qc.getQueryData<BoardSummary[]>(["boards", "team-1", "all"])?.map((x) => x.id))
       .toEqual(["b-c", "b-a", "b-x"]);
+
+    unmount();
+  });
+
+  it("invalidates team-scoped board card and summary caches after createCard succeeds", async () => {
+    const { qc, wrapper } = createWrapper();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const created = makeCard({ id: "card-created", title: "Fresh card" });
+    mockCreateCard.mockResolvedValue(created);
+
+    const { result, unmount } = renderHook(() => useBoardMutations(), { wrapper });
+
+    await act(async () => {
+      const saved = await result.current.createCard.mutateAsync({
+        boardId: "board-1",
+        input: { title: "Fresh card" },
+      });
+      expect(saved.id).toBe("card-created");
+    });
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map(([arg]) => arg?.queryKey);
+    expect(invalidatedKeys).toEqual(expect.arrayContaining([
+      ["board-cards", "team-1"],
+      ["board-cards-page", "team-1"],
+      ["board-group", "team-1"],
+      ["boards", "team-1"],
+      ["board-groups", "team-1"],
+    ]));
 
     unmount();
   });

@@ -103,6 +103,16 @@ public class BoardsController : ControllerBase
         return Ok(page);
     }
 
+    [HttpPost("{boardId:guid}/cards")]
+    public async Task<IActionResult> CreateCard(
+        [FromRoute] Guid boardId,
+        [FromBody] CreateBoardCardCommand command,
+        CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(command with { BoardId = boardId }, cancellationToken).ConfigureAwait(false);
+        return Created($"/api/board-cards/{result.Id}", result);
+    }
+
     private static bool ParseLabelMatch(string? labelMatch)
     {
         if (string.IsNullOrWhiteSpace(labelMatch) || string.Equals(labelMatch.Trim(), "all", StringComparison.OrdinalIgnoreCase))

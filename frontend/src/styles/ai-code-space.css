@@ -8019,6 +8019,13 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
 
 .acs-root .brd-toolbar-right { flex-wrap: wrap; }
 
+.acs-root .brd-new-card-btn {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12px;
+  gap: 5px;
+}
+
 .acs-root .brd-search-wrap {
   position: relative;
   display: inline-flex;
@@ -8720,6 +8727,119 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   margin: 0;
 }
 
+.mdl .brd-card-modal-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 520px) {
+  .mdl .brd-card-modal-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.mdl .brd-label-editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  transition: border-color var(--dur) var(--ease), box-shadow var(--dur) var(--ease);
+}
+
+.mdl .brd-label-editor:hover:not([data-disabled="true"]) {
+  border-color: var(--line-2);
+}
+
+.mdl .brd-label-editor:focus-within:not([data-disabled="true"]) {
+  border-color: var(--accent);
+  box-shadow: var(--ring);
+}
+
+.mdl .brd-label-editor[data-disabled="true"] {
+  background: var(--panel-2);
+  opacity: 0.72;
+}
+
+.mdl .brd-label-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--wf-board-soft);
+  color: var(--wf-board);
+  border: 1px solid color-mix(in srgb, var(--wf-board) 22%, transparent);
+}
+
+.mdl .brd-label-chip-x {
+  appearance: none;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.mdl .brd-label-chip-x:hover:not(:disabled) {
+  opacity: 1;
+  background: color-mix(in srgb, var(--wf-board) 16%, transparent);
+}
+
+.mdl .brd-label-editor-input {
+  flex: 1 1 110px;
+  min-width: 90px;
+  border: 0;
+  outline: none;
+  background: transparent;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--ink);
+  padding: 2px 3px;
+}
+
+.mdl .brd-label-editor-input::placeholder {
+  color: var(--muted-2);
+}
+
+.mdl .brd-label-suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.mdl .brd-label-suggest {
+  appearance: none;
+  border: 1px dashed var(--line-2);
+  background: var(--panel-2);
+  color: var(--muted);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: color var(--dur) var(--ease), border-color var(--dur) var(--ease), background var(--dur) var(--ease);
+}
+
+.mdl .brd-label-suggest:hover:not(:disabled) {
+  color: var(--wf-board);
+  border-color: color-mix(in srgb, var(--wf-board) 40%, transparent);
+  background: var(--wf-board-soft);
+}
+
 /* Card detail slide-over drawer (portaled on document.body) */
 .brd-drawer-mask {
   position: fixed;
@@ -8912,6 +9032,7 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
 }
 
 .brd-tl-item[data-event="Leased"]::before,
+.brd-tl-item[data-event="Dispatched"]::before,
 .brd-tl-item[data-event="Progress"]::before,
 .brd-tl-item[data-event="Delivered"]::before {
   background: var(--wf-flow);
@@ -9001,7 +9122,9 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
 
 .brd-tl-item[data-event="StatusChanged"]::before,
 .brd-tl-item[data-event="LeaseExpired"]::before,
-.brd-tl-item[data-event="LeaseRevoked"]::before {
+.brd-tl-item[data-event="LeaseRevoked"]::before,
+.brd-tl-item[data-event="DispatchClosed"]::before,
+.brd-tl-item[data-event="DispatchExpired"]::before {
   background: var(--warn);
 }
 

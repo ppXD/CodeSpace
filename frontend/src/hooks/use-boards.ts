@@ -7,6 +7,7 @@ import {
   type BoardCardStatus,
   type BoardGroupDetail,
   type BoardSummary,
+  type CreateBoardCardInput,
   type CreateBoardGroupInput,
   type CreateBoardInput,
   type UpdateBoardGroupInput,
@@ -533,6 +534,11 @@ export function useBoardMutations() {
         });
         onBoardChanged();
       },
+    }),
+    createCard: useMutation({
+      mutationFn: ({ boardId, input }: { boardId: string; input: CreateBoardCardInput }) =>
+        boardsApi.createCard(boardId, input),
+      onSuccess: () => invalidate("board-cards", "board-cards-page", "board-group", "boards", "board-groups"),
     }),
     reorderBoards: useMutation({
       mutationFn: ({

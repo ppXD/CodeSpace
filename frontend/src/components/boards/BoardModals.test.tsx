@@ -1,7 +1,8 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { BoardGroupSummary, BoardSummary } from "@/api/boards";
+import type { BoardCardDto, BoardGroupSummary, BoardSummary } from "@/api/boards";
+import { ApiError } from "@/api/request";
 
 const {
   createBoardMutate,
@@ -9,14 +10,26 @@ const {
   deleteBoardMutate,
   updateGroupMutate,
   deleteGroupMutate,
+  createCardMutate,
   confirmMock,
+  reposData,
+  membersData,
 } = vi.hoisted(() => ({
   createBoardMutate: vi.fn(),
   updateBoardMutate: vi.fn(),
   deleteBoardMutate: vi.fn(),
   updateGroupMutate: vi.fn(),
   deleteGroupMutate: vi.fn(),
+  createCardMutate: vi.fn(),
   confirmMock: vi.fn(),
+  reposData: [
+    { id: "repo-1", fullPath: "acme/web", defaultBranch: "main" },
+    { id: "repo-2", fullPath: "acme/api", defaultBranch: "develop" },
+  ],
+  membersData: [
+    { userId: "user-1", name: "Alice", email: "alice@example.com", avatarUrl: null, isBot: false, role: "Owner", joinedAt: null },
+    { userId: "user-2", name: "Bob", email: "bob@example.com", avatarUrl: null, isBot: false, role: "Member", joinedAt: null },
+  ],
 }));
 
 vi.mock("@/hooks/use-boards", () => ({
@@ -27,14 +40,23 @@ vi.mock("@/hooks/use-boards", () => ({
     createBoard: { mutateAsync: createBoardMutate, isPending: false },
     updateBoard: { mutateAsync: updateBoardMutate, isPending: false },
     deleteBoard: { mutateAsync: deleteBoardMutate, isPending: false },
+    createCard: { mutateAsync: createCardMutate, isPending: false },
   }),
+}));
+
+vi.mock("@/hooks/use-repositories", () => ({
+  useRepositories: () => ({ data: reposData }),
+}));
+
+vi.mock("@/hooks/use-team-members", () => ({
+  useTeamMembers: () => ({ data: membersData }),
 }));
 
 vi.mock("@/components/dialog", () => ({
   useConfirm: () => confirmMock,
 }));
 
-import { BoardGroupModal, BoardModal } from "./BoardModals";
+import { BoardGroupModal, BoardModal, CreateBoardCardModal } from "./BoardModals";
 
 const sampleBoard: BoardSummary = {
   id: "board-1",
@@ -318,5 +340,142 @@ describe("BoardModals — validation and accurate copy", () => {
     rerender(<BoardGroupModal mode="edit" group={groupB} onClose={vi.fn()} />);
     expect((screen.getByLabelText(/Group name/i) as HTMLInputElement).value).toBe("Group B");
     unmount();
+  });
+
+  it("creates a board card with normalized labels, suggestions, repo, assignee, and policy override using warm Combo controls", async () => {
+    const onClose = vi.fn();
+    const onCreated = vi.fn();
+    const createdCard: BoardCardDto = {
+      id: "card-99",
+      teamId: "team-1",
+      boardId: "board-1",
+      cardNumber: 9,
+      title: "Ship manual card modal",
+      descriptionMd: "Supports **markdown**",
+      status: "PendingDispatch",
+      completionPolicy: "OnDelivery",
+      labels: ["backend", "frontend", "urgent"],
+      sourceType: null,
+      sourceId: null,
+      sourceUrl: null,
+      splitBatchId: null,
+      repositoryId: "repo-2",
+      repositoryFullPath: "acme/api",
+      prUrl: null,
+      deliverySummary: null,
+      assigneeUserId: "user-1",
+      assigneeUserName: "Alice",
+      activeLeaseId: null,
+      activeLease: null,
+      latestEventSequence: 1,
+      deliveredAt: null,
+      completedAt: null,
+      archivedAt: null,
+      createdDate: "2026-12-18T00:00:00Z",
+      lastModifiedDate: "2026-12-18T00:00:00Z",
+    };
+    createCardMutate.mockResolvedValue(createdCard);
+
+    render(
+      <CreateBoardCardModal
+        board={sampleBoard}
+        suggestedLabels={["frontend", "qa"]}
+        onClose={onClose}
+        onCreated={onCreated}
+      />,
+    );
+
+    expect(document.querySelector("select")).toBeNull();
+    expect((screen.getByRole("button", { name: "Create card" }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "  Ship manual card modal  " } });
+    fireEvent.change(screen.getByLabelText(/Description/i), { target: { value: "Supports **markdown**" } });
+
+    // Add via suggestion pill, Enter key, and uncommitted trailing draft on submit.
+    fireEvent.click(screen.getByRole("button", { name: "+ frontend" }));
+    const labelInput = screen.getByLabelText(/Labels/i);
+    fireEvent.change(labelInput, { target: { value: "Backend" } });
+    fireEvent.keyDown(labelInput, { key: "Enter" });
+    fireEvent.change(labelInput, { target: { value: "urgent" } });
+
+    // Pick repository, assignee, and completion policy override via warm Combo.
+    fireEvent.click(screen.getByRole("button", { name: /No repository/i }));
+    fireEvent.click(screen.getByRole("option", { name: /acme\/api/i }));
+
+    fireEvent.click(screen.getByRole("button", { name: /Unassigned/i }));
+    fireEvent.click(screen.getByRole("option", { name: /Alice/i }));
+
+    fireEvent.click(screen.getByRole("button", { name: /Inherit board default/i }));
+    fireEvent.click(screen.getByRole("option", { name: /Complete on delivery/i }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Create card" }));
+
+    await waitFor(() => {
+      expect(createCardMutate).toHaveBeenCalledWith({
+        boardId: "board-1",
+        input: {
+          title: "Ship manual card modal",
+          descriptionMd: "Supports **markdown**",
+          labels: ["frontend", "backend", "urgent"],
+          completionPolicyOverride: "OnDelivery",
+          repositoryId: "repo-2",
+          assigneeUserId: "user-1",
+        },
+      });
+    });
+    expect(onCreated).toHaveBeenCalledWith(createdCard);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("blocks CreateBoardCardModal when targetDeleted is true, enforces 32-label cap, clears sticky errors on removal, truncates 64-rune labels, and surfaces API errors", async () => {
+    const onClose = vi.fn();
+    createCardMutate.mockRejectedValueOnce(new ApiError(400, "invalid", "Server rejected card."));
+
+    const { rerender } = render(
+      <CreateBoardCardModal
+        board={sampleBoard}
+        suggestedLabels={["Frontend", "frontend", "QA"]}
+        onClose={onClose}
+      />,
+    );
+
+    // Suggestions normalize & deduplicate so "Frontend" and "frontend" appear once as "+ frontend".
+    expect(screen.getAllByRole("button", { name: "+ frontend" })).toHaveLength(1);
+
+    fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "Too many labels" } });
+    const labelInput = screen.getByLabelText(/Labels/i);
+
+    // IME composition Enter must not commit the draft prematurely.
+    fireEvent.change(labelInput, { target: { value: "中文" } });
+    const composingEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    Object.defineProperty(composingEnter, "isComposing", { value: true });
+    labelInput.dispatchEvent(composingEnter);
+    expect((labelInput as HTMLInputElement).value).toBe("中文");
+    fireEvent.change(labelInput, { target: { value: "" } });
+
+    // Paste >32 labels -> shows error; removing one chip clears the sticky error banner.
+    const manyLabels = Array.from({ length: 33 }, (_, i) => `lbl-${i + 1}`).join(",");
+    fireEvent.change(labelInput, { target: { value: manyLabels } });
+    expect(await screen.findByText(/cannot have more than 32 labels/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove label lbl-32" }));
+    expect(screen.queryByText(/cannot have more than 32 labels/i)).toBeNull();
+
+    // Backspace removes the last chip; >64 rune label truncates cleanly to 64 code points.
+    fireEvent.keyDown(labelInput, { key: "Backspace" });
+    expect(screen.queryByRole("button", { name: "Remove label lbl-31" })).toBeNull();
+    const longRuneLabel = "😀".repeat(70);
+    fireEvent.change(labelInput, { target: { value: longRuneLabel } });
+    fireEvent.keyDown(labelInput, { key: "Enter" });
+    expect(screen.getByRole("button", { name: `Remove label ${"😀".repeat(64)}` })).toBeInTheDocument();
+
+    // API failure renders error alert without closing the modal.
+    fireEvent.click(screen.getByRole("button", { name: "Create card" }));
+    expect(await screen.findByText("Server rejected card.")).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    rerender(<CreateBoardCardModal board={sampleBoard} targetDeleted onClose={onClose} />);
+    expect(screen.getByText(/This board no longer exists/i)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Create card" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });

@@ -1,8 +1,9 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { Ic } from "@/_imported/ai-code-space/icons";
 import type {
+  BoardCardDto,
   BoardCompletionPolicy,
   BoardGroupSummary,
   BoardSummary,
@@ -13,6 +14,38 @@ import { ApiError } from "@/api/request";
 import { Combo, type Option } from "@/components/common/Combo";
 import { useConfirm } from "@/components/dialog";
 import { useBoardMutations } from "@/hooks/use-boards";
+import { useRepositories } from "@/hooks/use-repositories";
+import { useTeamMembers } from "@/hooks/use-team-members";
+
+const MAX_LABELS_PER_CARD = 32;
+const MAX_LABEL_RUNES = 64;
+const MAX_CARD_TITLE_LEN = 256;
+const MAX_CARD_DESC_LEN = 64_000;
+
+function normalizeCardLabel(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+  const runes = Array.from(trimmed);
+  return runes.length > MAX_LABEL_RUNES ? runes.slice(0, MAX_LABEL_RUNES).join("") : trimmed;
+}
+
+function mergeLabelDraft(existing: string[], draft: string): { next: string[]; overflow: boolean } {
+  if (!draft.trim()) return { next: existing, overflow: false };
+  const merged = [...existing];
+  const seen = new Set(existing);
+  let overflow = false;
+  for (const part of draft.split(",")) {
+    const normalized = normalizeCardLabel(part);
+    if (!normalized || seen.has(normalized)) continue;
+    if (merged.length >= MAX_LABELS_PER_CARD) {
+      overflow = true;
+      break;
+    }
+    seen.add(normalized);
+    merged.push(normalized);
+  }
+  return { next: merged, overflow };
+}
 
 const COMPLETION_POLICY_OPTIONS: Option[] = [
   { value: "ExternalConfirm", label: "External confirm", desc: "Agent delivery moves card to Pending review; completed via workflow confirmation." },
@@ -27,6 +60,7 @@ const LEASE_TTL_UNIT_OPTIONS: Option[] = [
 function ModalShell({
   title,
   sub,
+  width = 520,
   onClose,
   foot,
   escapeDisabled,
@@ -34,6 +68,7 @@ function ModalShell({
 }: {
   title: string;
   sub?: string;
+  width?: number;
   onClose: () => void;
   foot: ReactNode;
   escapeDisabled?: boolean;
@@ -50,7 +85,7 @@ function ModalShell({
   return createPortal(
     <>
       <div className="mdl-mask" onClick={onClose} />
-      <div className="mdl" role="dialog" aria-modal="true" aria-label={title} style={{ width: 520, maxWidth: "94vw" }}>
+      <div className="mdl" role="dialog" aria-modal="true" aria-label={title} style={{ width, maxWidth: "94vw" }}>
         <div className="mdl-head">
           <div className="mdl-title-wrap">
             <div className="mdl-title">{title}</div>
@@ -474,6 +509,317 @@ export function BoardModal({
             />
           </div>
           <span className="wf-form-help">Cards whose agent lease expires without heartbeat automatically return to Pending dispatch (60–86400 seconds).</span>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+export function CreateBoardCardModal({
+  board,
+  suggestedLabels = [],
+  targetDeleted = false,
+  onClose,
+  onCreated,
+}: {
+  board: BoardSummary;
+  suggestedLabels?: string[];
+  targetDeleted?: boolean;
+  onClose: () => void;
+  onCreated?: (card: BoardCardDto) => void;
+}) {
+  const { createCard } = useBoardMutations();
+  const reposQuery = useRepositories();
+  const membersQuery = useTeamMembers();
+
+  const [title, setTitle] = useState("");
+  const [descriptionMd, setDescriptionMd] = useState("");
+  const [labels, setLabels] = useState<string[]>([]);
+  const [labelDraft, setLabelDraft] = useState("");
+  const [repositoryId, setRepositoryId] = useState("");
+  const [assigneeUserId, setAssigneeUserId] = useState("");
+  const [policyOverride, setPolicyOverride] = useState<"" | BoardCompletionPolicy>("");
+  const [error, setError] = useState<string | null>(null);
+
+  const policyOptions = useMemo<Option[]>(() => {
+    const defaultLabel = board.defaultCompletionPolicy === "OnDelivery" ? "Complete on delivery" : "External confirm";
+    return [
+      { value: "", label: "Inherit board default", desc: `Uses board default: ${defaultLabel}.` },
+      ...COMPLETION_POLICY_OPTIONS,
+    ];
+  }, [board.defaultCompletionPolicy]);
+
+  const repoOptions = useMemo<Option[]>(() => {
+    const repos = [...(reposQuery.data ?? [])].sort((a, b) => a.fullPath.localeCompare(b.fullPath));
+    return [
+      { value: "", label: "No repository" },
+      ...repos.map((r) => ({ value: r.id, label: r.fullPath, desc: r.defaultBranch })),
+    ];
+  }, [reposQuery.data]);
+
+  const memberOptions = useMemo<Option[]>(() => {
+    const members = [...(membersQuery.data ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+    return [
+      { value: "", label: "Unassigned" },
+      ...members.map((m) => ({ value: m.userId, label: m.name, desc: m.email })),
+    ];
+  }, [membersQuery.data]);
+
+  const availableSuggestions = useMemo(() => {
+    const selected = new Set(labels);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of suggestedLabels) {
+      const normalized = normalizeCardLabel(raw);
+      if (!normalized || selected.has(normalized) || seen.has(normalized)) continue;
+      seen.add(normalized);
+      out.push(normalized);
+      if (out.length >= 8) break;
+    }
+    return out;
+  }, [suggestedLabels, labels]);
+
+  const blocked = targetDeleted;
+  const saving = createCard.isPending;
+
+  function commitLabelDraft(raw = labelDraft) {
+    const { next, overflow } = mergeLabelDraft(labels, raw);
+    setLabels(next);
+    setLabelDraft("");
+    if (overflow) {
+      setError(`A card cannot have more than ${MAX_LABELS_PER_CARD} labels.`);
+    } else {
+      setError(null);
+    }
+  }
+
+  function addSuggestedLabel(label: string) {
+    const normalized = normalizeCardLabel(label);
+    if (!normalized || labels.includes(normalized)) return;
+    if (labels.length >= MAX_LABELS_PER_CARD) {
+      setError(`A card cannot have more than ${MAX_LABELS_PER_CARD} labels.`);
+      return;
+    }
+    setLabels((prev) => [...prev, normalized]);
+    setError(null);
+  }
+
+  function removeLabel(label: string) {
+    setLabels((prev) => prev.filter((item) => item !== label));
+    setError(null);
+  }
+
+  async function handleSubmit() {
+    if (blocked || saving) return;
+    setError(null);
+
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) {
+      setError("Card title is required.");
+      return;
+    }
+    if (trimmedTitle.length > MAX_CARD_TITLE_LEN) {
+      setError(`Card title cannot exceed ${MAX_CARD_TITLE_LEN} characters.`);
+      return;
+    }
+    if (descriptionMd.length > MAX_CARD_DESC_LEN) {
+      setError(`Card description cannot exceed ${MAX_CARD_DESC_LEN} characters.`);
+      return;
+    }
+
+    const { next: finalLabels, overflow } = mergeLabelDraft(labels, labelDraft);
+    if (overflow) {
+      setLabels(finalLabels);
+      setLabelDraft("");
+      setError(`A card cannot have more than ${MAX_LABELS_PER_CARD} labels.`);
+      return;
+    }
+
+    try {
+      const created = await createCard.mutateAsync({
+        boardId: board.id,
+        input: {
+          title: trimmedTitle,
+          descriptionMd: descriptionMd.trim() ? descriptionMd : null,
+          labels: finalLabels.length > 0 ? finalLabels : undefined,
+          completionPolicyOverride: policyOverride || null,
+          repositoryId: repositoryId || null,
+          assigneeUserId: assigneeUserId || null,
+        },
+      });
+      onCreated?.(created);
+      onClose();
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "Couldn't create card.");
+    }
+  }
+
+  return (
+    <ModalShell
+      title="New card"
+      sub={`Add a card to "${board.name}" in Pending dispatch.`}
+      width={560}
+      onClose={onClose}
+      foot={(
+        <div className="mdl-foot">
+          <div />
+          <div style={{ display: "flex", gap: 8 }}>
+            <button type="button" className="btn" onClick={onClose}>Cancel</button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleSubmit}
+              disabled={!title.trim() || saving || blocked}
+            >
+              {saving ? "Creating…" : "Create card"}
+            </button>
+          </div>
+        </div>
+      )}
+    >
+      {blocked && (
+        <div className="cn-banner cn-banner-err" role="alert" style={{ marginBottom: 12 }}>
+          <div className="cn-banner-h">Board unavailable</div>
+          <div className="cn-banner-p">This board no longer exists (it may have been deleted). Close this dialog to continue.</div>
+        </div>
+      )}
+      {error && (
+        <div className="cn-banner cn-banner-err" role="alert" style={{ marginBottom: 12 }}>
+          <div className="cn-banner-h">Error</div>
+          <div className="cn-banner-p">{error}</div>
+        </div>
+      )}
+      <div className="wf-form brd-modal-form">
+        <div className="wf-form-row">
+          <label className="wf-form-label" htmlFor="bc-title">Title<span className="wf-form-required">*</span></label>
+          <input
+            id="bc-title"
+            className="wf-form-input brd-modal-input"
+            value={title}
+            maxLength={MAX_CARD_TITLE_LEN}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="e.g. Fix token refresh race condition"
+            autoFocus
+            disabled={blocked}
+          />
+        </div>
+
+        <div className="wf-form-row">
+          <label className="wf-form-label" htmlFor="bc-desc">Description</label>
+          <textarea
+            id="bc-desc"
+            rows={4}
+            className="wf-form-textarea brd-modal-textarea"
+            value={descriptionMd}
+            maxLength={MAX_CARD_DESC_LEN}
+            onChange={(e) => setDescriptionMd(e.target.value)}
+            placeholder="Optional context, acceptance criteria, or links (Markdown supported)"
+            disabled={blocked}
+          />
+        </div>
+
+        <div className="wf-form-row">
+          <label className="wf-form-label" htmlFor="bc-labels">Labels</label>
+          <div className="brd-label-editor" data-disabled={blocked || undefined}>
+            {labels.map((label) => (
+              <span key={label} className="brd-label-chip">
+                <span>{label}</span>
+                <button
+                  type="button"
+                  className="brd-label-chip-x"
+                  onClick={() => removeLabel(label)}
+                  disabled={blocked}
+                  aria-label={`Remove label ${label}`}
+                >
+                  <Ic.X size={10} />
+                </button>
+              </span>
+            ))}
+            <input
+              id="bc-labels"
+              className="brd-label-editor-input"
+              value={labelDraft}
+              onChange={(e) => {
+                const raw = e.target.value;
+                if (raw.includes(",")) {
+                  commitLabelDraft(raw);
+                } else {
+                  setLabelDraft(raw);
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === "Enter" || e.key === ",") {
+                  e.preventDefault();
+                  commitLabelDraft();
+                } else if (e.key === "Backspace" && !labelDraft && labels.length > 0) {
+                  setLabels((prev) => prev.slice(0, -1));
+                  setError(null);
+                }
+              }}
+              onBlur={() => {
+                if (labelDraft.trim()) commitLabelDraft();
+              }}
+              placeholder={labels.length === 0 ? "Type a label and press Enter…" : "Add label…"}
+              disabled={blocked || labels.length >= MAX_LABELS_PER_CARD}
+            />
+          </div>
+          {availableSuggestions.length > 0 && (
+            <div className="brd-label-suggestions">
+              {availableSuggestions.map((label) => (
+                <button
+                  key={label}
+                  type="button"
+                  className="brd-label-suggest"
+                  onClick={() => addSuggestedLabel(label)}
+                  disabled={blocked || labels.length >= MAX_LABELS_PER_CARD}
+                >
+                  + {label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="brd-card-modal-grid">
+          <div className="wf-form-row">
+            <span className="wf-form-label">Repository</span>
+            <Combo
+              listboxLabel="Repository"
+              value={repositoryId}
+              options={repoOptions}
+              searchable={repoOptions.length > 6}
+              buttonClassName="lt3-combo-btn brd-modal-combo"
+              disabled={blocked}
+              onChange={setRepositoryId}
+            />
+          </div>
+
+          <div className="wf-form-row">
+            <span className="wf-form-label">Assignee</span>
+            <Combo
+              listboxLabel="Assignee"
+              value={assigneeUserId}
+              options={memberOptions}
+              searchable={memberOptions.length > 6}
+              buttonClassName="lt3-combo-btn brd-modal-combo"
+              disabled={blocked}
+              onChange={setAssigneeUserId}
+            />
+          </div>
+        </div>
+
+        <div className="wf-form-row">
+          <span className="wf-form-label">Completion policy</span>
+          <Combo
+            listboxLabel="Completion policy"
+            value={policyOverride}
+            options={policyOptions}
+            buttonClassName="lt3-combo-btn brd-modal-combo"
+            disabled={blocked}
+            onChange={(v) => setPolicyOverride(v as "" | BoardCompletionPolicy)}
+          />
+          <span className="wf-form-help">{policyOptions.find((o) => o.value === policyOverride)?.desc}</span>
         </div>
       </div>
     </ModalShell>

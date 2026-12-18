@@ -17,6 +17,7 @@ const {
   updateGroupMutate,
   deleteBoardMutate,
   reorderBoardsMutate,
+  createCardMutate,
 } = vi.hoisted(() => ({
   navigateMock: vi.fn(),
   groupQueryState: {
@@ -56,6 +57,7 @@ const {
   updateGroupMutate: vi.fn(),
   deleteBoardMutate: vi.fn(),
   reorderBoardsMutate: vi.fn(),
+  createCardMutate: vi.fn(),
 }));
 
 vi.mock("@tanstack/react-router", async (importOriginal) => {
@@ -96,8 +98,17 @@ vi.mock("@/hooks/use-boards", () => ({
     createBoard: { mutateAsync: vi.fn(), isPending: false },
     updateBoard: { mutateAsync: updateBoardMutate, isPending: false },
     deleteBoard: { mutateAsync: deleteBoardMutate, isPending: false },
+    createCard: { mutateAsync: createCardMutate, isPending: false },
     reorderBoards: { mutate: reorderBoardsMutate, isPending: false },
   }),
+}));
+
+vi.mock("@/hooks/use-repositories", () => ({
+  useRepositories: () => ({ data: [] }),
+}));
+
+vi.mock("@/hooks/use-team-members", () => ({
+  useTeamMembers: () => ({ data: [] }),
 }));
 
 vi.mock("@/hooks/use-team-management", () => ({
@@ -716,5 +727,67 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("listbox", { name: "Status" })).toBeNull();
     expect(document.activeElement).toBe(statusTrigger);
+  });
+
+  it("shows New card action only for writers and opens the create-card modal", async () => {
+    const board = makeBoard({ id: "b-1", slug: "main", name: "Main" });
+    groupQueryState.data = { group: makeGroup({ id: "group-1", boardCount: 1 }), boards: [board] };
+    cardsQueryState.data = { pages: [{ items: [], nextCursor: null, hasMore: false }], pageParams: [undefined] };
+    createCardMutate.mockResolvedValue({
+      id: "c-new",
+      teamId: "team-1",
+      boardId: "b-1",
+      cardNumber: 1,
+      title: "Created from toolbar",
+      descriptionMd: "",
+      status: "PendingDispatch",
+      completionPolicy: "ExternalConfirm",
+      labels: [],
+      sourceType: null,
+      sourceId: null,
+      sourceUrl: null,
+      splitBatchId: null,
+      repositoryId: null,
+      repositoryFullPath: null,
+      prUrl: null,
+      deliverySummary: null,
+      assigneeUserId: null,
+      assigneeUserName: null,
+      activeLeaseId: null,
+      activeLease: null,
+      latestEventSequence: 1,
+      deliveredAt: null,
+      completedAt: null,
+      archivedAt: null,
+      createdDate: "2026-12-18T00:00:00Z",
+      lastModifiedDate: "2026-12-18T00:00:00Z",
+    });
+
+    permissionsState.canWrite = false;
+    const { rerender } = render(<BoardGroupPage />);
+    expect(screen.queryByRole("button", { name: /New card/i })).toBeNull();
+
+    permissionsState.canWrite = true;
+    rerender(<BoardGroupPage />);
+    fireEvent.click(screen.getByRole("button", { name: /New card/i }));
+    expect(screen.getByRole("dialog", { name: "New card" })).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "Created from toolbar" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create card" }));
+
+    await waitFor(() => {
+      expect(createCardMutate).toHaveBeenCalledWith({
+        boardId: "b-1",
+        input: {
+          title: "Created from toolbar",
+          descriptionMd: null,
+          labels: undefined,
+          completionPolicyOverride: null,
+          repositoryId: null,
+          assigneeUserId: null,
+        },
+      });
+    });
+    expect(screen.queryByRole("dialog", { name: "New card" })).toBeNull();
   });
 });

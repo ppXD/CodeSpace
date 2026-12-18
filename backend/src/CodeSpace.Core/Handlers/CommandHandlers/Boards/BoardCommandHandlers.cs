@@ -106,6 +106,30 @@ public sealed class ReorderBoardsCommandHandler : IRequestHandler<ReorderBoardsC
         _service.ReorderBoardsAsync(_team.Id!.Value, request.GroupId, request.BoardIds, _user.Id!.Value, ct, request.ExpectedBoardIds);
 }
 
+public sealed class CreateBoardCardCommandHandler : IRequestHandler<CreateBoardCardCommand, BoardCardDto>
+{
+    private readonly IBoardService _service;
+    private readonly ICurrentTeam _team;
+    private readonly ICurrentUser _user;
+    public CreateBoardCardCommandHandler(IBoardService service, ICurrentTeam team, ICurrentUser user) { _service = service; _team = team; _user = user; }
+    public async Task<BoardCardDto> Handle(CreateBoardCardCommand request, CancellationToken ct)
+    {
+        var actor = BoardActor.User(_user.Id!.Value, string.IsNullOrWhiteSpace(_user.Name) ? null : _user.Name);
+        var result = await _service.CreateCardAsync(_team.Id!.Value, new CreateBoardCardInput
+        {
+            BoardId = request.BoardId,
+            Title = request.Title,
+            DescriptionMd = request.DescriptionMd,
+            Labels = request.Labels,
+            SplitMode = "single",
+            CompletionPolicyOverride = request.CompletionPolicyOverride,
+            RepositoryId = request.RepositoryId,
+            AssigneeUserId = request.AssigneeUserId,
+        }, actor, ct).ConfigureAwait(false);
+        return result.Card;
+    }
+}
+
 public sealed class ClaimBoardCardLeaseCommandHandler : IRequestHandler<ClaimBoardCardLeaseCommand, ClaimBoardCardLeaseResult?>
 {
     private readonly IBoardDispatchService _dispatch;
