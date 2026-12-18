@@ -18,7 +18,9 @@ export function AgentAvatar({
   size?: "sm" | "md";
 }) {
   const swatch = muted ? null : avatarColor(name.trim() || "agent");
-  const iconSize = size === "md" ? 13 : 11;
+  // Match even inner box dimensions (16px for sm, 20px for md) so the SVG lands on
+  // exact integer margins without 0.5px subpixel snapping drift.
+  const iconSize = size === "md" ? 14 : 12;
 
   return (
     <span

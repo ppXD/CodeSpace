@@ -8486,8 +8486,10 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  box-sizing: border-box;
   width: 18px;
   height: 18px;
+  padding: 0;
   border-radius: 6px;
   flex-shrink: 0;
   background: var(--panel-2);
@@ -8511,12 +8513,23 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  width: 100%;
+  height: 100%;
   line-height: 0;
+}
+
+/* Lucide's Bot head rect occupies y=8..20 in its 24x24 viewBox (optical center y=14),
+   so a 1px upward offset aligns the robot face dead-center inside the square badge
+   while keeping crisp integer pixels at 12px/14px. */
+.brd-agent-avatar-ic > svg {
+  display: block;
+  flex-shrink: 0;
+  transform: translateY(-1px);
 }
 
 .brd-agent-avatar[data-working="true"] .brd-agent-avatar-ic {
   animation: brdBotWorking 1.7s ease-in-out infinite;
-  transform-origin: center 65%;
+  transform-origin: center 55%;
 }
 
 .brd-agent-pulse {
