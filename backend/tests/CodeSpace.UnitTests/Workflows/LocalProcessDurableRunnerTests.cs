@@ -2516,14 +2516,15 @@ public sealed class LocalProcessDurableRunnerTests : IDisposable
         replayed[2].IsComplete.ShouldBeTrue();
         replayed[^1].SourceEndOffsetBytes.ShouldBe(prefixLength);
 
-        // Unterminated final line at exact EOF is complete because no continuation exists.
+        // Unterminated trailing line at current EOF stays IsComplete=false during prefix replay because the producer
+        // may still be running and append more bytes; redactor carry must remain intact until AttachAsync observes exit.
         var eofSpool = TempDir();
         var eofBytes = Encoding.UTF8.GetBytes("{\"type\":\"turn.failed\"}");
         File.WriteAllBytes(Path.Combine(eofSpool, "out.log"), eofBytes);
         var eofFrames = new List<SandboxOutputFrame>();
         var eofResult = LocalProcessRunner.ReplayFrames(eofSpool, eofBytes.Length, eofFrames.Add, CancellationToken.None);
         eofResult.ShouldBe(new LocalProcessRunner.SpoolReplayResult(eofBytes.Length, true));
-        eofFrames.ShouldHaveSingleItem().ShouldBe(new SandboxOutputFrame("{\"type\":\"turn.failed\"}", 0, eofBytes.Length, true));
+        eofFrames.ShouldHaveSingleItem().ShouldBe(new SandboxOutputFrame("{\"type\":\"turn.failed\"}", 0, eofBytes.Length, false));
 
         // Legacy mid-line cap strictly before EOF keeps IsComplete=false so frame redaction holds its carry.
         var partialSpool = TempDir();

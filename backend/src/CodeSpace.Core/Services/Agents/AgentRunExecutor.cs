@@ -1104,7 +1104,19 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         var liveReplayStartOffset = Math.Min(applicationSourceHead, native.ReplayStartOffset);
         var frames = redactor.CreateFrameStream();   // primed through liveReplayStartOffset so legacy mid-line checkpoints preserve _carry across the boundary
         var liveHadIncompleteLine = false;
+        PendingIncompleteChunk? prefixPendingIncomplete = null;
+        PendingIncompleteChunk? tailPendingIncomplete = null;
         var prefixReplay = new LocalProcessRunner.SpoolReplayResult(applicationSourceHead, true);
+
+        void FoldNormalizedInput(string parseInput)
+        {
+            foreach (var normalized in context.Harness.ParseEvents(parseInput))
+            {
+                var redacted = Redact(normalized, redactor);
+                folder.Add(redacted);
+                facts.Add(redacted);
+            }
+        }
 
         // Reconstruct the in-memory harness folder and run facts for [0, applicationSourceHead) and prime the live
         // redaction stream through [0, liveReplayStartOffset) before tailing the remainder. Those bytes are already
@@ -1115,7 +1127,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         // from persisted non-system events and refuse to certify Succeeded without a complete spool.
         if (applicationSourceHead > 0)
         {
-            (prefixReplay, liveHadIncompleteLine) = ReplayCheckpointPrefix(
+            (prefixReplay, liveHadIncompleteLine, prefixPendingIncomplete) = ReplayCheckpointPrefix(
                 context.Handle.SpoolDirectory,
                 liveReplayStartOffset,
                 applicationSourceHead,
@@ -1128,6 +1140,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
 
             if (!prefixReplay.ReachedTarget)
             {
+                prefixPendingIncomplete = null;
                 folder = context.Harness.CreateFolder();
                 facts = AgentRunFacts.For(context.Harness);
                 var replayedEvents = await ReplayPersistedEventsAsync(context.RunId, context.TeamId, folder, facts, cancellationToken).ConfigureAwait(false);
@@ -1140,14 +1153,38 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             }
         }
 
+        async Task EmitTailNormalizedEventsAsync(NativeFrame frame, IReadOnlyList<AgentEvent> events)
+        {
+            foreach (var normalized in events)
+            {
+                var redacted = Redact(normalized, redactor);
+
+                await writer.BufferAsync(redacted, cancellationToken).ConfigureAwait(false);
+
+                native.Project(frame, redacted);
+                folder.Add(redacted);
+                facts.Add(redacted);
+            }
+        }
+
         async Task PersistFrameAsync(SandboxOutputFrame output)
         {
-            var wasSplitLine = !output.IsComplete || liveHadIncompleteLine;
-            liveHadIncompleteLine = !output.IsComplete;
+            var isComplete = output.IsComplete;
+            var isZeroByteCompletion = isComplete && output.Text.Length == 0 && output.SourceEndOffsetBytes == output.SourceStartOffsetBytes;
+            var previousHadIncompleteLine = liveHadIncompleteLine;
+            liveHadIncompleteLine = !isComplete;
 
             var line = output.Text;
-            var redactedLine = frames.Redact(line, output.IsComplete);
-            var parseLine = wasSplitLine ? redactedLine : null;
+            var redactedLine = frames.Redact(line, isComplete);
+
+            // Any spool byte strictly past applicationSourceHead proves an unterminated pre-checkpoint line continued
+            // across the checkpoint boundary rather than ending at EOF — fold its safe streaming-redacted prefix only.
+            if (prefixPendingIncomplete is { } splitPrefix && output.SourceEndOffsetBytes > applicationSourceHead)
+            {
+                prefixPendingIncomplete = null;
+                if (splitPrefix.Redacted.Length > 0)
+                    FoldNormalizedInput(splitPrefix.Redacted);
+            }
 
             // A best-effort native flush may have failed after the normalized events were durable and before this
             // source head was checkpointed. Rewind the reader to the plane head to recover those native frames, but do
@@ -1155,7 +1192,8 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             // and facts were already reconstructed from [0, applicationSourceHead) by ReplayCheckpointPrefix).
             if (output.SourceStartOffsetBytes < applicationSourceHead)
             {
-                var backfill = await native.CaptureBackfillAsync(output, redactedLine, context.Harness, cancellationToken, parseLine).ConfigureAwait(false);
+                var backfillParseLine = (!isComplete || previousHadIncompleteLine) ? redactedLine : null;
+                var backfill = await native.CaptureBackfillAsync(output, redactedLine, context.Harness, cancellationToken, backfillParseLine).ConfigureAwait(false);
                 foreach (var normalized in backfill.Events)
                 {
                     var redacted = Redact(normalized, redactor);
@@ -1167,18 +1205,35 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             if (output.SourceEndOffsetBytes > output.SourceStartOffsetBytes || redactedLine.Length > 0)
                 await transcript.AppendLineAsync(redactedLine, cancellationToken).ConfigureAwait(false);
 
+            // When a resumed-tail line opens with IsComplete=false (exact 8 MiB without newline or start of >8 MiB),
+            // defer ParseEvents for one frame until either a zero-byte completion frame proves the chunk was the whole
+            // line at EOF (parse raw before redacting events) or a non-empty continuation proves a real split.
+            if (!isComplete && !previousHadIncompleteLine)
+            {
+                tailPendingIncomplete = new PendingIncompleteChunk(line, redactedLine);
+                await native.CaptureAsync(output, redactedLine, context.Harness, cancellationToken, parseLine: string.Empty).ConfigureAwait(false);
+                return;
+            }
+
+            if (isZeroByteCompletion && tailPendingIncomplete is { } completedTailOpening)
+            {
+                tailPendingIncomplete = null;
+                var completedFrame = await native.CaptureAsync(output, redactedLine, context.Harness, cancellationToken, parseLine: completedTailOpening.Raw).ConfigureAwait(false);
+                await EmitTailNormalizedEventsAsync(completedFrame, completedFrame.Events).ConfigureAwait(false);
+                return;
+            }
+
+            if (tailPendingIncomplete is { } splitTailOpening)
+            {
+                tailPendingIncomplete = null;
+                if (splitTailOpening.Redacted.Length > 0)
+                    await EmitTailNormalizedEventsAsync(new NativeFrame(null, Array.Empty<AgentEvent>()), context.Harness.ParseEvents(splitTailOpening.Redacted)).ConfigureAwait(false);
+            }
+
+            var parseLine = (!isComplete || previousHadIncompleteLine) ? redactedLine : null;
             var frame = await native.CaptureAsync(output, redactedLine, context.Harness, cancellationToken, parseLine).ConfigureAwait(false);
 
-            foreach (var normalized in frame.Events)
-            {
-                var redacted = Redact(normalized, redactor);
-
-                await writer.BufferAsync(redacted, cancellationToken).ConfigureAwait(false);
-
-                native.Project(frame, redacted);
-                folder.Add(redacted);
-                facts.Add(redacted);
-            }
+            await EmitTailNormalizedEventsAsync(frame, frame.Events).ConfigureAwait(false);
         }
 
         var handle = EnsureLogCaptureHandle(context.Handle, context.Durable);
@@ -1199,6 +1254,21 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         finally
         {
             await DrainSessionTranscriptCheckpointAsync(context.RunId, cancellationToken).ConfigureAwait(false);   // 3c: same reason as the live path, including the finally — a failed observe is a retry's best source of conversation
+        }
+
+        // AttachAsync has now confirmed the producer exited/terminated. If a pre-checkpoint trailing line ended
+        // without a newline and zero bytes ever followed applicationSourceHead, that opening chunk WAS the complete
+        // line at EOF — fold its raw text now (never writing duplicate events, transcript lines, or native records).
+        if (prefixPendingIncomplete is { } completedPrefix)
+        {
+            prefixPendingIncomplete = null;
+            FoldNormalizedInput(completedPrefix.Raw);
+        }
+
+        if (tailPendingIncomplete is { } danglingTailOpening)
+        {
+            tailPendingIncomplete = null;
+            await EmitTailNormalizedEventsAsync(new NativeFrame(null, Array.Empty<AgentEvent>()), context.Harness.ParseEvents(danglingTailOpening.Raw)).ConfigureAwait(false);
         }
 
         // Final flush for the terminal-drain lines (no trailing checkpoint), as in the live path.
@@ -1239,14 +1309,23 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
     }
 
     /// <summary>
+    /// Holds the opening chunk of an incomplete frame (<c>IsComplete == false</c>) until either a non-empty
+    /// continuation arrives (proving a multi-chunk split -> parse safe redacted text) or producer exit confirms zero
+    /// trailing bytes (proving the opening chunk was the complete line at EOF -> parse raw before redacting events).
+    /// </summary>
+    private sealed record PendingIncompleteChunk(string Raw, string Redacted);
+
+    /// <summary>
     /// Replay the already-checkpointed spool prefix <c>[0, applicationSourceHead)</c> into <paramref name="folder"/>
     /// and <paramref name="facts"/> while priming <paramref name="liveFrames"/> through <c>[0, liveReplayStartOffset)</c>
     /// (the exact byte offset where <see cref="ISandboxDurableRunner.AttachAsync"/> resumes) without touching the
     /// append-only event writer, transcript spool, or native-record plane. Whole lines are parsed raw before redacting
     /// normalized events, matching live execution so a secret colliding with a protocol field never alters event kinds;
-    /// split multi-chunk lines parse the streaming-redacted frame so no split secret fragment can enter events.
+    /// an unterminated trailing slice stays <c>IsComplete == false</c> so the live redaction carry is retained while a
+    /// producer may still append, and its deferred chunk is finalized once <see cref="ISandboxDurableRunner.AttachAsync"/>
+    /// determines whether more bytes follow or the producer exited at EOF.
     /// </summary>
-    private static (LocalProcessRunner.SpoolReplayResult Replay, bool LiveHadIncompleteLine) ReplayCheckpointPrefix(
+    private static (LocalProcessRunner.SpoolReplayResult Replay, bool LiveHadIncompleteLine, PendingIncompleteChunk? PendingIncomplete) ReplayCheckpointPrefix(
         string spoolDirectory,
         long liveReplayStartOffset,
         long applicationSourceHead,
@@ -1258,21 +1337,40 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         CancellationToken cancellationToken)
     {
         var liveHadIncompleteLine = false;
+        PendingIncompleteChunk? pendingIncomplete = null;
 
-        void FoldFrame(SandboxOutputFrame output, SecretFrameRedactionStream stream, ref bool hadIncompleteLine)
+        void FoldParsed(string parseInput)
         {
-            var wasSplitLine = !output.IsComplete || hadIncompleteLine;
-            hadIncompleteLine = !output.IsComplete;
-
-            var redactedLine = stream.Redact(output.Text, output.IsComplete);
-            var parseInput = wasSplitLine ? redactedLine : output.Text;
-
             foreach (var normalized in harness.ParseEvents(parseInput))
             {
                 var redacted = Redact(normalized, redactor);
                 folder.Add(redacted);
                 facts.Add(redacted);
             }
+        }
+
+        void FoldFrame(SandboxOutputFrame output, SecretFrameRedactionStream stream, ref bool hadIncompleteLine)
+        {
+            var previousHadIncompleteLine = hadIncompleteLine;
+            hadIncompleteLine = !output.IsComplete;
+
+            var redactedLine = stream.Redact(output.Text, output.IsComplete);
+
+            if (!output.IsComplete && !previousHadIncompleteLine)
+            {
+                pendingIncomplete = new PendingIncompleteChunk(output.Text, redactedLine);
+                return;
+            }
+
+            if (pendingIncomplete is { } splitOpening)
+            {
+                pendingIncomplete = null;
+                if (splitOpening.Redacted.Length > 0)
+                    FoldParsed(splitOpening.Redacted);
+            }
+
+            var parseInput = (!output.IsComplete || previousHadIncompleteLine) ? redactedLine : output.Text;
+            FoldParsed(parseInput);
         }
 
         var span1 = LocalProcessRunner.ReplayFrames(
@@ -1283,7 +1381,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             cancellationToken);
 
         if (!span1.ReachedTarget || liveReplayStartOffset >= applicationSourceHead)
-            return (span1, liveHadIncompleteLine);
+            return (span1, liveHadIncompleteLine, pendingIncomplete);
 
         // Native capture is behind applicationSourceHead: fold [liveReplayStartOffset, applicationSourceHead) with a
         // cloned redaction stream so liveFrames stays positioned at liveReplayStartOffset for AttachAsync's backfill.
@@ -1296,7 +1394,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             output => FoldFrame(output, span2Frames, ref span2HadIncompleteLine),
             cancellationToken);
 
-        return (span2, liveHadIncompleteLine);
+        return (span2, liveHadIncompleteLine, pendingIncomplete);
     }
 
     /// <summary>
@@ -4791,11 +4889,27 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         var native = await OpenNativeCaptureAsync(context, cancellationToken).ConfigureAwait(false);   // G1: the lossless frame plane, dual-written beside the log; a plane that won't open leaves this path unchanged
         var frames = context.Redactor.CreateFrameStream();   // a line longer than one read pass arrives cut; its two frames must not each keep half of a key
         var hadIncompleteLine = false;
+        PendingIncompleteChunk? pendingFirstChunk = null;
+
+        async Task EmitNormalizedEventsAsync(NativeFrame frame, IReadOnlyList<AgentEvent> events)
+        {
+            foreach (var normalized in events)
+            {
+                var redacted = Redact(normalized, context.Redactor);
+
+                await writer.BufferAsync(redacted, cancellationToken).ConfigureAwait(false);   // buffered — one batched INSERT per spool checkpoint, not one per line
+
+                native.Project(frame, redacted);   // the projection cites the exact frame it came from, and never replaces it
+                folder.Add(redacted);   // O(1) in-memory reduction; the full ordered log lives durably in agent_run_event
+                facts.Add(redacted);
+            }
+        }
 
         async Task PersistAsync(string line, SandboxOutputFrame? output)
         {
             var isComplete = output?.IsComplete ?? true;
-            var wasSplitLine = !isComplete || hadIncompleteLine;
+            var isZeroByteCompletion = output is { } zero && isComplete && line.Length == 0 && zero.SourceEndOffsetBytes == zero.SourceStartOffsetBytes;
+            var previousHadIncompleteLine = hadIncompleteLine;
             hadIncompleteLine = !isComplete;
 
             var redactedLine = frames.Redact(line, isComplete);
@@ -4807,28 +4921,45 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             if (output is not { } framed || framed.SourceEndOffsetBytes > framed.SourceStartOffsetBytes || redactedLine.Length > 0)
                 await context.Transcript.AppendLineAsync(redactedLine, cancellationToken).ConfigureAwait(false);
 
+            // Defer ParseEvents for one frame when a line opens with IsComplete=false (e.g. an exact 8 MiB line
+            // without a newline or the start of a >8 MiB line):
+            //   - a zero-byte terminal completion frame proves the chunk was the complete line at EOF, so parse raw;
+            //   - a non-empty continuation proves a real split, so parse the safe streaming-redacted opening chunk.
+            if (!isComplete && !previousHadIncompleteLine && output is { } opening)
+            {
+                pendingFirstChunk = new PendingIncompleteChunk(line, redactedLine);
+                await native.CaptureAsync(opening, redactedLine, context.Harness, cancellationToken, parseLine: string.Empty).ConfigureAwait(false);
+                return;
+            }
+
+            if (isZeroByteCompletion && pendingFirstChunk is { } completedOpening)
+            {
+                pendingFirstChunk = null;
+                var completedFrame = await native.CaptureAsync(output!.Value, redactedLine, context.Harness, cancellationToken, parseLine: completedOpening.Raw).ConfigureAwait(false);
+                await EmitNormalizedEventsAsync(completedFrame, completedFrame.Events).ConfigureAwait(false);
+                return;
+            }
+
+            if (pendingFirstChunk is { } splitOpening)
+            {
+                pendingFirstChunk = null;
+                if (splitOpening.Redacted.Length > 0)
+                    await EmitNormalizedEventsAsync(new NativeFrame(null, Array.Empty<AgentEvent>()), context.Harness.ParseEvents(splitOpening.Redacted)).ConfigureAwait(false);
+            }
+
             // The redacted frame becomes its own durable record BEFORE the harness is asked to interpret it, so a line
             // ParseEvents DROPS is still recorded (which is the whole point — the normalized log has no row for a
             // native class the adapter never learned). The pump owns the parse from here, and owns it TRANSPARENTLY:
             // a parser that throws gets its record marked normalization-failed and the throw is then re-raised, so
             // this loop fails exactly where `foreach (var e in Harness.ParseEvents(line))` used to.
-            var parseLine = wasSplitLine ? redactedLine : null;
+            var parseLine = (!isComplete || previousHadIncompleteLine) ? redactedLine : null;
             var frame = output is { } source
                 ? await native.CaptureAsync(source, redactedLine, context.Harness, cancellationToken, parseLine).ConfigureAwait(false)
                 : await native.CaptureAsync(line, redactedLine, context.Harness, cancellationToken).ConfigureAwait(false);
 
             // ONE native line can carry several content blocks (reasoning + tool_use + text) → several events, in
             // stream order. Each is redacted BEFORE the append-only log freezes it (the log can't be edited later).
-            foreach (var normalized in frame.Events)
-            {
-                var redacted = Redact(normalized, context.Redactor);
-
-                await writer.BufferAsync(redacted, cancellationToken).ConfigureAwait(false);   // buffered — one batched INSERT per spool checkpoint, not one per line
-
-                native.Project(frame, redacted);   // the projection cites the exact frame it came from, and never replaces it
-                folder.Add(redacted);   // O(1) in-memory reduction; the full ordered log lives durably in agent_run_event
-                facts.Add(redacted);
-            }
+            await EmitNormalizedEventsAsync(frame, frame.Events).ConfigureAwait(false);
         }
 
         Task PersistLineAsync(string line) => PersistAsync(line, null);
@@ -4853,6 +4984,12 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             // below throws on it at once and the checkpoint is abandoned, which is the right answer for a worker
             // being torn down.
             await DrainSessionTranscriptCheckpointAsync(context.RunId, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (pendingFirstChunk is { } danglingOpening)
+        {
+            pendingFirstChunk = null;
+            await EmitNormalizedEventsAsync(new NativeFrame(null, Array.Empty<AgentEvent>()), context.Harness.ParseEvents(danglingOpening.Raw)).ConfigureAwait(false);
         }
 
         // Final flush: the durable runner's terminal-drain paths (CompleteFromSpool/Timeout/Vanished) deliver the last

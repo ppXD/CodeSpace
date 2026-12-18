@@ -1044,7 +1044,9 @@ public sealed partial class LocalProcessRunner
         {
             ct.ThrowIfCancellationRequested();
 
-            var (frames, advanced) = ReadNewFrames(path, offset, drainPartial: true, maxEndOffset: endOffset);
+            // Prefix replay runs before AttachAsync has confirmed producer exit, so an unterminated trailing slice at
+            // current EOF must remain IsComplete=false (preserving redactor carry if a live producer appends more bytes).
+            var (frames, advanced) = ReadNewFrames(path, offset, drainPartial: true, maxEndOffset: endOffset, treatEndAsComplete: false);
             if (advanced <= offset) break;
 
             foreach (var frame in frames)
@@ -1721,7 +1723,7 @@ public sealed partial class LocalProcessRunner
     /// delivered text but remain in the range; a forced bounded cut backs off to a whole UTF-8 character and is marked
     /// incomplete, while a terminal drain makes the unterminated tail a complete final frame.
     /// </summary>
-    internal static (IReadOnlyList<SandboxOutputFrame> Frames, long NewOffset) ReadNewFrames(string path, long offset, bool drainPartial, long? maxEndOffset = null)
+    internal static (IReadOnlyList<SandboxOutputFrame> Frames, long NewOffset) ReadNewFrames(string path, long offset, bool drainPartial, long? maxEndOffset = null, bool treatEndAsComplete = true)
     {
         if (!File.Exists(path)) return (Array.Empty<SandboxOutputFrame>(), offset);
 
@@ -1733,7 +1735,7 @@ public sealed partial class LocalProcessRunner
         fs.Seek(offset, SeekOrigin.Begin);
         var buffer = new byte[(int)Math.Min(limit - offset, MaxReadChunk)];
         var read = fs.Read(buffer, 0, buffer.Length);
-        var boundary = ResolveFrameBoundary(buffer, read, drainPartial, reachesEnd: offset + read >= fs.Length);
+        var boundary = ResolveFrameBoundary(buffer, read, drainPartial, reachesEnd: treatEndAsComplete && offset + read >= fs.Length);
 
         if (boundary.Bytes == 0) return (Array.Empty<SandboxOutputFrame>(), offset);
 
