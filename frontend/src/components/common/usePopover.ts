@@ -59,7 +59,7 @@ export function usePopover(opts?: { minWidth?: number; disabled?: boolean }) {
     const onDown = (e: MouseEvent) => { if (!inside(e.target)) setRawOpen(false); };
     const onScroll = (e: Event) => { if (!popRef.current?.contains(e.target as Node)) setRawOpen(false); };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       e.stopPropagation();
       setRawOpen(false);

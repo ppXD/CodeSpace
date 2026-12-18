@@ -277,6 +277,8 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             return;
         }
 
+        await TrySyncBuiltInDispatchStartedAsync(agentRunId, cancellationToken).ConfigureAwait(false);
+
         var claimedEpoch = owner.Epoch;
 
         using var observerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -491,7 +493,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             // already reaches a declared MCP server's tools). Drives BuildInvocation off the augmented task.
             var hardening = new SpecHardening(modelBaseUrl, modelProvider, workspaceProvision, brokeredCredential);
 
-            SandboxSpec BuildSpec(AgentTask built) => HardenSpec(harness.BuildInvocation(AugmentToolsForMcp(built, mcp, mcpWiring)) with { Mcp = mcpWiring }, built, hardening);
+            SandboxSpec BuildSpec(AgentTask built) => HardenSpec(harness.BuildInvocation(AugmentToolsForMcp(WithBoardAcceptanceCriteria(built), mcp, mcpWiring)) with { Mcp = mcpWiring }, built, hardening);
 
             var spec = BuildSpec(effectiveTask);
 
@@ -1315,6 +1317,30 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         }
 
         await TerminalizeHarnessExecutionAsync(teamId, runId, expectedEpoch, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static AgentTask WithBoardAcceptanceCriteria(AgentTask task) =>
+        string.IsNullOrWhiteSpace(task.AcceptanceCriteria)
+            ? task
+            : task with
+            {
+                Goal = $"{task.Goal}\n\n## Acceptance Criteria\n{task.AcceptanceCriteria.Trim()}"
+            };
+
+    private async Task TrySyncBuiltInDispatchStartedAsync(Guid agentRunId, CancellationToken cancellationToken)
+    {
+        if (_scopeFactory == null) return;
+        try
+        {
+            using var syncScope = _scopeFactory.CreateScope();
+            var dispatchService = syncScope.ServiceProvider.GetService<Dispatch.IAgentDispatchService>();
+            if (dispatchService != null)
+                await dispatchService.SyncBuiltInDispatchAsync(agentRunId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Built-in board dispatch start sync failed for run {RunId}; reconciler will retry", agentRunId);
+        }
     }
 
     /// <summary>Whether observed accounting leaves no honest budget for another physical CLI invocation. Exactly-at-cap stops only further calls; the already-produced result still proceeds to its normal terminal fold.</summary>

@@ -12,16 +12,47 @@ namespace CodeSpace.IntegrationTests.Persistence;
 
 /// <summary>
 /// 验证 A 组看板迁移与 B 组执行端派发迁移在真实 PostgreSQL 上的共存兼容性：
-/// 保留原脚本名，按 DbUp 真实发现与记账执行，检查五条升级路径、旧数据留存、事件顺序和关键唯一索引。
-/// 跨链组合只读取 <c>WP5_A_SQL_DIR</c>，并在使用前逐文件校验七个固定脚本的 SHA-256。
+/// 保留原脚本名，按 DbUp 真实发现与记账执行，直接从当前程序集 <c>DbUpFiles</c> 拆分并验证五条升级路径、
+/// 跨链历史兼容、旧数据留存、事件顺序、关键唯一索引及最终 Schema 元数据 100% 一致性。
 /// </summary>
 [Collection(PostgresCollection.Name)]
 [Trait("Category", "Integration")]
 public sealed class AgentDispatchMigrationCompatibilityTests
 {
-    private const string ASqlDirectoryEnvironmentVariable = "WP5_A_SQL_DIR";
     private const int CommonScriptCount = 254;
     private const int FixedUnionScriptCount = 266;
+    private const string IntegrationEnsureScript = "0267_ensure_board_dispatch_integration.sql";
+
+    private static readonly string[] Wp5PostBaselineScripts =
+    [
+        "0265_agent_dispatch_board_receipt.sql",
+        "0266_agent_dispatch_request.sql",
+    ];
+
+    private static readonly string[] SchemaComparisonTables =
+    [
+        "board_card",
+        "board_card_lease",
+        "board_card_event",
+        "agent_run",
+        "agent_instance",
+        "agent_instance_trial",
+        "agent_run_dispatch",
+        "agent_run_dispatch_event",
+        "agent_dispatch_board_receipt",
+        "agent_dispatch_request",
+        "agent_dispatch_board_assignment",
+    ];
+
+    private static readonly string[] SchemaComparisonFunctions =
+    [
+        "wp5_install_board_dispatch",
+        "board_card_dispatch_guard",
+        "board_card_dispatch_sync",
+        "agent_dispatch_request_guard",
+        "agent_dispatch_board_assignment_guard",
+        "agent_instance_trial_request_guard",
+    ];
 
     private static readonly string[] BaselineBScripts =
     [
@@ -93,9 +124,9 @@ public sealed class AgentDispatchMigrationCompatibilityTests
 
     /// <summary>
     /// 五条跨链路径先按旧链原文件名执行到初始状态，再一次性执行固定 266 个脚本的并集，最后重跑并集。
-    /// 并集固定包含主线 254 个、B 组 0253–0256 五个和 A 组七个脚本，不随后续 WP5 增量漂移。
+    /// 并集固定包含主线 254 个、B 组 0253–0256 五个和 A 组七个脚本，再增量升级 0265–0267。
     /// </summary>
-    [SkippableTheory]
+    [Theory]
     [InlineData("empty", 0, 266)]
     [InlineData("full-a", 261, 5)]
     [InlineData("full-b", 259, 7)]
@@ -106,8 +137,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         int expectedInitialCount,
         int expectedNewCount)
     {
-        var aDirectory = RequireCrossChainInputDirectory();
-        var unionScripts = BuildFixedUnionScripts(aDirectory);
+        var unionScripts = BuildFixedUnionScripts();
         var initialScripts = SelectInitialScripts(path, unionScripts);
 
         unionScripts.Count.ShouldBe(FixedUnionScriptCount);
@@ -179,14 +209,15 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             var rerunJournal = await ReadJournalAsync(database.ConnectionString);
             rerunJournal.ShouldBe(upgradedJournal, ignoreOrder: false, customMessage: "重跑不得改写 schemaversions");
 
-            // 保留 266 个脚本的基线验证，再用同一份历史数据升级到 WP5。
-            string[] wp5 = ["0265_agent_dispatch_board_receipt.sql", "0266_agent_dispatch_request.sql"];
-            var production = Path.Combine(Path.GetDirectoryName(typeof(DbUpRunner).Assembly.Location)!, DbUpRunner.ScriptFolder);
+            // 保留 266 个脚本的基线验证，再用同一份历史数据升级到 WP5 完整集成版本（0265–0267）。
+            string[] wp5 = [.. Wp5PostBaselineScripts, IntegrationEnsureScript];
+            var production = GetProductionScriptDirectory();
             foreach (var name in wp5) File.Copy(Path.Combine(production, name), Path.Combine(unionDirectory, name));
             var allNames = expectedUnionNames.Concat(wp5).ToArray();
             ApplyScripts(database.ConnectionString, unionDirectory, allNames).ShouldBe(wp5.Length);
             await VerifyPathStateAsync(database.ConnectionString, path, marker);
             await VerifyWp5BackfillAsync(database.ConnectionString);
+            await VerifyBoardDispatchIntegrationSchemaAsync(database.ConnectionString);
             ApplyScripts(database.ConnectionString, unionDirectory, allNames).ShouldBe(0);
             var finalJournal = await ReadJournalAsync(database.ConnectionString);
             finalJournal.ShouldBe(upgradedJournal.Concat(wp5).ToArray(), ignoreOrder: false);
@@ -201,6 +232,182 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             {
                 Directory.Delete(tempRoot.FullName, recursive: true);
             }
+        }
+    }
+
+    /// <summary>
+    /// 在本地 PostgreSQL 独立临时库验证全部 5 条正式集成升级路径：
+    /// 1) 全新安装；
+    /// 2) 仅看板已有数据升级（0001–0252 + Board 0253–0259 → 全量至 0267）；
+    /// 3) 仅执行端已有数据升级（0001–0252 + WP5 0253–0266，模拟 0266 提前返回并已记账 → 全量含 Board + 0267）；
+    /// 4) 双向旧版本升级（旧版 Board 0253–0259 + 旧版 WP5 0253–0266 含存量数据 → 补装 0267）；
+    /// 5) 最终版本重复执行 DbUpRunner（零新增、零报错、数据无损）+ 跨路径 Schema 元数据 100% 一致性校验。
+    /// </summary>
+    [Fact]
+    public async Task All_five_upgrade_paths_converge_to_identical_schema_and_preserve_data()
+    {
+        var allProductionScripts = LoadAllProductionScripts();
+        var expectedFinalScripts = DbUpRunner.DiscoverScriptNames();
+        expectedFinalScripts.ShouldContain(IntegrationEnsureScript);
+
+        var snapshots = new Dictionary<string, SchemaSnapshot>(StringComparer.Ordinal);
+
+        // 路径 1：全新安装 + 路径 5：重跑幂等
+        await using (var freshDb = await IsolatedDatabase.CreateAsync(_fixture))
+        {
+            new DbUpRunner(freshDb.ConnectionString).Run();
+            var journal1 = await ReadJournalAsync(freshDb.ConnectionString);
+            journal1.Count.ShouldBe(expectedFinalScripts.Count);
+            journal1.ShouldBe(expectedFinalScripts, ignoreOrder: true);
+            AssertDispatchIndexOrder(journal1);
+            await AssertKeyIndexesAsync(freshDb.ConnectionString);
+            await VerifyBoardDispatchIntegrationSchemaAsync(freshDb.ConnectionString);
+            await AssertLeaseDispatchExclusivityConstraintEnforcedAsync(freshDb.ConnectionString);
+
+            new DbUpRunner(freshDb.ConnectionString).Run();
+            var journal2 = await ReadJournalAsync(freshDb.ConnectionString);
+            journal2.ShouldBe(journal1, ignoreOrder: false);
+
+            snapshots["fresh-install"] = await CaptureSchemaSnapshotAsync(freshDb.ConnectionString);
+            _output.WriteLine($"path=fresh-install; final={journal1.Count}; rerun_added=0; db={freshDb.Name}");
+        }
+
+        // 路径 2：仅看板已有数据升级（0001–0252 + Board 0253–0259 → DbUpRunner 升至 0267）+ 路径 5
+        await using (var boardOnlyDb = await IsolatedDatabase.CreateAsync(_fixture))
+        {
+            var initialScripts = allProductionScripts
+                .Where(s => s.Origin is ScriptOrigin.Common or ScriptOrigin.Board)
+                .OrderBy(s => s.Name, StringComparer.Ordinal)
+                .ToArray();
+            await ApplyInitialSubsetAsync(boardOnlyDb.ConnectionString, initialScripts);
+
+            var identity = await SeedIdentityAsync(boardOnlyDb.ConnectionString);
+            var boardMarker = await SeedBoardStateAsync(boardOnlyDb.ConnectionString, identity.TeamId, identity.UserId);
+
+            new DbUpRunner(boardOnlyDb.ConnectionString).Run();
+            var journalAfterUpgrade = await ReadJournalAsync(boardOnlyDb.ConnectionString);
+            journalAfterUpgrade.Count.ShouldBe(expectedFinalScripts.Count);
+            journalAfterUpgrade.ShouldBe(expectedFinalScripts, ignoreOrder: true);
+            await VerifyBoardStateAsync(boardOnlyDb.ConnectionString, identity, boardMarker);
+            await AssertKeyIndexesAsync(boardOnlyDb.ConnectionString);
+            await VerifyWp5BackfillAsync(boardOnlyDb.ConnectionString);
+            await VerifyBoardDispatchIntegrationSchemaAsync(boardOnlyDb.ConnectionString);
+            await AssertLeaseDispatchExclusivityConstraintEnforcedAsync(boardOnlyDb.ConnectionString);
+
+            new DbUpRunner(boardOnlyDb.ConnectionString).Run();
+            (await ReadJournalAsync(boardOnlyDb.ConnectionString)).ShouldBe(journalAfterUpgrade, ignoreOrder: false);
+            await VerifyBoardStateAsync(boardOnlyDb.ConnectionString, identity, boardMarker);
+
+            snapshots["board-only-upgrade"] = await CaptureSchemaSnapshotAsync(boardOnlyDb.ConnectionString);
+            _output.WriteLine($"path=board-only-upgrade; initial={initialScripts.Length}; final={journalAfterUpgrade.Count}; rerun_added=0; db={boardOnlyDb.Name}");
+        }
+
+        // 路径 3：仅执行端已有数据升级（0001–0252 + WP5 0253–0266，模拟 0266 已记账但当时 board_card 尚不存在 → DbUpRunner 补装 Board + 0267）+ 路径 5
+        await using (var dispatchOnlyDb = await IsolatedDatabase.CreateAsync(_fixture))
+        {
+            var initialScripts = allProductionScripts
+                .Where(s => s.Origin is ScriptOrigin.Common or ScriptOrigin.Dispatch)
+                .OrderBy(s => s.Name, StringComparer.Ordinal)
+                .ToArray();
+            initialScripts.Select(s => s.Name).ShouldContain("0266_agent_dispatch_request.sql");
+            initialScripts.Select(s => s.Name).ShouldNotContain("0253_ai_board_core.sql");
+            await ApplyInitialSubsetAsync(dispatchOnlyDb.ConnectionString, initialScripts);
+
+            // 确认此时 0266 已记账且 board_card 尚不存在（模拟早期返回分支）。
+            await using (var conn = new NpgsqlConnection(dispatchOnlyDb.ConnectionString))
+            {
+                await conn.OpenAsync();
+                await using var check = new NpgsqlCommand("SELECT to_regclass('board_card') IS NULL", conn);
+                ((bool)(await check.ExecuteScalarAsync())!).ShouldBeTrue("纯执行端旧库升级前不应存在 board_card 表");
+            }
+
+            var identity = await SeedIdentityAsync(dispatchOnlyDb.ConnectionString);
+            var dispatchMarker = await SeedDispatchStateAsync(
+                dispatchOnlyDb.ConnectionString,
+                identity.TeamId,
+                identity.UserId,
+                includeTrial: true,
+                includeRequestRegistry: true);
+
+            new DbUpRunner(dispatchOnlyDb.ConnectionString).Run();
+            var journalAfterUpgrade = await ReadJournalAsync(dispatchOnlyDb.ConnectionString);
+            journalAfterUpgrade.Count.ShouldBe(expectedFinalScripts.Count);
+            journalAfterUpgrade.ShouldBe(expectedFinalScripts, ignoreOrder: true);
+            journalAfterUpgrade.Last().ShouldBe(IntegrationEnsureScript);
+
+            await VerifyDispatchStateAsync(dispatchOnlyDb.ConnectionString, identity, dispatchMarker);
+            await AssertKeyIndexesAsync(dispatchOnlyDb.ConnectionString);
+            await VerifyWp5BackfillAsync(dispatchOnlyDb.ConnectionString);
+            await VerifyBoardDispatchIntegrationSchemaAsync(dispatchOnlyDb.ConnectionString);
+            await AssertLeaseDispatchExclusivityConstraintEnforcedAsync(dispatchOnlyDb.ConnectionString);
+
+            new DbUpRunner(dispatchOnlyDb.ConnectionString).Run();
+            (await ReadJournalAsync(dispatchOnlyDb.ConnectionString)).ShouldBe(journalAfterUpgrade, ignoreOrder: false);
+            await VerifyDispatchStateAsync(dispatchOnlyDb.ConnectionString, identity, dispatchMarker);
+
+            snapshots["dispatch-only-upgrade"] = await CaptureSchemaSnapshotAsync(dispatchOnlyDb.ConnectionString);
+            _output.WriteLine($"path=dispatch-only-upgrade; initial={initialScripts.Length}; final={journalAfterUpgrade.Count}; rerun_added=0; db={dispatchOnlyDb.Name}");
+        }
+
+        // 路径 4：双向旧版本升级（旧版 Board 0253–0259 + 旧版 WP5 0253–0266 交叉并存且有存量数据 → 补装 0267）+ 路径 5
+        await using (var dualLegacyDb = await IsolatedDatabase.CreateAsync(_fixture))
+        {
+            var initialScripts = allProductionScripts
+                .Where(s => s.Origin is ScriptOrigin.Common or ScriptOrigin.Board or ScriptOrigin.Dispatch)
+                .OrderBy(s => s.Name, StringComparer.Ordinal)
+                .ToArray();
+            initialScripts.Select(s => s.Name).ShouldNotContain(IntegrationEnsureScript);
+            await ApplyInitialSubsetAsync(dualLegacyDb.ConnectionString, initialScripts);
+
+            var identity = await SeedIdentityAsync(dualLegacyDb.ConnectionString);
+            var boardMarker = await SeedBoardStateAsync(dualLegacyDb.ConnectionString, identity.TeamId, identity.UserId);
+            var dispatchMarker = await SeedDispatchStateAsync(
+                dualLegacyDb.ConnectionString,
+                identity.TeamId,
+                identity.UserId,
+                includeTrial: true,
+                includeRequestRegistry: true);
+            var wp5CardId = await SeedLegacyWp5DispatchedCardAsync(
+                dualLegacyDb.ConnectionString,
+                identity.TeamId,
+                identity.UserId,
+                boardMarker.BoardId);
+
+            new DbUpRunner(dualLegacyDb.ConnectionString).Run();
+            var journalAfterUpgrade = await ReadJournalAsync(dualLegacyDb.ConnectionString);
+            journalAfterUpgrade.Count.ShouldBe(expectedFinalScripts.Count);
+            journalAfterUpgrade.Last().ShouldBe(IntegrationEnsureScript);
+            journalAfterUpgrade.Take(initialScripts.Length)
+                .ShouldBe(initialScripts.Select(s => s.Name).ToArray(), ignoreOrder: false);
+
+            await VerifyBoardStateAsync(dualLegacyDb.ConnectionString, identity, boardMarker);
+            await VerifyDispatchStateAsync(dualLegacyDb.ConnectionString, identity, dispatchMarker);
+            await VerifyLegacyWp5DispatchedCardAsync(dualLegacyDb.ConnectionString, wp5CardId);
+            await AssertKeyIndexesAsync(dualLegacyDb.ConnectionString);
+            await VerifyWp5BackfillAsync(dualLegacyDb.ConnectionString);
+            await VerifyBoardDispatchIntegrationSchemaAsync(dualLegacyDb.ConnectionString);
+            await AssertLeaseDispatchExclusivityConstraintEnforcedAsync(dualLegacyDb.ConnectionString);
+
+            new DbUpRunner(dualLegacyDb.ConnectionString).Run();
+            (await ReadJournalAsync(dualLegacyDb.ConnectionString)).ShouldBe(journalAfterUpgrade, ignoreOrder: false);
+            await VerifyBoardStateAsync(dualLegacyDb.ConnectionString, identity, boardMarker);
+            await VerifyDispatchStateAsync(dualLegacyDb.ConnectionString, identity, dispatchMarker);
+            await VerifyLegacyWp5DispatchedCardAsync(dualLegacyDb.ConnectionString, wp5CardId);
+
+            snapshots["dual-legacy-upgrade"] = await CaptureSchemaSnapshotAsync(dualLegacyDb.ConnectionString);
+            _output.WriteLine($"path=dual-legacy-upgrade; initial={initialScripts.Length}; final={journalAfterUpgrade.Count}; rerun_added=0; db={dualLegacyDb.Name}");
+        }
+
+        // 跨路径 Schema 元数据一致性断言：列、约束、索引、触发器、函数体必须 100% 一致。
+        var baseline = snapshots["fresh-install"];
+        foreach (var pathName in new[] { "board-only-upgrade", "dispatch-only-upgrade", "dual-legacy-upgrade" })
+        {
+            var actual = snapshots[pathName];
+            actual.Columns.ShouldBe(baseline.Columns, ignoreOrder: false, customMessage: $"{pathName} 与 fresh-install 的 information_schema.columns 不一致");
+            actual.Constraints.ShouldBe(baseline.Constraints, ignoreOrder: false, customMessage: $"{pathName} 与 fresh-install 的 pg_constraint 不一致");
+            actual.Indexes.ShouldBe(baseline.Indexes, ignoreOrder: false, customMessage: $"{pathName} 与 fresh-install 的 pg_indexes 不一致");
+            actual.Triggers.ShouldBe(baseline.Triggers, ignoreOrder: false, customMessage: $"{pathName} 与 fresh-install 的 pg_trigger 不一致");
+            actual.Functions.ShouldBe(baseline.Functions, ignoreOrder: false, customMessage: $"{pathName} 与 fresh-install 的 pg_get_functiondef 不一致");
         }
     }
 
@@ -234,31 +441,92 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         reader.GetBoolean(3).ShouldBeTrue("看板分派同步触发器应已安装并启用");
     }
 
-    private static string RequireCrossChainInputDirectory()
+    private static async Task VerifyBoardDispatchIntegrationSchemaAsync(string connectionString)
     {
-        var directory = Environment.GetEnvironmentVariable(ASqlDirectoryEnvironmentVariable);
-
-        if (directory is null)
-        {
-            Skip.If(true, $"{ASqlDirectoryEnvironmentVariable} 未设置，显式跳过跨链升级组合用例。");
-            throw new InvalidOperationException("Skip.If 未终止测试。");
-        }
-
-        if (string.IsNullOrWhiteSpace(directory))
-        {
-            throw new InvalidOperationException($"{ASqlDirectoryEnvironmentVariable} 已设置但为空。");
-        }
-
-        if (!Directory.Exists(directory))
-        {
-            throw new DirectoryNotFoundException(
-                $"{ASqlDirectoryEnvironmentVariable} 指向的目录不存在：{directory}");
-        }
-
-        return directory;
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT
+                EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'board_card' AND column_name = 'dispatch_managed'),
+                EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'board_card' AND column_name = 'current_execution_request_id'),
+                EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'board_card' AND column_name = 'current_agent_run_id'),
+                EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'board_card'::regclass AND conname = 'ck_board_card_dispatch_revision'),
+                EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'board_card'::regclass AND conname = 'ck_board_card_dispatch_mode'),
+                EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'board_card'::regclass AND conname = 'ck_board_card_dispatch_lease_exclusive'),
+                EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'board_card'::regclass AND tgname = 'trg_board_card_dispatch_guard' AND tgenabled = 'O'),
+                EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'board_card'::regclass AND tgname = 'trg_board_card_dispatch_sync' AND tgenabled = 'O')
+            """, connection);
+        await using var reader = await command.ExecuteReaderAsync();
+        (await reader.ReadAsync()).ShouldBeTrue();
+        for (var i = 0; i < 8; i++)
+            reader.GetBoolean(i).ShouldBeTrue($"board_card 集成元数据检查第 {i} 项未就绪");
+        await reader.CloseAsync();
+        await AssertIndexAsync(
+            connection,
+            "ux_board_card_current_dispatch_request",
+            unique: true,
+            "current_execution_request_id");
     }
 
-    private static IReadOnlyList<ScriptFile> BuildFixedUnionScripts(string aDirectory)
+    private static async Task AssertLeaseDispatchExclusivityConstraintEnforcedAsync(string connectionString)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var tx = await connection.BeginTransactionAsync();
+
+        var userId = Guid.NewGuid();
+        var teamId = Guid.NewGuid();
+        var groupId = Guid.NewGuid();
+        var boardId = Guid.NewGuid();
+        var cardId = Guid.NewGuid();
+        var leaseId = Guid.NewGuid();
+
+        await using (var cmd = new NpgsqlCommand("""
+            INSERT INTO app_user (id, email, name, created_date, created_by, last_modified_date, last_modified_by)
+            VALUES (@userId, @email, 'Exclusivity Check', NOW(), @userId, NOW(), @userId);
+            INSERT INTO team (id, slug, name, created_date, created_by, last_modified_date, last_modified_by)
+            VALUES (@teamId, @teamSlug, 'Exclusivity Team', NOW(), @userId, NOW(), @userId);
+            INSERT INTO board_group (id, team_id, slug, name, created_date, created_by, last_modified_by)
+            VALUES (@groupId, @teamId, @groupSlug, 'Exclusivity Group', NOW(), @userId, @userId);
+            INSERT INTO board (id, team_id, group_id, slug, name, created_date, created_by, last_modified_by)
+            VALUES (@boardId, @teamId, @groupId, @boardSlug, 'Exclusivity Board', NOW(), @userId, @userId);
+            """, connection, tx))
+        {
+            cmd.Parameters.AddWithValue("@userId", userId);
+            cmd.Parameters.AddWithValue("@email", $"excl-{userId:N}@example.test");
+            cmd.Parameters.AddWithValue("@teamId", teamId);
+            cmd.Parameters.AddWithValue("@teamSlug", $"excl-team-{teamId:N}");
+            cmd.Parameters.AddWithValue("@groupId", groupId);
+            cmd.Parameters.AddWithValue("@groupSlug", $"excl-grp-{groupId:N}");
+            cmd.Parameters.AddWithValue("@boardId", boardId);
+            cmd.Parameters.AddWithValue("@boardSlug", $"excl-brd-{boardId:N}");
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var ex = await Should.ThrowAsync<PostgresException>(async () =>
+        {
+            await using var bad = new NpgsqlCommand("""
+                INSERT INTO board_card (
+                    id, team_id, board_id, card_number, title, status,
+                    active_lease_id, dispatch_managed, created_by, last_modified_by
+                )
+                VALUES (
+                    @cardId, @teamId, @boardId, 1, 'Conflict Card', 'PendingDispatch',
+                    @leaseId, TRUE, @userId, @userId
+                )
+                """, connection, tx);
+            bad.Parameters.AddWithValue("@cardId", cardId);
+            bad.Parameters.AddWithValue("@teamId", teamId);
+            bad.Parameters.AddWithValue("@boardId", boardId);
+            bad.Parameters.AddWithValue("@leaseId", leaseId);
+            bad.Parameters.AddWithValue("@userId", userId);
+            await bad.ExecuteNonQueryAsync();
+        });
+        ex.SqlState.ShouldBe("23514", "active_lease_id 与 dispatch_managed=TRUE 同时写入必须被数据库检查拒绝");
+        await tx.RollbackAsync();
+    }
+
+    private static string GetProductionScriptDirectory()
     {
         var productionDirectory = Path.Combine(
             Path.GetDirectoryName(typeof(DbUpRunner).Assembly.Location)!,
@@ -268,6 +536,78 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         {
             throw new DirectoryNotFoundException($"未找到生产迁移脚本目录：{productionDirectory}");
         }
+
+        return productionDirectory;
+    }
+
+    private static IReadOnlyList<ScriptFile> LoadAllProductionScripts()
+    {
+        var productionDirectory = GetProductionScriptDirectory();
+        var productionFiles = Directory
+            .EnumerateFiles(productionDirectory, "*.sql", SearchOption.TopDirectoryOnly)
+            .ToDictionary(path => Path.GetFileName(path)!, path => path, StringComparer.Ordinal);
+
+        var validatedBoard = ValidateAScriptInputs(productionFiles);
+        var dispatchNames = BaselineBScripts.Concat(Wp5PostBaselineScripts).ToHashSet(StringComparer.Ordinal);
+        var scripts = new List<ScriptFile>(productionFiles.Count);
+
+        foreach (var (name, fullPath) in productionFiles.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            ScriptOrigin origin;
+            byte[] contents;
+            if (name.Length >= 4 && string.CompareOrdinal(name[..4], "0252") <= 0)
+            {
+                origin = ScriptOrigin.Common;
+                contents = File.ReadAllBytes(fullPath);
+            }
+            else if (validatedBoard.TryGetValue(name, out var boardBytes))
+            {
+                origin = ScriptOrigin.Board;
+                contents = boardBytes;
+            }
+            else if (dispatchNames.Contains(name))
+            {
+                origin = ScriptOrigin.Dispatch;
+                contents = File.ReadAllBytes(fullPath);
+            }
+            else if (name == IntegrationEnsureScript)
+            {
+                origin = ScriptOrigin.Integration;
+                contents = File.ReadAllBytes(fullPath);
+            }
+            else
+            {
+                throw new InvalidOperationException($"发现未分类的迁移脚本：{name}，请补充到迁移兼容性测试分组中。");
+            }
+
+            scripts.Add(new ScriptFile(name, contents, origin));
+        }
+
+        return scripts;
+    }
+
+    private static async Task ApplyInitialSubsetAsync(string connectionString, IReadOnlyList<ScriptFile> scripts)
+    {
+        var tempRoot = Directory.CreateTempSubdirectory("codespace-wp5-subset-");
+        try
+        {
+            CopyFlat(scripts, tempRoot.FullName);
+            var expectedNames = scripts.Select(s => s.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+            var applied = ApplyScripts(connectionString, tempRoot.FullName, expectedNames);
+            applied.ShouldBe(scripts.Count);
+            var journal = await ReadJournalAsync(connectionString);
+            journal.ShouldBe(expectedNames, ignoreOrder: false);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot.FullName))
+                Directory.Delete(tempRoot.FullName, recursive: true);
+        }
+    }
+
+    private static IReadOnlyList<ScriptFile> BuildFixedUnionScripts()
+    {
+        var productionDirectory = GetProductionScriptDirectory();
 
         var productionFiles = Directory
             .EnumerateFiles(productionDirectory, "*.sql", SearchOption.TopDirectoryOnly)
@@ -288,7 +628,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             return new ScriptFile(name, File.ReadAllBytes(productionFiles[name]), ScriptOrigin.Dispatch);
         }).ToArray();
 
-        var validatedA = ValidateAScriptInputs(aDirectory)
+        var validatedA = ValidateAScriptInputs(productionFiles)
             .Select(pair => new ScriptFile(pair.Key, pair.Value, ScriptOrigin.Board))
             .OrderBy(script => script.Name, StringComparer.Ordinal)
             .ToArray();
@@ -305,42 +645,25 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         return union;
     }
 
-    private static IReadOnlyDictionary<string, byte[]> ValidateAScriptInputs(string directory)
+    private static IReadOnlyDictionary<string, byte[]> ValidateAScriptInputs(
+        IReadOnlyDictionary<string, string> productionFiles)
     {
-        var actualNames = Directory
-            .EnumerateFiles(directory, "*.sql", SearchOption.TopDirectoryOnly)
-            .Select(Path.GetFileName)
-            .Where(name => name is not null)
-            .Cast<string>()
-            .OrderBy(name => name, StringComparer.Ordinal)
-            .ToArray();
-
         var missing = ExpectedAScripts.Keys
-            .Except(actualNames, StringComparer.Ordinal)
+            .Where(name => !productionFiles.ContainsKey(name))
             .OrderBy(name => name, StringComparer.Ordinal)
             .ToArray();
 
         if (missing.Length > 0)
         {
             throw new InvalidOperationException(
-                $"{ASqlDirectoryEnvironmentVariable} 缺少 A 组迁移脚本：{string.Join(", ", missing)}");
-        }
-
-        var unexpected = actualNames
-            .Except(ExpectedAScripts.Keys, StringComparer.Ordinal)
-            .ToArray();
-
-        if (unexpected.Length > 0)
-        {
-            throw new InvalidOperationException(
-                $"{ASqlDirectoryEnvironmentVariable} 包含未预期的 SQL 脚本：{string.Join(", ", unexpected)}");
+                $"生产迁移目录缺少 A 组迁移脚本：{string.Join(", ", missing)}");
         }
 
         var validated = new Dictionary<string, byte[]>(StringComparer.Ordinal);
 
         foreach (var (name, expectedHash) in ExpectedAScripts)
         {
-            var contents = File.ReadAllBytes(Path.Combine(directory, name));
+            var contents = File.ReadAllBytes(productionFiles[name]);
             var actualHash = Convert.ToHexStringLower(SHA256.HashData(contents));
 
             if (!string.Equals(actualHash, expectedHash, StringComparison.Ordinal))
@@ -883,7 +1206,8 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         string connectionString,
         Guid teamId,
         Guid userId,
-        bool includeTrial)
+        bool includeTrial,
+        bool includeRequestRegistry = false)
     {
         // 同一实例先完成看板任务，再领取 Trial，另有一条独立的待领请求。
         var anchor = WholeSecondNow();
@@ -978,6 +1302,28 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             Param("@instanceId", instanceId),
             Param("@userId", userId));
 
+        if (includeRequestRegistry)
+        {
+            await ExecuteAsync(
+                connection,
+                """
+                INSERT INTO agent_dispatch_request (
+                    execution_request_id, team_id, source_kind, source_id, board_id, request_fingerprint, created_at)
+                VALUES
+                    (@trialRequestId, @teamId, 'Trial', @trialRequestId, NULL, @trialFingerprint, @trialClaimedAt),
+                    (@boardRequestId, @teamId, 'BoardCard', @boardCardId, @boardId, @boardFingerprint, @boardCreatedAt)
+                """,
+                Param("@trialRequestId", trialRequestId),
+                Param("@boardRequestId", boardRequestId),
+                Param("@teamId", teamId),
+                Param("@boardCardId", boardCardId),
+                Param("@boardId", boardId),
+                Param("@trialFingerprint", trialFingerprint),
+                Param("@boardFingerprint", boardFingerprint),
+                Param("@trialClaimedAt", trialClaimedAt),
+                Param("@boardCreatedAt", boardCreatedAt));
+        }
+
         await ExecuteAsync(
             connection,
             """
@@ -1016,6 +1362,31 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             Param("@boardLeaseId", boardLeaseId),
             Param("@boardClaimRequestId", boardClaimRequestId),
             Param("@startGrantedAt", startGrantedAt));
+
+        if (includeRequestRegistry)
+        {
+            await ExecuteAsync(
+                connection,
+                """
+                INSERT INTO agent_dispatch_board_assignment (
+                    execution_request_id, team_id, board_id, card_id, assignment_revision, dispatch_mode,
+                    target_assignee_user_id, target_agent_instance_id, dispatch_deadline_at,
+                    current_agent_run_id, closed_at, close_reason, created_at, updated_at)
+                VALUES (
+                    @boardRequestId, @teamId, @boardId, @boardCardId, 7, 'Instance',
+                    @userId, @instanceId, @deadline,
+                    NULL, @completedAt, 'Delivered', @boardCreatedAt, @completedAt)
+                """,
+                Param("@boardRequestId", boardRequestId),
+                Param("@teamId", teamId),
+                Param("@boardId", boardId),
+                Param("@boardCardId", boardCardId),
+                Param("@userId", userId),
+                Param("@instanceId", instanceId),
+                Param("@deadline", deadline),
+                Param("@completedAt", completedAt),
+                Param("@boardCreatedAt", boardCreatedAt));
+        }
 
         if (includeTrial)
         {
@@ -1627,11 +1998,161 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         return new DateTimeOffset(now.Ticks - now.Ticks % TimeSpan.TicksPerSecond, TimeSpan.Zero);
     }
 
+    private static async Task<Guid> SeedLegacyWp5DispatchedCardAsync(
+        string connectionString,
+        Guid teamId,
+        Guid userId,
+        Guid boardId)
+    {
+        var cardId = Guid.NewGuid();
+        var requestId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await ExecuteAsync(
+            connection,
+            """
+            INSERT INTO board_card (
+                id, team_id, board_id, card_number, title, status, assignee_user_id,
+                dispatch_managed, current_execution_request_id, assignment_revision,
+                dispatch_mode, target_assignee_user_id, dispatch_deadline_at,
+                created_by, last_modified_by
+            )
+            VALUES (
+                @cardId, @teamId, @boardId, 99, 'Legacy WP5 Dispatched Card', 'PendingDispatch', @userId,
+                TRUE, @requestId, 1,
+                'Member', @userId, NOW() + interval '1 hour',
+                @userId, @userId
+            )
+            """,
+            Param("@cardId", cardId),
+            Param("@teamId", teamId),
+            Param("@boardId", boardId),
+            Param("@userId", userId),
+            Param("@requestId", requestId));
+        return cardId;
+    }
+
+    private static async Task VerifyLegacyWp5DispatchedCardAsync(string connectionString, Guid cardId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var cmd = new NpgsqlCommand(
+            """
+            SELECT c.dispatch_managed, c.current_execution_request_id, c.assignment_revision,
+                   c.dispatch_mode, a.execution_request_id
+            FROM board_card c
+            JOIN agent_dispatch_board_assignment a ON a.execution_request_id = c.current_execution_request_id
+            WHERE c.id = @cardId
+            """,
+            connection);
+        cmd.Parameters.AddWithValue("@cardId", cardId);
+        await using var reader = await cmd.ExecuteReaderAsync();
+        (await reader.ReadAsync()).ShouldBeTrue("双向旧版本预置的 WP5 派工卡片在升级 0267 后应完整保留");
+        reader.GetBoolean(0).ShouldBeTrue();
+        reader.GetInt64(2).ShouldBe(1);
+        reader.GetString(3).ShouldBe("Member");
+        reader.GetGuid(4).ShouldBe(reader.GetGuid(1));
+    }
+
+    private static async Task<SchemaSnapshot> CaptureSchemaSnapshotAsync(string connectionString)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+
+        var columns = new List<string>();
+        await using (var cmd = new NpgsqlCommand("""
+            SELECT table_name, column_name, data_type, udt_name,
+                   COALESCE(character_maximum_length::text, ''), is_nullable,
+                   COALESCE(column_default, '')
+            FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = ANY(@tables)
+            ORDER BY table_name, column_name
+            """, connection))
+        {
+            cmd.Parameters.AddWithValue("@tables", SchemaComparisonTables);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+                columns.Add($"{reader.GetString(0)}.{reader.GetString(1)}|{reader.GetString(2)}|{reader.GetString(3)}|{reader.GetString(4)}|{reader.GetString(5)}|{reader.GetString(6)}");
+        }
+
+        var constraints = new List<string>();
+        await using (var cmd = new NpgsqlCommand("""
+            SELECT rel.relname, con.conname, con.contype::text, pg_get_constraintdef(con.oid)
+            FROM pg_constraint con
+            JOIN pg_class rel ON rel.oid = con.conrelid
+            JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+            WHERE ns.nspname = 'public' AND rel.relname = ANY(@tables)
+            ORDER BY rel.relname, con.conname
+            """, connection))
+        {
+            cmd.Parameters.AddWithValue("@tables", SchemaComparisonTables);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+                constraints.Add($"{reader.GetString(0)}.{reader.GetString(1)}|{reader.GetString(2)}|{reader.GetString(3)}");
+        }
+
+        var indexes = new List<string>();
+        await using (var cmd = new NpgsqlCommand("""
+            SELECT tablename, indexname, indexdef
+            FROM pg_indexes
+            WHERE schemaname = 'public' AND tablename = ANY(@tables)
+            ORDER BY tablename, indexname
+            """, connection))
+        {
+            cmd.Parameters.AddWithValue("@tables", SchemaComparisonTables);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+                indexes.Add($"{reader.GetString(0)}.{reader.GetString(1)}|{reader.GetString(2)}");
+        }
+
+        var triggers = new List<string>();
+        await using (var cmd = new NpgsqlCommand("""
+            SELECT rel.relname, trg.tgname, trg.tgenabled::text, pg_get_triggerdef(trg.oid)
+            FROM pg_trigger trg
+            JOIN pg_class rel ON rel.oid = trg.tgrelid
+            JOIN pg_namespace ns ON ns.oid = rel.relnamespace
+            WHERE ns.nspname = 'public' AND NOT trg.tgisinternal AND rel.relname = ANY(@tables)
+            ORDER BY rel.relname, trg.tgname
+            """, connection))
+        {
+            cmd.Parameters.AddWithValue("@tables", SchemaComparisonTables);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+                triggers.Add($"{reader.GetString(0)}.{reader.GetString(1)}|{reader.GetString(2)}|{reader.GetString(3)}");
+        }
+
+        var functions = new List<string>();
+        await using (var cmd = new NpgsqlCommand("""
+            SELECT p.proname, pg_get_functiondef(p.oid)
+            FROM pg_proc p
+            JOIN pg_namespace ns ON ns.oid = p.pronamespace
+            WHERE ns.nspname = 'public' AND p.proname = ANY(@funcs)
+            ORDER BY p.proname
+            """, connection))
+        {
+            cmd.Parameters.AddWithValue("@funcs", SchemaComparisonFunctions);
+            await using var reader = await cmd.ExecuteReaderAsync();
+            while (await reader.ReadAsync())
+                functions.Add($"{reader.GetString(0)}|{reader.GetString(1)}");
+        }
+
+        functions.Count.ShouldBe(SchemaComparisonFunctions.Length, "关键数据库函数必须全部存在");
+        return new SchemaSnapshot(columns, constraints, indexes, triggers, functions);
+    }
+
+    private sealed record SchemaSnapshot(
+        IReadOnlyList<string> Columns,
+        IReadOnlyList<string> Constraints,
+        IReadOnlyList<string> Indexes,
+        IReadOnlyList<string> Triggers,
+        IReadOnlyList<string> Functions);
+
     private enum ScriptOrigin
     {
         Common,
         Board,
         Dispatch,
+        Integration,
     }
 
     private sealed record ScriptFile(string Name, byte[] Contents, ScriptOrigin Origin);

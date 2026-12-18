@@ -4,6 +4,7 @@ export type BoardCardStatus = "PendingDispatch" | "InProgress" | "PendingReview"
 export type BoardCompletionPolicy = "OnDelivery" | "ExternalConfirm";
 export type BoardLeaseStatus = "Active" | "Delivered" | "Released" | "Revoked" | "Expired";
 export type BoardEventActorType = "User" | "Agent" | "Workflow" | "System";
+export type BoardDispatchTargetMode = "Member" | "Instance" | "Builtin";
 
 export interface BoardGroupSummary {
   id: string;
@@ -78,6 +79,14 @@ export interface BoardCardDto {
   assigneeUserName: string | null;
   activeLeaseId: string | null;
   activeLease: BoardCardLeaseDto | null;
+  dispatchManaged?: boolean;
+  currentExecutionRequestId?: string | null;
+  assignmentRevision?: number;
+  dispatchMode?: string | null;
+  targetAgentInstanceId?: string | null;
+  targetAgentInstanceName?: string | null;
+  dispatchDeadlineAt?: string | null;
+  currentAgentRunId?: string | null;
   lastAgentName?: string | null;
   latestEventSequence?: number;
   deliveredAt: string | null;
@@ -160,6 +169,46 @@ export interface CreateBoardCardInput {
   assigneeUserId?: string | null;
 }
 
+export interface DispatchBoardCardInput {
+  targetMode: BoardDispatchTargetMode;
+  targetUserId?: string | null;
+  targetAgentInstanceId?: string | null;
+  executionRequestId?: string | null;
+  dispatchDeadlineAt?: string | null;
+  dispatchTimeoutSeconds?: number | null;
+  commitSha?: string | null;
+  acceptanceCriteria?: string | null;
+  harness?: string | null;
+  model?: string | null;
+}
+
+export interface DispatchBoardCardResult {
+  card: BoardCardDto;
+  executionRequestId: string;
+  assignmentRevision: number;
+  dispatchMode: string;
+  targetAssigneeUserId: string | null;
+  targetAgentInstanceId: string | null;
+  dispatchDeadlineAt: string;
+  commitSha: string | null;
+  acceptanceCriteria: string | null;
+  agentRunId: string | null;
+}
+
+export interface CloseBoardCardDispatchInput {
+  executionRequestId?: string | null;
+  reason: string;
+  returnToPending?: boolean;
+}
+
+export interface CloseBoardCardDispatchResult {
+  card: BoardCardDto;
+  executionRequestId: string;
+  assignmentRevision: number;
+  closedAt: string;
+  closeReason: string;
+}
+
 export const boardsApi = {
   listGroups: () => fetchJson<BoardGroupSummary[]>("/api/board-groups"),
 
@@ -224,7 +273,19 @@ export const boardsApi = {
     }),
 
   getCardDetail: (cardId: string) =>
-    fetchJson<BoardCardDetailDto>(`/api/board-cards/${cardId}`),
+    fetchJson<BoardCardDetailDto>(`/api/board-cards/${encodeURIComponent(cardId)}`),
+
+  dispatchCard: (cardId: string, input: DispatchBoardCardInput) =>
+    fetchJson<DispatchBoardCardResult>(`/api/board-cards/${encodeURIComponent(cardId)}/dispatch`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  closeCardDispatch: (cardId: string, input: CloseBoardCardDispatchInput) =>
+    fetchJson<CloseBoardCardDispatchResult>(`/api/board-cards/${encodeURIComponent(cardId)}/dispatch/close`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
 };
 
 function buildCardListQuery(opts?: ListBoardCardsOptions): string {
