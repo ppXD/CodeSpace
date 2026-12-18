@@ -1,8 +1,11 @@
 using System.Text.Json;
 using CodeSpace.Core.Authorization;
+using CodeSpace.Core.Handlers.CommandHandlers.Boards;
 using CodeSpace.Core.Middlewares.Transactional;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Services.Boards;
+using CodeSpace.Core.Services.Identity;
+using CodeSpace.Messages.Commands.Boards;
 using CodeSpace.Messages.Dtos.Boards;
 using CodeSpace.Messages.Enums;
 using CodeSpace.Messages.Failures;
@@ -38,6 +41,23 @@ public class BoardProgressAndStreamTests
         public Task NotifyCardChangedAsync(BoardCardDto card, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task NotifyCardArchivedAsync(BoardCardDto card, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task NotifyBoardsDeletedAsync(Guid teamId, IReadOnlyList<Guid> boardIds, string reason, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    private sealed class FakeCurrentTeam(Guid id) : ICurrentTeam
+    {
+        public Guid? Id => id;
+        public bool IsSet => true;
+    }
+
+    private sealed class FakeCurrentUser(Guid id, string name) : ICurrentUser
+    {
+        public Guid? Id => id;
+        public string Name => name;
+        public IReadOnlyList<string> Roles => Array.Empty<string>();
+        public IReadOnlyList<string> Permissions => Array.Empty<string>();
+        public bool HasRole(string role) => false;
+        public bool HasPermission(string permission) => false;
+        public bool PasswordMustChange => false;
     }
 
     private sealed class NoopPostCommit : IPostCommitActions
@@ -404,5 +424,86 @@ public class BoardProgressAndStreamTests
         }
 
         (await streamer.OpenTailAsync(teamId, cardId, 0, CancellationToken.None)).ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task CreateBoardCardCommandHandler_creates_single_card_with_multiple_labels_and_validates_description_length()
+    {
+        var dbName = $"board-create-card-{Guid.NewGuid()}";
+        await using var provider = CreateProvider(dbName, new FakeTeamStandingCheck());
+
+        var teamId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+
+        using var scope = provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
+        var boardService = new BoardService(db, new NoopNotifier(), new NoopPostCommit(), NullLogger<BoardService>.Instance);
+
+        var group = await boardService.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "Eng" }, userId, CancellationToken.None);
+        var board = await boardService.CreateBoardAsync(teamId, new CreateBoardInput
+        {
+            GroupId = group.Id,
+            Name = "Backlog",
+            DefaultCompletionPolicy = BoardCompletionPolicy.ExternalConfirm,
+        }, userId, CancellationToken.None);
+
+        var handler = new CreateBoardCardCommandHandler(
+            boardService,
+            new FakeCurrentTeam(teamId),
+            new FakeCurrentUser(userId, "Alice"));
+
+        // Multiple labels must produce ONE card (SplitMode = "single"), not split into N cards.
+        var created = await handler.Handle(new CreateBoardCardCommand
+        {
+            BoardId = board.Id,
+            Title = "  Manual task  ",
+            DescriptionMd = "## Scope\n- item 1",
+            Labels = ["Frontend", "backend", "frontend"],
+            CompletionPolicyOverride = BoardCompletionPolicy.OnDelivery,
+        }, CancellationToken.None);
+
+        created.Title.ShouldBe("Manual task");
+        created.DescriptionMd.ShouldBe("## Scope\n- item 1");
+        created.Status.ShouldBe(BoardCardStatus.PendingDispatch);
+        created.CompletionPolicy.ShouldBe(BoardCompletionPolicy.OnDelivery);
+        created.Labels.ShouldBe(["backend", "frontend"]);
+        created.SplitBatchId.ShouldBeNull();
+        created.LatestEventSequence.ShouldBeGreaterThan(0);
+
+        var allCards = await boardService.ListCardsAsync(teamId, new ListBoardCardsFilter { BoardId = board.Id }, CancellationToken.None);
+        allCards.Count.ShouldBe(1);
+
+        var detail = await boardService.GetCardDetailAsync(teamId, created.Id, CancellationToken.None);
+        detail.ShouldNotBeNull();
+        detail!.Timeline.Count.ShouldBe(1);
+        detail.Timeline[0].EventType.ShouldBe("Created");
+        detail.Timeline[0].ActorType.ShouldBe(BoardEventActorType.User);
+        detail.Timeline[0].ActorId.ShouldBe(userId);
+        detail.Timeline[0].ActorNameSnapshot.ShouldBe("Alice");
+
+        // Oversized descriptions are rejected before touching persistence.
+        var tooLong = await Should.ThrowAsync<BoardException>(() => handler.Handle(new CreateBoardCardCommand
+        {
+            BoardId = board.Id,
+            Title = "Too big",
+            DescriptionMd = new string('x', BoardInputRules.CardDescriptionMaxLength + 1),
+        }, CancellationToken.None));
+        tooLong.Kind.ShouldBe(FailureKind.Invalid);
+
+        // UpdateCardAsync also rejects oversized descriptions before mutating persisted state.
+        var tooLongUpdate = await Should.ThrowAsync<BoardException>(() => boardService.UpdateCardAsync(
+            teamId,
+            created.Id,
+            new UpdateBoardCardInput
+            {
+                Title = "Should not persist",
+                DescriptionMd = new string('y', BoardInputRules.CardDescriptionMaxLength + 1),
+            },
+            BoardActor.User(userId, "Alice"),
+            CancellationToken.None));
+        tooLongUpdate.Kind.ShouldBe(FailureKind.Invalid);
+        var unchanged = await boardService.GetCardAsync(teamId, created.Id, CancellationToken.None);
+        unchanged!.Title.ShouldBe("Manual task");
+        unchanged.DescriptionMd.ShouldBe("## Scope\n- item 1");
     }
 }

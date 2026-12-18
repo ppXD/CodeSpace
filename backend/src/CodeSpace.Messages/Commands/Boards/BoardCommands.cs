@@ -145,6 +145,20 @@ public sealed record ReorderBoardsCommand : ICommand<IReadOnlyList<BoardSummary>
     public IReadOnlyList<Guid>? ExpectedBoardIds { get; init; }
 }
 
+// ── Cards ──────────────────────────────────────────────────────────────────────
+
+public sealed record CreateBoardCardCommand : ICommand<BoardCardDto>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid BoardId { get; init; }
+    public required string Title { get; init; }
+    public string? DescriptionMd { get; init; }
+    public IReadOnlyList<string>? Labels { get; init; }
+    public BoardCompletionPolicy? CompletionPolicyOverride { get; init; }
+    public Guid? RepositoryId { get; init; }
+    public Guid? AssigneeUserId { get; init; }
+}
+
 // ── Dispatch / Leases (Local Plugin) ───────────────────────────────────────────
 
 public sealed record ClaimBoardCardLeaseCommand : ICommand<ClaimBoardCardLeaseResult?>, IRequireTeamPermission

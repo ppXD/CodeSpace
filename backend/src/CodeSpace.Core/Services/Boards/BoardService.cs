@@ -1116,6 +1116,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
     public async Task<CreateBoardCardResult> CreateCardAsync(Guid teamId, CreateBoardCardInput input, BoardActor actor, CancellationToken cancellationToken)
     {
         var title = ValidateTitle(input.Title);
+        ValidateDescription(input.DescriptionMd);
 
         var rawSplitMode = string.IsNullOrWhiteSpace(input.SplitMode) ? "by_label" : input.SplitMode.Trim();
         var isSingleMode = string.Equals(rawSplitMode, "single", StringComparison.OrdinalIgnoreCase);
@@ -1368,6 +1369,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
         // Validate and compute every input BEFORE mutating any tracked entity so a validation failure
         // (e.g. invalid prUrl after a valid title) never leaves dirty board changes in a shared DbContext.
         var validatedTitle = input.Title != null ? ValidateTitle(input.Title) : null;
+        ValidateDescription(input.DescriptionMd);
         var validatedLabelsJson = input.Labels != null ? BoardCardStateMachine.SerializeLabels(ValidateLabels(input.Labels)) : null;
         var validatedPrUrl = input.PrUrl != null ? BoardInputRules.OptionalHttpUrl(input.PrUrl, "prUrl") : null;
 
@@ -2016,6 +2018,12 @@ public sealed class BoardService : IBoardService, IScopedDependency
         if (trimmed.Length == 0) throw BoardException.Invalid("Card title is required.");
         if (trimmed.Length > 256) throw BoardException.Invalid("Card title cannot exceed 256 characters.");
         return trimmed;
+    }
+
+    private static void ValidateDescription(string? descriptionMd)
+    {
+        if (descriptionMd != null && descriptionMd.Length > BoardInputRules.CardDescriptionMaxLength)
+            throw BoardException.Invalid($"Card description cannot exceed {BoardInputRules.CardDescriptionMaxLength} characters.");
     }
 
     private static int ValidateLeaseTtl(int ttlSeconds)

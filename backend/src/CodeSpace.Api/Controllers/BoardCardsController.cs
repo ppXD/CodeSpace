@@ -10,9 +10,10 @@ using Microsoft.Extensions.Logging;
 namespace CodeSpace.Api.Controllers;
 
 /// <summary>
-/// Read-only card detail and live SSE timeline endpoints for the Web AI Board.
-/// Card creation, updates, comments, archive/restore and status transitions are governed
-/// strictly by workflow nodes (<c>board.*</c>) and the local-agent lease API (<c>/api/board-dispatch/*</c>).
+/// Card detail and live SSE timeline endpoints for the Web AI Board.
+/// Manual card creation is served by <c>POST /api/boards/{boardId}/cards</c>; card updates,
+/// comments, archive/restore and status transitions are governed by workflow nodes (<c>board.*</c>)
+/// and dispatch endpoints.
 /// </summary>
 [ApiController]
 [Route("api/board-cards")]

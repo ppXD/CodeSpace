@@ -255,6 +255,40 @@ describe("CardDetailDrawer", () => {
     fireEvent.click(jumpBtn);
     expect(screen.queryByRole("button", { name: /New updates/ })).not.toBeInTheDocument();
   });
+
+  it("formats WP5 dispatch lifecycle events and triggers detail refetch when streamed over SSE", () => {
+    mockStreamLive = true;
+    detailState.data = {
+      card: makeCard({ status: "PendingDispatch", latestEventSequence: 1 }),
+      timeline: [
+        makeEvent({ id: "e-disp-1", sequence: 1, eventType: "Dispatched", actorType: "User", actorNameSnapshot: "Alice" }),
+      ],
+    };
+
+    render(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+    expect(screen.getByText(/· dispatched the card$/)).toBeInTheDocument();
+
+    act(() => {
+      capturedStreamOnEvent?.(makeEvent({
+        id: "e-disp-2",
+        sequence: 2,
+        eventType: "DispatchExpired",
+        actorType: "System",
+        actorNameSnapshot: "System",
+      }));
+      capturedStreamOnEvent?.(makeEvent({
+        id: "e-disp-3",
+        sequence: 3,
+        eventType: "DispatchClosed",
+        actorType: "User",
+        actorNameSnapshot: "Alice",
+      }));
+    });
+
+    expect(screen.getByText(/· dispatch expired — returned to queue$/)).toBeInTheDocument();
+    expect(screen.getByText(/· closed dispatch$/)).toBeInTheDocument();
+    expect(detailRefetch).toHaveBeenCalledTimes(2);
+  });
 });
 
 function makeEvent(overrides: Partial<BoardCardEventDto> = {}): BoardCardEventDto {

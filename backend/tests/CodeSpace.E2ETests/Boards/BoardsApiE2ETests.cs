@@ -1,10 +1,13 @@
 using System.Net;
 using System.Text.Json;
 using CodeSpace.Api.Http;
+using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Boards;
 using CodeSpace.Core.Services.Identity;
 using CodeSpace.Core.Settings.CorsPolicy;
 using CodeSpace.E2ETests.Infrastructure;
+using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Enums;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
@@ -690,6 +693,139 @@ public sealed class BoardsApiE2ETests : IClassFixture<TaskLaunchApiFactory>
         resumeCts.Cancel();
     }
 
+    [Fact]
+    public async Task Board_manual_card_creation_enforces_rbac_team_isolation_single_mode_and_validation()
+    {
+        var memberA = await _tenants.AccountAsync();
+        var viewerA = await _tenants.AccountAsync();
+        var outsider = await _tenants.AccountAsync();
+        var teamA = await _tenants.TeamAsync((memberA, TeamRole.Member), (viewerA, TeamRole.Viewer));
+        var teamB = await _tenants.TeamAsync((outsider, TeamRole.Owner));
+
+        var groupRes = await _tenants.SendAsync(HttpMethod.Post, "/api/board-groups", memberA, teamA, new { name = "Manual Cards Group" });
+        groupRes.StatusCode.ShouldBe(HttpStatusCode.Created);
+        var groupId = ReadGuid(await groupRes.Content.ReadAsStringAsync(), "id");
+
+        var boardRes = await _tenants.SendAsync(HttpMethod.Post, $"/api/board-groups/{groupId}/boards", memberA, teamA, new
+        {
+            name = "Manual Backlog",
+            defaultCompletionPolicy = "ExternalConfirm",
+        });
+        boardRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        var boardId = ReadGuid(await boardRes.Content.ReadAsStringAsync(), "id");
+
+        // 1. Viewer lacks BoardsWrite -> 403 Forbidden.
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", viewerA, teamA, new
+        {
+            title = "Viewer attempt",
+        })).StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+
+        // 2. Non-member -> 403; foreign team -> 404 NotFound.
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", outsider, teamA, new
+        {
+            title = "Outsider attempt",
+        })).StatusCode.ShouldBe(HttpStatusCode.Forbidden);
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", outsider, teamB, new
+        {
+            title = "Foreign team attempt",
+        })).StatusCode.ShouldBe(HttpStatusCode.NotFound);
+
+        // 3. Member with BoardsWrite creates a single card with multiple labels, description, override policy,
+        //    same-team repository, assignee, and a spoofed body boardId (must be ignored in favor of route boardId) -> 201 Created.
+        var (repoAId, repoAFullPath) = await SeedRepositoryAsync(teamA, "board-web");
+        var (repoBId, _) = await SeedRepositoryAsync(teamB, "foreign-secret");
+
+        var createRes = await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            boardId = Guid.NewGuid(),
+            title = "Implement manual card modal",
+            descriptionMd = "## Details\nManually created from board UI",
+            labels = new[] { "Frontend", "backend", "frontend" },
+            completionPolicyOverride = "OnDelivery",
+            repositoryId = repoAId,
+            assigneeUserId = memberA,
+        });
+        createRes.StatusCode.ShouldBe(HttpStatusCode.Created, await TenantHarness.DescribeAsync(createRes));
+
+        Guid cardId;
+        using (var doc = JsonDocument.Parse(await createRes.Content.ReadAsStringAsync()))
+        {
+            var root = doc.RootElement;
+            cardId = root.GetProperty("id").GetGuid();
+            root.GetProperty("boardId").GetGuid().ShouldBe(boardId);
+            root.GetProperty("cardNumber").GetInt32().ShouldBe(1);
+            root.GetProperty("title").GetString().ShouldBe("Implement manual card modal");
+            root.GetProperty("status").GetString().ShouldBe("PendingDispatch");
+            root.GetProperty("completionPolicy").GetString().ShouldBe("OnDelivery");
+            root.GetProperty("repositoryId").GetGuid().ShouldBe(repoAId);
+            root.GetProperty("repositoryFullPath").GetString().ShouldBe(repoAFullPath);
+            root.GetProperty("assigneeUserId").GetGuid().ShouldBe(memberA);
+            root.GetProperty("splitBatchId").ValueKind.ShouldBe(JsonValueKind.Null);
+            root.GetProperty("labels").EnumerateArray().Select(x => x.GetString()).ToArray().ShouldBe(["backend", "frontend"]);
+        }
+        createRes.Headers.Location?.ToString().ShouldBe($"/api/board-cards/{cardId}");
+
+        // Confirm only ONE card exists on the board (never split across multiple labels) and timeline records User actor.
+        var listRes = await _tenants.SendAsync(HttpMethod.Get, $"/api/boards/{boardId}/cards", viewerA, teamA);
+        listRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using (var listDoc = JsonDocument.Parse(await listRes.Content.ReadAsStringAsync()))
+            listDoc.RootElement.GetArrayLength().ShouldBe(1);
+
+        var detailRes = await _tenants.SendAsync(HttpMethod.Get, $"/api/board-cards/{cardId}", viewerA, teamA);
+        detailRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using (var detailDoc = JsonDocument.Parse(await detailRes.Content.ReadAsStringAsync()))
+        {
+            var ev = detailDoc.RootElement.GetProperty("timeline")[0];
+            ev.GetProperty("eventType").GetString().ShouldBe("Created");
+            ev.GetProperty("actorType").GetString().ShouldBe("User");
+            ev.GetProperty("actorId").GetGuid().ShouldBe(memberA);
+        }
+
+        // 4. Validation: blank title, oversized description, >32 labels, foreign assignee, real foreign repository, missing repository -> 400 BadRequest.
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "   ",
+        })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "Huge body",
+            descriptionMd = new string('a', BoardInputRules.CardDescriptionMaxLength + 1),
+        })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "Too many labels",
+            labels = Enumerable.Range(1, BoardInputRules.MaxLabelsPerCard + 1).Select(i => $"lbl-{i}").ToArray(),
+        })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "Foreign assignee",
+            assigneeUserId = outsider,
+        })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "Real foreign repo",
+            repositoryId = repoBId,
+        })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "Missing repo",
+            repositoryId = Guid.NewGuid(),
+        })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        // 5. Soft-deleted board rejects card creation with 404.
+        (await _tenants.SendAsync(HttpMethod.Delete, $"/api/boards/{boardId}", memberA, teamA))
+            .StatusCode.ShouldBe(HttpStatusCode.NoContent);
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "After delete",
+        })).StatusCode.ShouldBe(HttpStatusCode.NotFound);
+    }
+
     private async Task<Guid> SeedCardAsync(Guid teamId, Guid boardId, string title, string[] labels, Guid? assigneeUserId)
     {
         using var scope = _factory.Services.CreateScope();
@@ -703,6 +839,44 @@ public sealed class BoardsApiE2ETests : IClassFixture<TaskLaunchApiFactory>
             AssigneeUserId = assigneeUserId,
         }, BoardActor.Workflow(), CancellationToken.None);
         return created.Card.Id;
+    }
+
+    private async Task<(Guid Id, string FullPath)> SeedRepositoryAsync(Guid teamId, string name)
+    {
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
+
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var instanceId = Guid.NewGuid();
+        var repoId = Guid.NewGuid();
+        var fullPath = $"acme/{name}-{suffix}";
+
+        db.ProviderInstance.Add(new ProviderInstance
+        {
+            Id = instanceId,
+            TeamId = teamId,
+            Provider = ProviderKind.GitHub,
+            DisplayName = "GH",
+            BaseUrl = $"https://gh-{suffix}.local",
+            CreatedBy = SystemUsers.SeederId,
+            LastModifiedBy = SystemUsers.SeederId,
+        });
+        db.Repository.Add(new Repository
+        {
+            Id = repoId,
+            TeamId = teamId,
+            ProviderInstanceId = instanceId,
+            ExternalId = $"ext-{suffix}",
+            NamespacePath = "acme",
+            Name = name,
+            FullPath = fullPath,
+            WebUrl = $"https://gh.local/{fullPath}",
+            CreatedBy = SystemUsers.SeederId,
+            LastModifiedBy = SystemUsers.SeederId,
+        });
+
+        await db.SaveChangesAsync();
+        return (repoId, fullPath);
     }
 
     private static Guid ReadGuid(string json, string propertyName)

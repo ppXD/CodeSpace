@@ -18,6 +18,9 @@ const CARD_MUTATION_EVENTS = new Set([
   "LeaseReleased",
   "LeaseRevoked",
   "LeaseExpired",
+  "Dispatched",
+  "DispatchClosed",
+  "DispatchExpired",
   "StatusChanged",
   "Completed",
   "Updated",
@@ -435,6 +438,9 @@ function formatEventType(type: string): string {
     case "LeaseReleased": return "released the lease";
     case "LeaseRevoked": return "revoked the active lease";
     case "LeaseExpired": return "lease expired — returned to queue";
+    case "Dispatched": return "dispatched the card";
+    case "DispatchClosed": return "closed dispatch";
+    case "DispatchExpired": return "dispatch expired — returned to queue";
     case "Delivered": return "reported delivered";
     case "StatusChanged": return "changed status";
     case "Completed": return "marked as done";

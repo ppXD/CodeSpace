@@ -150,6 +150,15 @@ export interface UpdateBoardInput {
   sortOrder?: number;
 }
 
+export interface CreateBoardCardInput {
+  title: string;
+  descriptionMd?: string | null;
+  labels?: string[];
+  completionPolicyOverride?: BoardCompletionPolicy | null;
+  repositoryId?: string | null;
+  assigneeUserId?: string | null;
+}
+
 export const boardsApi = {
   listGroups: () => fetchJson<BoardGroupSummary[]>("/api/board-groups"),
 
@@ -206,6 +215,12 @@ export const boardsApi = {
     const qs = buildCardListQuery(opts);
     return fetchJson<BoardCardPage>(`/api/boards/${boardId}/cards/page${qs ? `?${qs}` : ""}`);
   },
+
+  createCard: (boardId: string, input: CreateBoardCardInput) =>
+    fetchJson<BoardCardDto>(`/api/boards/${boardId}/cards`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
 
   getCardDetail: (cardId: string) =>
     fetchJson<BoardCardDetailDto>(`/api/board-cards/${cardId}`),

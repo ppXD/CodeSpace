@@ -5,7 +5,7 @@ import { Ic } from "@/_imported/ai-code-space/icons";
 import type { BoardCardDto, BoardCardStatus, BoardGroupSummary, BoardSummary } from "@/api/boards";
 import { ApiError } from "@/api/request";
 import { BoardColumns } from "@/components/boards/BoardColumns";
-import { BoardGroupModal, BoardModal } from "@/components/boards/BoardModals";
+import { BoardGroupModal, BoardModal, CreateBoardCardModal } from "@/components/boards/BoardModals";
 import { CardDetailDrawer } from "@/components/boards/CardDetailDrawer";
 import { FilterSelect } from "@/components/workflows/FilterSelect";
 import { useBoardCardActivity } from "@/hooks/use-board-unread";
@@ -128,6 +128,7 @@ export function BoardGroupPage() {
   const [editingGroupTarget, setEditingGroupTarget] = useState<BoardGroupSummary | null>(null);
   const [createBoardOpen, setCreateBoardOpen] = useState(false);
   const [editingBoardTarget, setEditingBoardTarget] = useState<BoardSummary | null>(null);
+  const [createCardBoardTarget, setCreateCardBoardTarget] = useState<BoardSummary | null>(null);
 
   const [reorderError, setReorderError] = useState<{ message: string; boardIds: string[]; retryable: boolean } | null>(null);
 
@@ -141,6 +142,7 @@ export function BoardGroupPage() {
     setEditingGroupTarget(null);
     setCreateBoardOpen(false);
     setCreateGroupOpen(false);
+    setCreateCardBoardTarget(null);
   }
 
   const groupErrorScope = `${teamSlug}|${groupSlug}`;
@@ -216,6 +218,7 @@ export function BoardGroupPage() {
     { canSeedBaseline: Boolean(cardsQuery.data && !cardsQuery.isLoading && !cardsQuery.isPlaceholderData && !hasServerFilters) },
   );
   const editingBoardDeleted = Boolean(editingBoardTarget && !boards.some((b) => b.id === editingBoardTarget.id));
+  const createCardBoardDeleted = Boolean(createCardBoardTarget && !boards.some((b) => b.id === createCardBoardTarget.id));
   const editingGroupDeleted = Boolean(editingGroupTarget && (!group || group.id !== editingGroupTarget.id));
 
   const setSearch = (
@@ -551,6 +554,16 @@ export function BoardGroupPage() {
                 <span className="brd-policy-dot" data-policy={activeBoard.defaultCompletionPolicy} aria-hidden="true" />
                 <span>{activeBoard.defaultCompletionPolicy === "OnDelivery" ? "Complete on delivery" : "External confirm"}</span>
               </button>
+              {canWrite && (
+                <button
+                  type="button"
+                  className="btn btn-primary brd-new-card-btn"
+                  onClick={() => setCreateCardBoardTarget(activeBoard)}
+                >
+                  <Ic.Plus size={13} />
+                  <span>New card</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -670,6 +683,21 @@ export function BoardGroupPage() {
           targetDeleted={editingBoardDeleted}
           onClose={() => setEditingBoardTarget(null)}
           onDeleted={() => setSearch({ board: undefined, card: undefined })}
+        />
+      )}
+
+      {createCardBoardTarget && (
+        <CreateBoardCardModal
+          key={createCardBoardTarget.id}
+          board={boards.find((b) => b.id === createCardBoardTarget.id) ?? createCardBoardTarget}
+          suggestedLabels={seenLabels}
+          targetDeleted={createCardBoardDeleted}
+          onClose={() => setCreateCardBoardTarget(null)}
+          onCreated={(created) => {
+            if ((created.latestEventSequence ?? 0) > 0) {
+              markCardSeen(created.id, created.latestEventSequence!);
+            }
+          }}
         />
       )}
     </section>
