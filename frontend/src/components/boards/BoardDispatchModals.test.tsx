@@ -669,6 +669,82 @@ describe("DispatchCardModal", () => {
     expect(await screen.findByText(/previous target instance is no longer active/i)).toBeInTheDocument();
     expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("does not trust stale cached getInstance data when reopening under the same QueryClient returns 404 or transient 503", async () => {
+    const revokedPage = (pageNum: number, nextCursor: string | null): AgentInstancePage<AgentInstanceDto> => ({
+      items: [
+        makeInstance({
+          id: `inst-revoked-${pageNum}`,
+          displayName: `Revoked ${pageNum}`,
+          lifecycleStatus: "Revoked",
+          acceptanceStatus: "Revoked",
+        }),
+      ],
+      nextCursor,
+    });
+    const page6Instance = makeInstance({
+      id: "inst-page-6",
+      displayName: "Page Six Runner",
+      connectionStatus: "Online",
+      acceptanceStatus: "Auto",
+    });
+
+    const mockFiveRevokedPages = () => {
+      listInstancesMock
+        .mockResolvedValueOnce(revokedPage(1, "page-2"))
+        .mockResolvedValueOnce(revokedPage(2, "page-3"))
+        .mockResolvedValueOnce(revokedPage(3, "page-4"))
+        .mockResolvedValueOnce(revokedPage(4, "page-5"))
+        .mockResolvedValueOnce(revokedPage(5, "page-6"));
+    };
+
+    // Use a shared QueryClient with non-zero gcTime (matching production) so cached data persists across modal unmount/reopen.
+    const sharedQc = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, gcTime: 5 * 60_000 },
+      },
+    });
+
+    // 1. First open: getInstance succeeds -> active target shown and Dispatch enabled.
+    listInstancesMock.mockReset();
+    getInstanceMock.mockReset();
+    mockFiveRevokedPages();
+    getInstanceMock.mockResolvedValueOnce(page6Instance);
+
+    const card = makeCard({ dispatchMode: "Instance", targetAgentInstanceId: "inst-page-6" });
+    const first = renderWithQuery(<DispatchCardModal card={card} onClose={vi.fn()} />, sharedQc);
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Target agent instance" })).toHaveTextContent("Page Six Runner");
+    });
+    expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(false);
+    first.unmount();
+
+    // 2. Reopen with the SAME QueryClient: getInstance now rejects with 404 -> MUST NOT reuse cached active data;
+    //    must display the stale target warning and disable Dispatch.
+    mockFiveRevokedPages();
+    getInstanceMock.mockRejectedValueOnce(new ApiError(404, "not_found", "Instance not found"));
+
+    const second = renderWithQuery(<DispatchCardModal card={card} onClose={vi.fn()} />, sharedQc);
+
+    expect(await screen.findByText(/previous target instance is no longer active/i)).toBeInTheDocument();
+    expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Target agent instance" })).not.toHaveTextContent("Page Six Runner");
+    second.unmount();
+
+    // 3. Reopen again with the SAME QueryClient: getInstance rejects with transient 503 -> MUST show retryable error
+    //    and keep Dispatch disabled (never falling back to the cached active instance from open #1).
+    mockFiveRevokedPages();
+    getInstanceMock.mockRejectedValueOnce(new ApiError(503, "unavailable", "Service temporarily unavailable"));
+
+    const third = renderWithQuery(<DispatchCardModal card={card} onClose={vi.fn()} />, sharedQc);
+
+    expect(await screen.findByText("Service temporarily unavailable")).toBeInTheDocument();
+    expect(screen.queryByText(/previous target instance is no longer active/i)).toBeNull();
+    expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    third.unmount();
+  });
 });
 
 describe("CloseCardDispatchModal", () => {

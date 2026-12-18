@@ -192,14 +192,16 @@ export function DispatchCardModal({
     queryKey: ["agent-instance", card.teamId, "dispatch-target", targetAgentInstanceId],
     queryFn: ({ signal }) => agentInstancesApi.getInstance(targetAgentInstanceId, signal),
     enabled: needsPrefilledInstanceLookup,
-    staleTime: 15_000,
+    staleTime: 0,
     refetchOnMount: "always",
+    refetchOnWindowFocus: false,
     retry: false,
   });
 
   const verifiedPrefilledInstance =
     needsPrefilledInstanceLookup
-    && prefilledInstanceQuery.data
+    && prefilledInstanceQuery.isSuccess
+    && !prefilledInstanceQuery.isFetching
     && prefilledInstanceQuery.data.lifecycleStatus !== "Revoked"
       ? prefilledInstanceQuery.data
       : null;
@@ -241,12 +243,18 @@ export function DispatchCardModal({
   );
   const prefilledInstanceConfirmedStale = Boolean(
     needsPrefilledInstanceLookup
-    && (prefilledInstanceQuery.data?.lifecycleStatus === "Revoked"
-      || (prefilledInstanceQuery.error instanceof ApiError && prefilledInstanceQuery.error.status === 404)),
+    && !prefilledInstanceQuery.isFetching
+    && ((prefilledInstanceQuery.isSuccess && prefilledInstanceQuery.data.lifecycleStatus === "Revoked")
+      || (prefilledInstanceQuery.isError
+        && prefilledInstanceQuery.error instanceof ApiError
+        && prefilledInstanceQuery.error.status === 404)),
   );
-  const verifyingPrefilledInstance = Boolean(needsPrefilledInstanceLookup && prefilledInstanceQuery.isLoading);
+  const verifyingPrefilledInstance = Boolean(needsPrefilledInstanceLookup && prefilledInstanceQuery.isFetching);
   const prefilledLookupTransientError = Boolean(
-    needsPrefilledInstanceLookup && prefilledInstanceQuery.isError && !prefilledInstanceConfirmedStale,
+    needsPrefilledInstanceLookup
+    && !prefilledInstanceQuery.isFetching
+    && prefilledInstanceQuery.isError
+    && !prefilledInstanceConfirmedStale,
   );
 
   const staleMemberTarget = Boolean(
