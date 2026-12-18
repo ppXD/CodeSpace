@@ -68,7 +68,7 @@ public interface IBoardCardDispatchService
 public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScopedDependency
 {
     private const int MinDispatchTimeoutSeconds = 1;
-    private const int MaxDispatchTimeoutSeconds = 86_400;
+    public const int MaxDispatchTimeoutSeconds = 604_800;
 
     private readonly CodeSpaceDbContext _db;
     private readonly IBoardService _boardService;

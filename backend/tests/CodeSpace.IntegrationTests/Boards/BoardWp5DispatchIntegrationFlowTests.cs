@@ -639,6 +639,189 @@ public sealed class BoardWp5DispatchIntegrationFlowTests : IClassFixture<PerClas
         }
     }
 
+    [Fact]
+    public async Task Hydrator_populates_target_instance_name_and_wp5_last_agent_name_and_timeout_supports_72h_to_7d()
+    {
+        var (teamId, ownerId, boardId, repoId) = await SeedTeamBoardAndRepoAsync(BoardCompletionPolicy.OnDelivery);
+        var instance = await RegisterInstanceAsync(teamId, ownerId, repoId, []);
+        var card = await CreateCardAsync(teamId, ownerId, boardId, "Hydration and 72h window test", [], null, null);
+
+        // 超过 7 天上限报 400 Invalid；支持 72h 且 hydrator 填充 TargetAgentInstanceName
+        Guid requestId;
+        using (var scope = _fixture.BeginScope())
+        {
+            var service = scope.Resolve<IBoardCardDispatchService>();
+            var ex = await Should.ThrowAsync<BoardException>(() => service.DispatchCardAsync(
+                teamId,
+                card.Id,
+                new DispatchBoardCardInput
+                {
+                    TargetMode = AgentDispatchTargetModes.Instance,
+                    TargetAgentInstanceId = instance.AgentInstanceId,
+                    DispatchTimeoutSeconds = BoardCardDispatchService.MaxDispatchTimeoutSeconds + 1,
+                },
+                BoardActor.User(ownerId, "tester"),
+                CancellationToken.None));
+            ex.Message.ShouldContain(BoardCardDispatchService.MaxDispatchTimeoutSeconds.ToString());
+
+            var dispatched = await service.DispatchCardAsync(
+                teamId,
+                card.Id,
+                new DispatchBoardCardInput
+                {
+                    TargetMode = AgentDispatchTargetModes.Instance,
+                    TargetAgentInstanceId = instance.AgentInstanceId,
+                    DispatchTimeoutSeconds = 72 * 3600,
+                    AcceptanceCriteria = "Verify 72h dispatch window",
+                },
+                BoardActor.User(ownerId, "tester"),
+                CancellationToken.None);
+            requestId = dispatched.ExecutionRequestId;
+
+            var remaining = dispatched.DispatchDeadlineAt - DateTimeOffset.UtcNow;
+            remaining.ShouldBeGreaterThan(TimeSpan.FromHours(71));
+            remaining.ShouldBeLessThanOrEqualTo(TimeSpan.FromHours(72) + TimeSpan.FromMinutes(1));
+            dispatched.Card.TargetAgentInstanceId.ShouldBe(instance.AgentInstanceId);
+            dispatched.Card.TargetAgentInstanceName.ShouldNotBeNullOrWhiteSpace();
+            dispatched.Card.TargetAgentInstanceName!.ShouldContain("Codex");
+            dispatched.Card.LastAgentName.ShouldBeNull();
+        }
+
+        // 领取后，WP5 托管卡片通过 hydrator 展示执行端名称（LastAgentName）
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IAgentDispatchService>();
+            var boardService = scope.Resolve<IBoardService>();
+
+            var claim = await dispatch.ClaimAsync(
+                instance,
+                new ClaimDispatchCommand(requestId, Guid.NewGuid(), AgentClaimModes.Manual),
+                CancellationToken.None);
+            claim.Error.ShouldBeNull();
+
+            var list = await boardService.ListCardsAsync(teamId, new ListBoardCardsFilter { BoardId = boardId }, CancellationToken.None);
+            var listed = list.Single(c => c.Id == card.Id);
+            listed.TargetAgentInstanceName.ShouldNotBeNullOrWhiteSpace();
+            listed.TargetAgentInstanceName!.ShouldContain("Codex");
+            listed.LastAgentName.ShouldNotBeNullOrWhiteSpace();
+            listed.LastAgentName!.ShouldContain("Codex");
+        }
+    }
+
+    [Fact]
+    public async Task Reconciler_records_DispatchExpired_event_idempotently_and_keeps_card_pending_for_redispatch()
+    {
+        var (teamId, ownerId, boardId, _) = await SeedTeamBoardAndRepoAsync(BoardCompletionPolicy.OnDelivery);
+        var card = await CreateCardAsync(teamId, ownerId, boardId, "Expiry timeline event test", [], null, null);
+
+        Guid firstRequestId;
+        using (var scope = _fixture.BeginScope())
+        {
+            var service = scope.Resolve<IBoardCardDispatchService>();
+            var dispatched = await service.DispatchCardAsync(
+                teamId,
+                card.Id,
+                new DispatchBoardCardInput
+                {
+                    TargetMode = AgentDispatchTargetModes.Member,
+                    TargetUserId = ownerId,
+                },
+                BoardActor.User(ownerId, "tester"),
+                CancellationToken.None);
+            firstRequestId = dispatched.ExecutionRequestId;
+            // 默认派工窗口为 24 小时
+            var remaining = dispatched.DispatchDeadlineAt - DateTimeOffset.UtcNow;
+            remaining.ShouldBeGreaterThan(TimeSpan.FromHours(23));
+            remaining.ShouldBeLessThanOrEqualTo(TimeSpan.FromHours(24) + TimeSpan.FromMinutes(1));
+        }
+
+        // 将首次派工回拨至已过期
+        var past = DateTimeOffset.UtcNow.AddMinutes(-2);
+        using (var scope = _fixture.BeginScope())
+        {
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE agent_dispatch_board_assignment
+                SET dispatch_deadline_at = {past}
+                WHERE team_id = {teamId} AND execution_request_id = {firstRequestId};
+                UPDATE board_card
+                SET dispatch_deadline_at = {past}
+                WHERE team_id = {teamId} AND id = {card.Id};
+                """);
+        }
+
+        // 经 ReconcileAgentDispatchesCommand 第一次扫描记录 1 条 DispatchExpired；第二次严格幂等
+        using (var scope = _fixture.BeginScope())
+        {
+            var mediator = scope.Resolve<IMediator>();
+            var firstPass = await mediator.Send(new ReconcileAgentDispatchesCommand(), CancellationToken.None);
+            firstPass.ShouldBeGreaterThanOrEqualTo(1);
+            var secondPass = await mediator.Send(new ReconcileAgentDispatchesCommand(), CancellationToken.None);
+            secondPass.ShouldBe(0);
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var detail = (await scope.Resolve<IBoardService>().GetCardDetailAsync(teamId, card.Id, CancellationToken.None)).ShouldNotBeNull();
+            detail.Card.Status.ShouldBe(BoardCardStatus.PendingDispatch);
+            detail.Card.DispatchManaged.ShouldBeTrue();
+            detail.Card.CurrentExecutionRequestId.ShouldBe(firstRequestId);
+            detail.Card.DispatchDeadlineAt.ShouldNotBeNull();
+            detail.Card.DispatchDeadlineAt!.Value.ShouldBeLessThanOrEqualTo(DateTimeOffset.UtcNow);
+            var expiredEvents = detail.Timeline.Where(e => e.EventType == "DispatchExpired").ToList();
+            expiredEvents.Count.ShouldBe(1);
+            expiredEvents[0].PayloadJson.ShouldNotBeNull();
+            expiredEvents[0].PayloadJson!.ShouldContain(firstRequestId.ToString("D"));
+        }
+
+        // 显式重新派工后再次过期，应能为新的 executionRequestId 再记一条 DispatchExpired
+        Guid secondRequestId;
+        using (var scope = _fixture.BeginScope())
+        {
+            var service = scope.Resolve<IBoardCardDispatchService>();
+            var redispatched = await service.DispatchCardAsync(
+                teamId,
+                card.Id,
+                new DispatchBoardCardInput
+                {
+                    TargetMode = AgentDispatchTargetModes.Member,
+                    TargetUserId = ownerId,
+                    DispatchTimeoutSeconds = 3600,
+                },
+                BoardActor.User(ownerId, "tester"),
+                CancellationToken.None);
+            secondRequestId = redispatched.ExecutionRequestId;
+            secondRequestId.ShouldNotBe(firstRequestId);
+            redispatched.AssignmentRevision.ShouldBe(2);
+        }
+
+        var past2 = DateTimeOffset.UtcNow.AddMinutes(-1);
+        using (var scope = _fixture.BeginScope())
+        {
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE agent_dispatch_board_assignment
+                SET dispatch_deadline_at = {past2}
+                WHERE team_id = {teamId} AND execution_request_id = {secondRequestId};
+                UPDATE board_card
+                SET dispatch_deadline_at = {past2}
+                WHERE team_id = {teamId} AND id = {card.Id};
+                """);
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var lifecycle = scope.Resolve<BoardDispatchLifecycleService>();
+            (await lifecycle.RecordExpiredDispatchesAsync(CancellationToken.None)).ShouldBeGreaterThanOrEqualTo(1);
+            (await lifecycle.RecordExpiredDispatchesAsync(CancellationToken.None)).ShouldBe(0);
+
+            var detail = (await scope.Resolve<IBoardService>().GetCardDetailAsync(teamId, card.Id, CancellationToken.None)).ShouldNotBeNull();
+            var expiredEvents = detail.Timeline.Where(e => e.EventType == "DispatchExpired").ToList();
+            expiredEvents.Count.ShouldBe(2);
+            expiredEvents.Any(e => e.PayloadJson != null && e.PayloadJson.Contains(secondRequestId.ToString("D"))).ShouldBeTrue();
+        }
+    }
+
     private sealed class ThrowingBoardCardWaitNotifier : IBoardCardWaitNotifier
     {
         public Task NotifyCardChangedAsync(BoardCardDto card, CancellationToken cancellationToken) =>

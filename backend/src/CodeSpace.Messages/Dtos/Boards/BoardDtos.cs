@@ -85,6 +85,7 @@ public sealed record BoardCardDto
     public long AssignmentRevision { get; init; }
     public string? DispatchMode { get; init; }
     public Guid? TargetAgentInstanceId { get; init; }
+    public string? TargetAgentInstanceName { get; init; }
     public DateTimeOffset? DispatchDeadlineAt { get; init; }
     public Guid? CurrentAgentRunId { get; init; }
     public string? LastAgentName { get; init; }
