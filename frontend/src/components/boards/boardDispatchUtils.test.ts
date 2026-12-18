@@ -220,6 +220,30 @@ describe("boardDispatchUtils", () => {
       ),
     ).toBe("Builtin agent");
 
+    // Closed/failed WP5 card with retained assigneeUserName must NOT fall back to legacy "Queued for …" copy.
+    expect(
+      resolveQueuedTargetLabel(
+        makeCard({
+          status: "PendingDispatch",
+          dispatchManaged: true,
+          currentExecutionRequestId: null,
+          assigneeUserName: "Alice",
+        }),
+      ),
+    ).toBeNull();
+
+    // Non-WP5 legacy card continues falling back to assigneeUserName.
+    expect(
+      resolveQueuedTargetLabel(
+        makeCard({
+          status: "PendingDispatch",
+          dispatchManaged: false,
+          currentExecutionRequestId: null,
+          assigneeUserName: "Alice",
+        }),
+      ),
+    ).toBe("Alice's agent");
+
     expect(
       resolveHistoricalAgentName(
         makeCard({
@@ -231,7 +255,7 @@ describe("boardDispatchUtils", () => {
     ).toBe("Studio Runner");
   });
 
-  it("evaluates isEligibleBoardDispatchMember consistently with server effectivePermissions and role fallback", () => {
+  it("evaluates isEligibleBoardDispatchMember strictly against WP5 writer team roles and active account permissions", () => {
     const baseMember: TeamMemberSummary = {
       userId: "u-1",
       name: "Alice",
@@ -242,18 +266,30 @@ describe("boardDispatchUtils", () => {
       joinedAt: "2026-01-01T00:00:00Z",
     };
 
-    // Active writer with boards.write permission.
+    // Active writer roles (Member / Admin / Owner) with boards.write permission.
     expect(isEligibleBoardDispatchMember({
       ...baseMember,
+      role: "Member",
+      effectivePermissions: [TeamPermissions.BoardsWrite],
+    })).toBe(true);
+    expect(isEligibleBoardDispatchMember({
+      ...baseMember,
+      role: "Admin",
+      effectivePermissions: [TeamPermissions.BoardsWrite],
+    })).toBe(true);
+    expect(isEligibleBoardDispatchMember({
+      ...baseMember,
+      role: "Owner",
       effectivePermissions: [TeamPermissions.BoardsWrite],
     })).toBe(true);
 
-    // Global-Admin-elevated Viewer whose effectivePermissions includes boards.write.
+    // Global-Admin-elevated Viewer whose effectivePermissions includes boards.write MUST be excluded
+    // because current WP5 instance auth & claim checks require a team writer role (Owner/Admin/Member).
     expect(isEligibleBoardDispatchMember({
       ...baseMember,
       role: "Viewer",
       effectivePermissions: [TeamPermissions.BoardsWrite],
-    })).toBe(true);
+    })).toBe(false);
 
     // Regular Viewer without boards.write.
     expect(isEligibleBoardDispatchMember({
@@ -276,7 +312,7 @@ describe("boardDispatchUtils", () => {
       effectivePermissions: [TeamPermissions.BoardsWrite],
     })).toBe(false);
 
-    // Legacy payload omitting effectivePermissions falls back to role check.
+    // Legacy payload omitting effectivePermissions falls back to writer team role check.
     expect(isEligibleBoardDispatchMember({ ...baseMember, role: "Admin" })).toBe(true);
     expect(isEligibleBoardDispatchMember({ ...baseMember, role: "Viewer" })).toBe(false);
     expect(isEligibleBoardDispatchMember({ ...baseMember, role: null })).toBe(false);

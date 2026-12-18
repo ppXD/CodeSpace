@@ -1,5 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type QueryClient, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMemo, useRef, useState } from "react";
 
 import { agentInstancesApi, type AgentInstanceDto } from "@/api/agentInstances";
 import type {
@@ -42,26 +42,46 @@ function initialTargetMode(card: BoardCardDto): BoardDispatchTargetMode {
   return "Member";
 }
 
-async function listActiveInstancesBounded(signal?: AbortSignal): Promise<AgentInstanceDto[]> {
-  const byId = new Map<string, AgentInstanceDto>();
-  let cursor: string | undefined;
+interface PendingDispatchKey {
+  fingerprint: string;
+  executionRequestId: string;
+}
+
+const pendingDispatchKeysByClient = new WeakMap<QueryClient, Map<string, PendingDispatchKey>>();
+
+function getPendingDispatchMap(queryClient: QueryClient): Map<string, PendingDispatchKey> {
+  let map = pendingDispatchKeysByClient.get(queryClient);
+  if (!map) {
+    map = new Map<string, PendingDispatchKey>();
+    pendingDispatchKeysByClient.set(queryClient, map);
+  }
+  return map;
+}
+
+async function fetchActiveInstancesBatch(
+  startCursor: string | undefined,
+  signal?: AbortSignal,
+): Promise<{ items: AgentInstanceDto[]; nextCursor: string | null }> {
+  const items: AgentInstanceDto[] = [];
+  let cursor = startCursor;
 
   for (let pageIndex = 0; pageIndex < MAX_INSTANCE_PAGES; pageIndex++) {
     const page = await agentInstancesApi.listInstances(cursor ? { cursor } : {}, signal);
     for (const item of page.items) {
       if (item.lifecycleStatus !== "Revoked") {
-        byId.set(item.id, item);
+        items.push(item);
       }
     }
-    if (!page.nextCursor) break;
-    cursor = page.nextCursor;
+    cursor = page.nextCursor ?? undefined;
+    if (!cursor) break;
   }
 
-  return Array.from(byId.values());
+  return { items, nextCursor: cursor ?? null };
 }
 
 function buildDispatchFingerprint(params: {
   cardId: string;
+  assignmentRevision: number;
   targetMode: BoardDispatchTargetMode;
   targetUserId: string;
   targetAgentInstanceId: string;
@@ -73,6 +93,7 @@ function buildDispatchFingerprint(params: {
 }): string {
   return JSON.stringify({
     cardId: params.cardId,
+    assignmentRevision: params.assignmentRevision,
     targetMode: params.targetMode,
     targetUserId: params.targetMode === "Member" ? params.targetUserId : null,
     targetAgentInstanceId: params.targetMode === "Instance" ? params.targetAgentInstanceId : null,
@@ -95,6 +116,7 @@ export function DispatchCardModal({
   onClose: () => void;
   onDispatched?: (result: DispatchBoardCardResult) => void;
 }) {
+  const queryClient = useQueryClient();
   const { dispatchCard } = useBoardMutations();
   const modalGuard = useModalInstanceGuard(card.id);
 
@@ -108,9 +130,8 @@ export function DispatchCardModal({
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const [commitSha, setCommitSha] = useState("");
   const [error, setError] = useState<{ title: string; message: string } | null>(null);
+  const [submittingLocal, setSubmittingLocal] = useState(false);
 
-  // Stable idempotency key: reused across retries of identical inputs, cleared whenever any input changes.
-  const idempotencyRef = useRef<{ fingerprint: string; executionRequestId: string } | null>(null);
   const submittingRef = useRef(false);
 
   if (scopeCardId !== card.id) {
@@ -124,21 +145,71 @@ export function DispatchCardModal({
     setAcceptanceCriteria("");
     setCommitSha("");
     setError(null);
+    setSubmittingLocal(false);
   }
 
-  useEffect(() => {
-    idempotencyRef.current = null;
-  }, [card.id]);
-
   const membersQuery = useTeamMembers();
-  const instancesQuery = useQuery({
+  const instancesQuery = useInfiniteQuery({
     queryKey: ["agent-instances", card.teamId, "dispatch-picker"],
-    queryFn: ({ signal }) => listActiveInstancesBounded(signal),
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam, signal }) => fetchActiveInstancesBatch(pageParam, signal),
+    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
     enabled: targetMode === "Instance",
     staleTime: 15_000,
     refetchOnMount: "always",
     retry: false,
   });
+
+  const loadedActiveInstances = useMemo(() => {
+    const byId = new Map<string, AgentInstanceDto>();
+    for (const page of instancesQuery.data?.pages ?? []) {
+      for (const item of page.items) {
+        if (item.lifecycleStatus !== "Revoked") {
+          byId.set(item.id, item);
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }, [instancesQuery.data]);
+
+  const membersLoaded = !membersQuery.isLoading && !membersQuery.isError && membersQuery.data != null;
+  const instancesLoaded = !instancesQuery.isLoading && instancesQuery.data != null;
+  const hasMoreInstances = Boolean(instancesQuery.hasNextPage);
+  const targetInLoadedList = Boolean(
+    targetAgentInstanceId && loadedActiveInstances.some((inst) => inst.id === targetAgentInstanceId),
+  );
+  const canLookupInstance = typeof agentInstancesApi.getInstance === "function";
+  const needsPrefilledInstanceLookup = Boolean(
+    targetMode === "Instance"
+    && instancesLoaded
+    && targetAgentInstanceId
+    && !targetInLoadedList
+    && hasMoreInstances
+    && canLookupInstance,
+  );
+
+  const prefilledInstanceQuery = useQuery({
+    queryKey: ["agent-instance", card.teamId, "dispatch-target", targetAgentInstanceId],
+    queryFn: ({ signal }) => agentInstancesApi.getInstance(targetAgentInstanceId, signal),
+    enabled: needsPrefilledInstanceLookup,
+    staleTime: 15_000,
+    refetchOnMount: "always",
+    retry: false,
+  });
+
+  const verifiedPrefilledInstance =
+    needsPrefilledInstanceLookup
+    && prefilledInstanceQuery.data
+    && prefilledInstanceQuery.data.lifecycleStatus !== "Revoked"
+      ? prefilledInstanceQuery.data
+      : null;
+
+  const allActiveInstances = useMemo(() => {
+    if (verifiedPrefilledInstance && !loadedActiveInstances.some((inst) => inst.id === verifiedPrefilledInstance.id)) {
+      return [verifiedPrefilledInstance, ...loadedActiveInstances];
+    }
+    return loadedActiveInstances;
+  }, [loadedActiveInstances, verifiedPrefilledInstance]);
 
   const { memberOptions, hasIneligibleMembers } = useMemo(() => {
     const allMembers = membersQuery.data ?? [];
@@ -157,30 +228,43 @@ export function DispatchCardModal({
 
   const instanceOptions: Option[] = useMemo(
     () =>
-      (instancesQuery.data ?? []).map((inst) => ({
+      allActiveInstances.map((inst) => ({
         value: inst.id,
         label: inst.displayName,
         desc: [formatInstanceStatus(inst), inst.harness, inst.deviceLabel].filter(Boolean).join(" · "),
       })),
-    [instancesQuery.data],
+    [allActiveInstances],
   );
 
-  const membersLoaded = !membersQuery.isLoading && !membersQuery.isError && membersQuery.data != null;
-  const instancesLoaded = !instancesQuery.isLoading && !instancesQuery.isError && instancesQuery.data != null;
+  const targetInstanceConfirmedActive = Boolean(
+    targetAgentInstanceId && allActiveInstances.some((inst) => inst.id === targetAgentInstanceId),
+  );
+  const prefilledInstanceConfirmedStale = Boolean(
+    needsPrefilledInstanceLookup
+    && (prefilledInstanceQuery.data?.lifecycleStatus === "Revoked"
+      || (prefilledInstanceQuery.error instanceof ApiError && prefilledInstanceQuery.error.status === 404)),
+  );
+  const verifyingPrefilledInstance = Boolean(needsPrefilledInstanceLookup && prefilledInstanceQuery.isLoading);
+  const prefilledLookupTransientError = Boolean(
+    needsPrefilledInstanceLookup && prefilledInstanceQuery.isError && !prefilledInstanceConfirmedStale,
+  );
 
   const staleMemberTarget = Boolean(
     membersLoaded && targetUserId && !memberOptions.some((o) => o.value === targetUserId),
   );
   const staleInstanceTarget = Boolean(
-    instancesLoaded && targetAgentInstanceId && !instanceOptions.some((o) => o.value === targetAgentInstanceId),
+    instancesLoaded
+    && targetAgentInstanceId
+    && !targetInstanceConfirmedActive
+    && (!hasMoreInstances || prefilledInstanceConfirmedStale),
   );
 
   const effectiveTargetUserId = staleMemberTarget ? "" : targetUserId;
-  const effectiveTargetInstanceId = staleInstanceTarget ? "" : targetAgentInstanceId;
+  const effectiveTargetInstanceId = targetInstanceConfirmedActive ? targetAgentInstanceId : "";
 
   const selectedInstance = useMemo(
-    () => (instancesQuery.data ?? []).find((inst) => inst.id === effectiveTargetInstanceId) ?? null,
-    [instancesQuery.data, effectiveTargetInstanceId],
+    () => allActiveInstances.find((inst) => inst.id === effectiveTargetInstanceId) ?? null,
+    [allActiveInstances, effectiveTargetInstanceId],
   );
 
   const timeoutOptions: Option[] = useMemo(
@@ -189,10 +273,9 @@ export function DispatchCardModal({
   );
 
   const cardBlocked = Boolean(card.archivedAt || card.status !== "PendingDispatch" || card.activeLeaseId);
-  const submitting = dispatchCard.isPending;
+  const submitting = dispatchCard.isPending || submittingLocal;
 
-  const invalidateIdempotencyKey = () => {
-    idempotencyRef.current = null;
+  const clearError = () => {
     setError(null);
   };
 
@@ -201,7 +284,7 @@ export function DispatchCardModal({
     && !submitting
     && (targetMode === "Builtin"
       || (targetMode === "Member" && membersLoaded && Boolean(effectiveTargetUserId))
-      || (targetMode === "Instance" && instancesLoaded && Boolean(effectiveTargetInstanceId)));
+      || (targetMode === "Instance" && instancesLoaded && !verifyingPrefilledInstance && Boolean(effectiveTargetInstanceId)));
 
   async function handleSubmit() {
     if (cardBlocked || submitting || submittingRef.current) return;
@@ -243,8 +326,10 @@ export function DispatchCardModal({
       return;
     }
 
+    const submittedCardId = card.id;
     const fingerprint = buildDispatchFingerprint({
-      cardId: card.id,
+      cardId: submittedCardId,
+      assignmentRevision: card.assignmentRevision ?? 0,
       targetMode,
       targetUserId: effectiveTargetUserId,
       targetAgentInstanceId: effectiveTargetInstanceId,
@@ -255,11 +340,13 @@ export function DispatchCardModal({
       model,
     });
 
+    const pendingMap = getPendingDispatchMap(queryClient);
+    const existingPending = pendingMap.get(submittedCardId);
     const executionRequestId =
-      idempotencyRef.current && idempotencyRef.current.fingerprint === fingerprint
-        ? idempotencyRef.current.executionRequestId
+      existingPending && existingPending.fingerprint === fingerprint
+        ? existingPending.executionRequestId
         : crypto.randomUUID();
-    idempotencyRef.current = { fingerprint, executionRequestId };
+    pendingMap.set(submittedCardId, { fingerprint, executionRequestId });
 
     const input: DispatchBoardCardInput = {
       targetMode,
@@ -275,10 +362,13 @@ export function DispatchCardModal({
 
     const reqGen = modalGuard.capture();
     submittingRef.current = true;
+    setSubmittingLocal(true);
     try {
-      const result = await dispatchCard.mutateAsync({ cardId: card.id, input });
+      const result = await dispatchCard.mutateAsync({ cardId: submittedCardId, input });
+      if (pendingMap.get(submittedCardId)?.executionRequestId === executionRequestId) {
+        pendingMap.delete(submittedCardId);
+      }
       if (!modalGuard.isCurrent(reqGen)) return;
-      idempotencyRef.current = null;
       onDispatched?.(result);
       onClose();
     } catch (err) {
@@ -308,6 +398,9 @@ export function DispatchCardModal({
       }
     } finally {
       submittingRef.current = false;
+      if (modalGuard.isCurrent(reqGen)) {
+        setSubmittingLocal(false);
+      }
     }
   }
 
@@ -321,6 +414,7 @@ export function DispatchCardModal({
       title={title}
       sub={sub}
       width={540}
+      closeDisabled={submitting}
       onClose={onClose}
       foot={(
         <div className="mdl-foot">
@@ -328,7 +422,14 @@ export function DispatchCardModal({
             {isRedispatch ? "Replaces the expired dispatch revision" : "Idempotent request key generated on submit"}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn" onClick={onClose}>Cancel</button>
+            <button
+              type="button"
+              className="btn"
+              disabled={submitting}
+              onClick={() => { if (!submitting) onClose(); }}
+            >
+              Cancel
+            </button>
             <button
               type="button"
               className="btn btn-primary"
@@ -380,7 +481,7 @@ export function DispatchCardModal({
                   onClick={() => {
                     if (m.value !== targetMode) {
                       setTargetMode(m.value);
-                      invalidateIdempotencyKey();
+                      clearError();
                     }
                   }}
                 >
@@ -411,7 +512,7 @@ export function DispatchCardModal({
               disabled={cardBlocked || submitting || membersQuery.isLoading}
               onChange={(v) => {
                 setTargetUserId(v);
-                invalidateIdempotencyKey();
+                clearError();
               }}
             />
             {staleMemberTarget && (
@@ -440,7 +541,7 @@ export function DispatchCardModal({
             )}
             {hasIneligibleMembers && (
               <span className="wf-form-help">
-                Only active members with board write access can receive dispatches.
+                Only active Owner, Admin, or Member accounts can receive dispatches.
               </span>
             )}
           </div>
@@ -463,15 +564,34 @@ export function DispatchCardModal({
               disabled={cardBlocked || submitting || instancesQuery.isLoading}
               onChange={(v) => {
                 setTargetAgentInstanceId(v);
-                invalidateIdempotencyKey();
+                clearError();
               }}
             />
+            {verifyingPrefilledInstance && (
+              <span className="wf-form-help">Verifying previously selected agent instance…</span>
+            )}
             {staleInstanceTarget && (
               <div className="brd-inline-notice" data-tone="warn">
                 <span>The previous target instance is no longer active. Select an active instance.</span>
               </div>
             )}
-            {instancesQuery.isError && (
+            {prefilledLookupTransientError && (
+              <div className="brd-inline-notice" data-tone="err" role="alert">
+                <span>
+                  {prefilledInstanceQuery.error instanceof ApiError
+                    ? prefilledInstanceQuery.error.message
+                    : "Couldn't verify the previously selected agent instance."}
+                </span>
+                <button
+                  type="button"
+                  className="brd-inline-link"
+                  onClick={() => void prefilledInstanceQuery.refetch()}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {instancesQuery.isError && !instancesQuery.data && (
               <div className="brd-inline-notice" data-tone="err" role="alert">
                 <span>
                   {instancesQuery.error instanceof ApiError
@@ -487,7 +607,40 @@ export function DispatchCardModal({
                 </button>
               </div>
             )}
-            {!instancesQuery.isLoading && !instancesQuery.isError && instanceOptions.length === 0 && (
+            {instancesQuery.isFetchNextPageError && (
+              <div className="brd-inline-notice" data-tone="err" role="alert">
+                <span>
+                  {instancesQuery.error instanceof ApiError
+                    ? instancesQuery.error.message
+                    : "Couldn't load more agent instances."}
+                </span>
+                <button
+                  type="button"
+                  className="brd-inline-link"
+                  onClick={() => void instancesQuery.fetchNextPage()}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {instancesLoaded && hasMoreInstances && !instancesQuery.isFetchNextPageError && (
+              <div className="brd-inline-notice">
+                <span>
+                  {instanceOptions.length === 0
+                    ? "No active agent instances in the loaded pages yet."
+                    : "More agent instances are available."}
+                </span>
+                <button
+                  type="button"
+                  className="brd-inline-link"
+                  disabled={submitting || instancesQuery.isFetchingNextPage}
+                  onClick={() => void instancesQuery.fetchNextPage()}
+                >
+                  {instancesQuery.isFetchingNextPage ? "Loading more…" : "Load more instances"}
+                </button>
+              </div>
+            )}
+            {instancesLoaded && !hasMoreInstances && instanceOptions.length === 0 && (
               <span className="wf-form-help">
                 No active agent instances available. Bind a device in MetisWork or switch to Member / Builtin mode.
               </span>
@@ -517,7 +670,7 @@ export function DispatchCardModal({
                 disabled={cardBlocked || submitting}
                 onChange={(e) => {
                   setHarness(e.target.value);
-                  invalidateIdempotencyKey();
+                  clearError();
                 }}
               />
             </div>
@@ -531,7 +684,7 @@ export function DispatchCardModal({
                 disabled={cardBlocked || submitting}
                 onChange={(e) => {
                   setModel(e.target.value);
-                  invalidateIdempotencyKey();
+                  clearError();
                 }}
               />
             </div>
@@ -550,7 +703,7 @@ export function DispatchCardModal({
             disabled={cardBlocked || submitting}
             onChange={(v) => {
               setTimeoutValue(v);
-              invalidateIdempotencyKey();
+              clearError();
             }}
           />
           <span className="wf-form-help">
@@ -571,7 +724,7 @@ export function DispatchCardModal({
             disabled={cardBlocked || submitting}
             onChange={(e) => {
               setAcceptanceCriteria(e.target.value);
-              invalidateIdempotencyKey();
+              clearError();
             }}
           />
         </div>
@@ -588,7 +741,7 @@ export function DispatchCardModal({
             disabled={cardBlocked || submitting}
             onChange={(e) => {
               setCommitSha(e.target.value);
-              invalidateIdempotencyKey();
+              clearError();
             }}
           />
         </div>
@@ -610,27 +763,34 @@ export function CloseCardDispatchModal({
   const modalGuard = useModalInstanceGuard(card.id);
 
   const [scopeCardId, setScopeCardId] = useState(card.id);
-  const [initialRequestId, setInitialRequestId] = useState(card.currentExecutionRequestId ?? null);
+  const [initialRequestId, setInitialRequestId] = useState(() => card.currentExecutionRequestId?.trim() || null);
   const [reason, setReason] = useState("");
   const [returnToPending, setReturnToPending] = useState(true);
   const [error, setError] = useState<{ title: string; message: string } | null>(null);
+  const [closingLocal, setClosingLocal] = useState(false);
   const submittingRef = useRef(false);
 
   if (scopeCardId !== card.id) {
     setScopeCardId(card.id);
-    setInitialRequestId(card.currentExecutionRequestId ?? null);
+    setInitialRequestId(card.currentExecutionRequestId?.trim() || null);
     setReason("");
     setReturnToPending(true);
     setError(null);
+    setClosingLocal(false);
   }
 
-  const closing = closeCardDispatch.isPending;
-  const closedInBackground = Boolean(initialRequestId && !card.currentExecutionRequestId);
+  const closing = closeCardDispatch.isPending || closingLocal;
+  const liveRequestId = card.currentExecutionRequestId?.trim() || null;
+  const missingInitialRequest = !initialRequestId;
+  const requestChanged = Boolean(initialRequestId && liveRequestId && liveRequestId !== initialRequestId);
+  const closedInBackground = Boolean(initialRequestId && !liveRequestId);
+  const requestMismatch = missingInitialRequest || requestChanged || closedInBackground;
   const cardBlocked = Boolean(card.archivedAt || card.status === "Done");
+  const submitBlocked = cardBlocked || requestMismatch;
   const trimmedReason = reason.trim();
 
   async function handleSubmit() {
-    if (cardBlocked || closing || submittingRef.current) return;
+    if (submitBlocked || closing || submittingRef.current || !initialRequestId) return;
     setError(null);
 
     if (!trimmedReason) {
@@ -647,11 +807,12 @@ export function CloseCardDispatchModal({
 
     const reqGen = modalGuard.capture();
     submittingRef.current = true;
+    setClosingLocal(true);
     try {
       const result = await closeCardDispatch.mutateAsync({
         cardId: card.id,
         input: {
-          executionRequestId: card.currentExecutionRequestId ?? undefined,
+          executionRequestId: initialRequestId,
           reason: trimmedReason,
           returnToPending,
         },
@@ -674,6 +835,9 @@ export function CloseCardDispatchModal({
       }
     } finally {
       submittingRef.current = false;
+      if (modalGuard.isCurrent(reqGen)) {
+        setClosingLocal(false);
+      }
     }
   }
 
@@ -682,17 +846,25 @@ export function CloseCardDispatchModal({
       title={`Close dispatch #${card.cardNumber}`}
       sub="Closes the active WP5 dispatch assignment and records a DispatchClosed event on the timeline."
       width={480}
+      closeDisabled={closing}
       onClose={onClose}
       foot={(
         <div className="mdl-foot">
           <div />
           <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn" onClick={onClose}>Cancel</button>
+            <button
+              type="button"
+              className="btn"
+              disabled={closing}
+              onClick={() => { if (!closing) onClose(); }}
+            >
+              Cancel
+            </button>
             <button
               type="button"
               className="btn btn-danger"
               onClick={handleSubmit}
-              disabled={!trimmedReason || closing || cardBlocked}
+              disabled={!trimmedReason || closing || submitBlocked}
             >
               {closing ? "Closing…" : "Close dispatch"}
             </button>
@@ -707,9 +879,22 @@ export function CloseCardDispatchModal({
         </div>
       )}
 
-      {closedInBackground && !cardBlocked && (
-        <div className="brd-inline-notice" data-tone="warn" role="status" style={{ marginBottom: 12 }}>
-          <span>This dispatch appears to have already closed in the background.</span>
+      {requestMismatch && !cardBlocked && !closing && (
+        <div className="cn-banner cn-banner-err" role="alert" style={{ marginBottom: 12 }}>
+          <div className="cn-banner-h">
+            {requestChanged
+              ? "Dispatch changed"
+              : closedInBackground
+                ? "Dispatch already closed"
+                : "No active dispatch"}
+          </div>
+          <div className="cn-banner-p">
+            {requestChanged
+              ? "A newer dispatch replaced the request you opened this dialog for. Close this dialog and re-confirm on the latest dispatch."
+              : closedInBackground
+                ? "This dispatch has already closed in the background. Close this dialog and re-confirm if another dispatch is active."
+                : "No active dispatch request is attached to this card. Close this dialog and refresh."}
+          </div>
         </div>
       )}
 
@@ -732,7 +917,7 @@ export function CloseCardDispatchModal({
             value={reason}
             placeholder="e.g. Reassigning to another agent"
             autoFocus
-            disabled={cardBlocked || closing}
+            disabled={submitBlocked || closing}
             onChange={(e) => {
               setReason(e.target.value);
               setError(null);
@@ -755,7 +940,7 @@ export function CloseCardDispatchModal({
               id="close-dispatch-return"
               type="checkbox"
               checked={returnToPending}
-              disabled={cardBlocked || closing}
+              disabled={submitBlocked || closing}
               onChange={(e) => {
                 setReturnToPending(e.target.checked);
                 setError(null);

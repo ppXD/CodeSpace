@@ -446,6 +446,55 @@ describe("CardDetailDrawer", () => {
     );
     expect(screen.queryByRole("button", { name: /Dispatch|Close dispatch/i })).not.toBeInTheDocument();
   });
+
+  it("shows clipboard feedback only on real writeText success and warns to copy manually when unavailable or rejected", async () => {
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    detailState.data = {
+      card: makeCard({
+        status: "InProgress",
+        dispatchManaged: true,
+        currentExecutionRequestId: "req-99",
+        dispatchMode: "Builtin",
+        currentAgentRunId: "12345678-1234-4123-8123-1234567890ab",
+      }),
+      timeline: [],
+    };
+
+    try {
+      // 1. Missing navigator.clipboard must NOT report Copied and must prompt manual copy.
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+      const { unmount } = renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+      fireEvent.click(screen.getByRole("button", { name: "Copy agent run ID" }));
+      expect(await screen.findByText(/Clipboard unavailable — copy manually/i)).toBeInTheDocument();
+      expect(screen.queryByText("Copied")).not.toBeInTheDocument();
+      unmount();
+
+      // 2. Rejected writeText must NOT report Copied and must prompt manual copy.
+      const rejectWriteText = vi.fn().mockRejectedValueOnce(new Error("Permission denied"));
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: rejectWriteText } });
+      const second = renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+      fireEvent.click(screen.getByRole("button", { name: "Copy agent run ID" }));
+      expect(await screen.findByText(/Clipboard unavailable — copy manually/i)).toBeInTheDocument();
+      expect(rejectWriteText).toHaveBeenCalledWith("12345678-1234-4123-8123-1234567890ab");
+      expect(screen.queryByText("Copied")).not.toBeInTheDocument();
+      second.unmount();
+
+      // 3. Resolved writeText reports Copied without showing failure notice.
+      const okWriteText = vi.fn().mockResolvedValueOnce(undefined);
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: okWriteText } });
+      renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+      fireEvent.click(screen.getByRole("button", { name: "Copy agent run ID" }));
+      expect(await screen.findByText("Copied")).toBeInTheDocument();
+      expect(okWriteText).toHaveBeenCalledWith("12345678-1234-4123-8123-1234567890ab");
+      expect(screen.queryByText(/Clipboard unavailable/i)).not.toBeInTheDocument();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
+      }
+    }
+  });
 });
 
 function makeEvent(overrides: Partial<BoardCardEventDto> = {}): BoardCardEventDto {

@@ -205,7 +205,8 @@ describe("BoardColumns", () => {
         status: "PendingDispatch",
         dispatchManaged: true,
         currentExecutionRequestId: null,
-        dispatchMode: "Builtin",
+        dispatchMode: "Member",
+        assigneeUserName: "Alice",
         dispatchDeadlineAt: "2026-12-18T09:00:00Z",
       }),
       makeCard({
@@ -260,10 +261,12 @@ describe("BoardColumns", () => {
     expect(expiredBuiltinBtn.textContent).toContain("Dispatch expired");
     expect(expiredBuiltinBtn).toHaveAttribute("data-dispatch-expired", "true");
 
-    // Closed WP5 dispatch (currentExecutionRequestId: null) must NOT show Dispatch expired.
+    // Closed WP5 dispatch (currentExecutionRequestId: null) must NOT show Dispatch expired or Queued for Alice's agent.
     const closedBtn = screen.getByText("Closed WP5 dispatch").closest("button")!;
     expect(closedBtn).not.toHaveAttribute("data-dispatch-expired");
     expect(closedBtn.textContent).not.toContain("Dispatch expired");
+    expect(closedBtn.textContent).not.toContain("Alice's agent");
+    expect(closedBtn.querySelector("[title^='Queued for']")).toBeNull();
 
     // InProgress WP5 cards get working animation, activity bar, Working pill, and exact name resolution.
     const workingInstanceBtn = screen.getByText("Working WP5 instance").closest("button")!;

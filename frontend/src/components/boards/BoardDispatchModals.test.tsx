@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -13,11 +13,13 @@ const {
   dispatchCardMutate,
   closeCardDispatchMutate,
   listInstancesMock,
+  getInstanceMock,
   membersState,
 } = vi.hoisted(() => ({
   dispatchCardMutate: vi.fn(),
   closeCardDispatchMutate: vi.fn(),
-  listInstancesMock: vi.fn<(filters?: unknown, signal?: AbortSignal) => Promise<AgentInstancePage<AgentInstanceDto>>>(),
+  listInstancesMock: vi.fn<(filters?: { cursor?: string | null }, signal?: AbortSignal) => Promise<AgentInstancePage<AgentInstanceDto>>>(),
+  getInstanceMock: vi.fn<(id: string, signal?: AbortSignal) => Promise<AgentInstanceDto>>(),
   membersState: {
     data: [] as TeamMemberSummary[] | undefined,
     isLoading: false,
@@ -40,19 +42,24 @@ vi.mock("@/hooks/use-team-members", () => ({
 
 vi.mock("@/api/agentInstances", () => ({
   agentInstancesApi: {
-    listInstances: (filters?: unknown, signal?: AbortSignal) => listInstancesMock(filters, signal),
+    listInstances: (filters?: { cursor?: string | null }, signal?: AbortSignal) => listInstancesMock(filters, signal),
+    getInstance: (id: string, signal?: AbortSignal) => getInstanceMock(id, signal),
   },
 }));
 
 import { CloseCardDispatchModal, DispatchCardModal } from "./BoardDispatchModals";
 
-function renderWithQuery(ui: ReactNode) {
-  const qc = new QueryClient({
+function createTestQueryClient() {
+  return new QueryClient({
     defaultOptions: {
       queries: { retry: false, gcTime: 0 },
     },
   });
-  return render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
+}
+
+function renderWithQuery(ui: ReactNode, qc: QueryClient = createTestQueryClient()) {
+  const result = render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
+  return { ...result, queryClient: qc };
 }
 
 function makeCard(overrides: Partial<BoardCardDto> = {}): BoardCardDto {
@@ -377,7 +384,9 @@ describe("DispatchCardModal", () => {
     fireEvent.click(btn);
     fireEvent.click(btn);
     expect(dispatchCardMutate).toHaveBeenCalledTimes(1);
-    resolveSubmit({ executionRequestId: "ok" });
+    await act(async () => {
+      resolveSubmit({ executionRequestId: "ok" });
+    });
 
     // If background polling moves the card into InProgress, submit is blocked with an accurate alert.
     rerender(
@@ -389,7 +398,7 @@ describe("DispatchCardModal", () => {
     expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("excludes deactivated members, bots, and regular Viewers from Target member picker while keeping global-admin Viewers and flagging stale assignees", () => {
+  it("excludes deactivated members, bots, regular Viewers, and global-admin Viewers from Target member picker and flags stale assignees", () => {
     membersState.data = [
       {
         userId: "u-alice",
@@ -445,42 +454,220 @@ describe("DispatchCardModal", () => {
 
     renderWithQuery(
       <DispatchCardModal
-        card={makeCard({ assigneeUserId: "u-dana" })}
+        card={makeCard({ assigneeUserId: "u-grace" })}
         onClose={vi.fn()}
       />,
     );
 
-    expect(screen.getByText(/Only active members with board write access can receive dispatches/i)).toBeInTheDocument();
+    expect(screen.getByText(/Only active Owner, Admin, or Member accounts can receive dispatches/i)).toBeInTheDocument();
     expect(screen.getByText(/previous assignee is no longer an eligible team member/i)).toBeInTheDocument();
     expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "Target member" }));
     expect(screen.getByRole("option", { name: /Alice Chen/i })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: /Grace AdminViewer/i })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Grace AdminViewer/i })).toBeNull();
     expect(screen.queryByRole("option", { name: /Vic Viewer/i })).toBeNull();
     expect(screen.queryByRole("option", { name: /Dana Deactivated/i })).toBeNull();
     expect(screen.queryByRole("option", { name: /CI Bot/i })).toBeNull();
+
+    // Selecting an eligible writer clears the stale notice and enables dispatch.
+    fireEvent.click(screen.getByRole("option", { name: /Alice Chen/i }));
+    expect(screen.queryByText(/previous assignee is no longer an eligible team member/i)).toBeNull();
+    expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("suppresses stale onDispatched and onClose callbacks if DispatchCardModal unmounts while request is in flight", async () => {
-    let resolveDispatch!: (value: unknown) => void;
-    dispatchCardMutate.mockImplementationOnce(() => new Promise((resolve) => { resolveDispatch = resolve; }));
+  it("blocks all exit paths while submitting and preserves pending executionRequestId across unmount and reopen", async () => {
+    const uuidSpy = vi.spyOn(crypto, "randomUUID")
+      .mockReturnValueOnce("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+      .mockReturnValueOnce("dddddddd-dddd-4ddd-8ddd-dddddddddddd");
 
+    let resolveFirst!: (value: unknown) => void;
+    dispatchCardMutate
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce({ executionRequestId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" })
+      .mockResolvedValueOnce({ executionRequestId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" });
+
+    const sharedQc = createTestQueryClient();
     const onClose = vi.fn();
     const onDispatched = vi.fn();
-    const { unmount } = renderWithQuery(
+    const firstRender = renderWithQuery(
       <DispatchCardModal card={makeCard()} onClose={onClose} onDispatched={onDispatched} />,
+      sharedQc,
     );
 
     fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
     fireEvent.click(screen.getByRole("button", { name: "Dispatch" }));
-    unmount();
 
-    resolveDispatch({ executionRequestId: "late-req" });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(onDispatched).not.toHaveBeenCalled();
+    // While submitting, Cancel, Close (X), backdrop click, and Escape MUST all be blocked.
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement;
+    const closeXBtn = screen.getByRole("button", { name: "Close" }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(true);
+    expect(closeXBtn.disabled).toBe(true);
+
+    fireEvent.click(cancelBtn);
+    fireEvent.click(closeXBtn);
+    fireEvent.click(document.querySelector(".mdl-mask")!);
+    fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).not.toHaveBeenCalled();
+
+    // If externally unmounted while in flight and reopened with the same parameters, MUST reuse UUID C.
+    firstRender.unmount();
+    const secondRender = renderWithQuery(
+      <DispatchCardModal card={makeCard()} onClose={onClose} onDispatched={onDispatched} />,
+      sharedQc,
+    );
+    fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dispatch" }));
+
+    await waitFor(() => {
+      expect(dispatchCardMutate).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          input: expect.objectContaining({ executionRequestId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" }),
+        }),
+      );
+    });
+    expect(uuidSpy).toHaveBeenCalledTimes(1);
+    expect(onDispatched).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    secondRender.unmount();
+
+    // Resolving the orphaned first promise must not fire stale callbacks.
+    resolveFirst({ executionRequestId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onDispatched).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // After a successful dispatch cleared the pending key, reopening generates a fresh UUID D.
+    renderWithQuery(<DispatchCardModal card={makeCard()} onClose={vi.fn()} />, sharedQc);
+    fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dispatch" }));
+    await waitFor(() => {
+      expect(dispatchCardMutate).toHaveBeenNthCalledWith(
+        3,
+        expect.objectContaining({
+          input: expect.objectContaining({ executionRequestId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" }),
+        }),
+      );
+    });
+    expect(uuidSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("retains cursor past page 5 of revoked instances, verifies page-6 prefilled target without false stale warning, and supports loading more pages", async () => {
+    const revokedPage = (pageNum: number, nextCursor: string | null): AgentInstancePage<AgentInstanceDto> => ({
+      items: [
+        makeInstance({
+          id: `inst-revoked-${pageNum}`,
+          displayName: `Revoked ${pageNum}`,
+          lifecycleStatus: "Revoked",
+          acceptanceStatus: "Revoked",
+        }),
+      ],
+      nextCursor,
+    });
+    const page6Instance = makeInstance({
+      id: "inst-page-6",
+      displayName: "Page Six Runner",
+      connectionStatus: "Online",
+      acceptanceStatus: "Auto",
+    });
+
+    const mockSixPages = () => {
+      listInstancesMock
+        .mockResolvedValueOnce(revokedPage(1, "page-2"))
+        .mockResolvedValueOnce(revokedPage(2, "page-3"))
+        .mockResolvedValueOnce(revokedPage(3, "page-4"))
+        .mockResolvedValueOnce(revokedPage(4, "page-5"))
+        .mockResolvedValueOnce(revokedPage(5, "page-6"))
+        .mockResolvedValueOnce({ items: [page6Instance], nextCursor: null });
+    };
+
+    // Case A: Pages 1-5 are all revoked, page 6 holds the prefilled target; getInstance verifies it directly.
+    mockSixPages();
+    getInstanceMock.mockResolvedValueOnce(page6Instance);
+    dispatchCardMutate.mockResolvedValueOnce({ executionRequestId: "req-p6" });
+    const onCloseA = vi.fn();
+
+    const first = renderWithQuery(
+      <DispatchCardModal
+        card={makeCard({ dispatchMode: "Instance", targetAgentInstanceId: "inst-page-6" })}
+        onClose={onCloseA}
+      />,
+    );
+
+    expect(await screen.findByRole("button", { name: "Load more instances" })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(getInstanceMock).toHaveBeenCalledWith("inst-page-6", expect.anything());
+      expect(screen.getByRole("button", { name: "Target agent instance" })).toHaveTextContent("Page Six Runner");
+    });
+    expect(screen.queryByText(/previous target instance is no longer active/i)).toBeNull();
+    expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Loading more fetches page 6 using preserved cursor "page-6" and clears the Load more bar.
+    fireEvent.click(screen.getByRole("button", { name: "Load more instances" }));
+    await waitFor(() => {
+      expect(listInstancesMock).toHaveBeenLastCalledWith({ cursor: "page-6" }, expect.anything());
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Load more instances" })).toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Dispatch" }));
+    await waitFor(() => {
+      expect(dispatchCardMutate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cardId: "card-1",
+          input: expect.objectContaining({
+            targetMode: "Instance",
+            targetAgentInstanceId: "inst-page-6",
+          }),
+        }),
+      );
+    });
+    expect(onCloseA).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    // Case B: If getInstance fails transiently (503) while page 6 is still unloaded, do NOT falsely mark stale;
+    // clicking Load more loads page 6 and unlocks dispatch cleanly.
+    listInstancesMock.mockReset();
+    getInstanceMock.mockReset();
+    mockSixPages();
+    getInstanceMock.mockRejectedValueOnce(new ApiError(503, "unavailable", "Instance check temporarily unavailable"));
+
+    const second = renderWithQuery(
+      <DispatchCardModal
+        card={makeCard({ dispatchMode: "Instance", targetAgentInstanceId: "inst-page-6" })}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("Instance check temporarily unavailable")).toBeInTheDocument();
+    expect(screen.queryByText(/previous target instance is no longer active/i)).toBeNull();
+    expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more instances" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Target agent instance" })).toHaveTextContent("Page Six Runner");
+    });
+    expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(false);
+    second.unmount();
+
+    // Case C: If getInstance returns 404 while hasMore is true, accurately mark the prefilled target stale.
+    listInstancesMock.mockReset();
+    getInstanceMock.mockReset();
+    mockSixPages();
+    getInstanceMock.mockRejectedValueOnce(new ApiError(404, "not_found", "Not found"));
+
+    renderWithQuery(
+      <DispatchCardModal
+        card={makeCard({ dispatchMode: "Instance", targetAgentInstanceId: "inst-deleted" })}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/previous target instance is no longer active/i)).toBeInTheDocument();
+    expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
 
@@ -533,12 +720,12 @@ describe("CloseCardDispatchModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("allows disabling returnToPending and renders 409 conflict errors inline", async () => {
+  it("allows disabling returnToPending, submits the captured initialRequestId, and renders 409 conflict errors inline", async () => {
     closeCardDispatchMutate.mockRejectedValueOnce(new ApiError(409, "conflict", "Agent run is still active."));
 
     renderWithQuery(
       <CloseCardDispatchModal
-        card={makeCard({ dispatchManaged: true, currentExecutionRequestId: null })}
+        card={makeCard({ dispatchManaged: true, currentExecutionRequestId: "req-42" })}
         onClose={vi.fn()}
       />,
     );
@@ -552,11 +739,72 @@ describe("CloseCardDispatchModal", () => {
     expect(closeCardDispatchMutate).toHaveBeenCalledWith({
       cardId: "card-1",
       input: {
-        executionRequestId: undefined,
+        executionRequestId: "req-42",
         reason: "Stop tracking",
         returnToPending: false,
       },
     });
+  });
+
+  it("blocks close submission via button and Enter when initialRequestId is missing or changes on the same card (R1 -> R2 and R1 -> null)", () => {
+    // 1. Missing initial executionRequestId -> blocked immediately, never sends undefined.
+    const emptyRender = renderWithQuery(
+      <CloseCardDispatchModal
+        card={makeCard({ dispatchManaged: true, currentExecutionRequestId: null })}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("No active dispatch")).toBeInTheDocument();
+    const emptyInput = screen.getByLabelText(/Close reason/i);
+    fireEvent.change(emptyInput, { target: { value: "Should not send" } });
+    const emptySubmit = screen.getByRole("button", { name: "Close dispatch" }) as HTMLButtonElement;
+    expect(emptySubmit.disabled).toBe(true);
+    fireEvent.click(emptySubmit);
+    fireEvent.keyDown(emptyInput, { key: "Enter" });
+    expect(closeCardDispatchMutate).not.toHaveBeenCalled();
+    emptyRender.unmount();
+
+    // 2. Opened for R1, then same card rerenders with R2 (replaced by another member's re-dispatch).
+    const qc = createTestQueryClient();
+    const r1Card = makeCard({ dispatchManaged: true, currentExecutionRequestId: "req-R1" });
+    const { rerender } = renderWithQuery(
+      <CloseCardDispatchModal card={r1Card} onClose={vi.fn()} />,
+      qc,
+    );
+    const reasonInput = screen.getByLabelText(/Close reason/i);
+    fireEvent.change(reasonInput, { target: { value: "Closing R1" } });
+    expect((screen.getByRole("button", { name: "Close dispatch" }) as HTMLButtonElement).disabled).toBe(false);
+
+    rerender(
+      <QueryClientProvider client={qc}>
+        <CloseCardDispatchModal
+          card={{ ...r1Card, currentExecutionRequestId: "req-R2" }}
+          onClose={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText("Dispatch changed")).toBeInTheDocument();
+    const r2Submit = screen.getByRole("button", { name: "Close dispatch" }) as HTMLButtonElement;
+    expect(r2Submit.disabled).toBe(true);
+    fireEvent.click(r2Submit);
+    fireEvent.keyDown(reasonInput, { key: "Enter" });
+    expect(closeCardDispatchMutate).not.toHaveBeenCalled();
+
+    // 3. Same card rerenders to null (R1 -> null, closed in background).
+    rerender(
+      <QueryClientProvider client={qc}>
+        <CloseCardDispatchModal
+          card={{ ...r1Card, currentExecutionRequestId: null }}
+          onClose={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText("Dispatch already closed")).toBeInTheDocument();
+    const nullSubmit = screen.getByRole("button", { name: "Close dispatch" }) as HTMLButtonElement;
+    expect(nullSubmit.disabled).toBe(true);
+    fireEvent.click(nullSubmit);
+    fireEvent.keyDown(reasonInput, { key: "Enter" });
+    expect(closeCardDispatchMutate).not.toHaveBeenCalled();
   });
 
   it("ignores IME-composing Enter without canceling native composition and submits cleanly on plain Enter", async () => {
@@ -587,7 +835,7 @@ describe("CloseCardDispatchModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("suppresses stale onClosed and onClose callbacks if CloseCardDispatchModal unmounts while request is in flight", async () => {
+  it("blocks all exit paths while closing and suppresses stale callbacks if unmounted in flight", async () => {
     let resolveClose!: (value: unknown) => void;
     closeCardDispatchMutate.mockImplementationOnce(() => new Promise((resolve) => { resolveClose = resolve; }));
 
@@ -603,6 +851,19 @@ describe("CloseCardDispatchModal", () => {
 
     fireEvent.change(screen.getByLabelText(/Close reason/i), { target: { value: "Canceling" } });
     fireEvent.click(screen.getByRole("button", { name: "Close dispatch" }));
+
+    // While closing, Cancel, Close (X), backdrop click, and Escape MUST all be blocked.
+    const cancelBtn = screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement;
+    const closeXBtn = screen.getByRole("button", { name: "Close" }) as HTMLButtonElement;
+    expect(cancelBtn.disabled).toBe(true);
+    expect(closeXBtn.disabled).toBe(true);
+
+    fireEvent.click(cancelBtn);
+    fireEvent.click(closeXBtn);
+    fireEvent.click(document.querySelector(".mdl-mask")!);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+
     unmount();
 
     resolveClose({ executionRequestId: "req-1", closeReason: "Canceling" });

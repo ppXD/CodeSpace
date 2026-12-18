@@ -1474,7 +1474,8 @@ html, body, * { scrollbar-width: thin; scrollbar-color: rgba(0, 0, 0, .16) trans
 .mdl-title { font-size: 16px; font-weight: 600; color: var(--ink); letter-spacing: -0.01em; line-height: 1.25; }
 .mdl-sub { font-size: 12.5px; color: var(--muted); margin-top: 3px; line-height: 1.45; }
 .mdl-x { appearance: none; border: 0; background: transparent; color: var(--muted); width: 28px; height: 28px; border-radius: 6px; display: grid; place-items: center; cursor: pointer; flex-shrink: 0; }
-.mdl-x:hover { background: rgba(0,0,0,.06); color: var(--ink); }
+.mdl-x:hover:not(:disabled) { background: rgba(0,0,0,.06); color: var(--ink); }
+.mdl-x:disabled { opacity: .45; cursor: not-allowed; }
 .mdl-body { flex: 1; overflow-y: auto; padding: 16px 22px; scrollbar-width: thin; scrollbar-color: rgba(0,0,0,.15) transparent; }
 .mdl-body::-webkit-scrollbar { width: 8px; }
 .mdl-body::-webkit-scrollbar-thumb { background: rgba(0,0,0,.15); border-radius: 4px; }
@@ -9264,6 +9265,11 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
 .brd-run-copy-btn:hover {
   border-color: var(--line-2);
   color: var(--ink);
+}
+
+.brd-run-copy-err {
+  font-size: 11px;
+  color: var(--warn);
 }
 
 .brd-dispatch-link {

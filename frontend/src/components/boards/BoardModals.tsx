@@ -93,6 +93,7 @@ export function ModalShell({
   onClose,
   foot,
   escapeDisabled,
+  closeDisabled,
   children,
 }: {
   title: string;
@@ -101,26 +102,34 @@ export function ModalShell({
   onClose: () => void;
   foot: ReactNode;
   escapeDisabled?: boolean;
+  closeDisabled?: boolean;
   children: ReactNode;
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && !escapeDisabled) onClose();
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && !escapeDisabled && !closeDisabled) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, escapeDisabled]);
+  }, [onClose, escapeDisabled, closeDisabled]);
 
   return createPortal(
     <>
-      <div className="mdl-mask" onClick={onClose} />
+      <div className="mdl-mask" onClick={() => { if (!closeDisabled) onClose(); }} />
       <div className="mdl" role="dialog" aria-modal="true" aria-label={title} style={{ width, maxWidth: "94vw" }}>
         <div className="mdl-head">
           <div className="mdl-title-wrap">
             <div className="mdl-title">{title}</div>
             {sub && <div className="mdl-sub">{sub}</div>}
           </div>
-          <button type="button" className="mdl-x" onClick={onClose} title="Close" aria-label="Close">
+          <button
+            type="button"
+            className="mdl-x"
+            disabled={closeDisabled}
+            onClick={() => { if (!closeDisabled) onClose(); }}
+            title="Close"
+            aria-label="Close"
+          >
             <Ic.X size={14} />
           </button>
         </div>

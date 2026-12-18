@@ -70,13 +70,14 @@ export function CardDetailDrawer({
   const detailRefetchRef = useRef(detailQuery.refetch);
   const freshTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   const [streamScopeCardId, setStreamScopeCardId] = useState(cardId);
   const [liveEvents, setLiveEvents] = useState<BoardCardEventDto[]>([]);
   const [freshEventIds, setFreshEventIds] = useState<ReadonlySet<string>>(() => new Set());
   const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
   const [activeModal, setActiveModal] = useState<ActiveDispatchModal>(null);
-  const [copiedRunId, setCopiedRunId] = useState(false);
+  const [copyRunState, setCopyRunState] = useState<"idle" | "copied" | "failed">("idle");
 
   if (streamScopeCardId !== cardId) {
     setStreamScopeCardId(cardId);
@@ -84,7 +85,7 @@ export function CardDetailDrawer({
     setFreshEventIds(new Set());
     setHasUnseenBelow(false);
     setActiveModal(null);
-    setCopiedRunId(false);
+    setCopyRunState("idle");
   }
 
   useEffect(() => {
@@ -92,8 +93,10 @@ export function CardDetailDrawer({
   }, [detailQuery.refetch]);
 
   useEffect(() => {
+    mountedRef.current = true;
     const timers = freshTimersRef.current;
     return () => {
+      mountedRef.current = false;
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
       if (copyTimerRef.current) {
@@ -238,17 +241,29 @@ export function CardDetailDrawer({
         ? "pending"
         : "closed";
 
+  const scheduleCopyReset = (ms: number) => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopyRunState("idle");
+    }, ms);
+  };
+
   const handleCopyRunId = async (runId: string) => {
+    if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
+      setCopyRunState("failed");
+      scheduleCopyReset(COPY_FEEDBACK_MS * 2);
+      return;
+    }
     try {
-      await navigator.clipboard?.writeText(runId);
-      setCopiedRunId(true);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => {
-        copyTimerRef.current = null;
-        setCopiedRunId(false);
-      }, COPY_FEEDBACK_MS);
+      await navigator.clipboard.writeText(runId);
+      if (!mountedRef.current) return;
+      setCopyRunState("copied");
+      scheduleCopyReset(COPY_FEEDBACK_MS);
     } catch {
-      // Clipboard may be unavailable in restricted contexts; leave code selectable.
+      if (!mountedRef.current) return;
+      setCopyRunState("failed");
+      scheduleCopyReset(COPY_FEEDBACK_MS * 2);
     }
   };
 
@@ -559,9 +574,14 @@ export function CardDetailDrawer({
                             aria-label="Copy agent run ID"
                             onClick={() => void handleCopyRunId(card.currentAgentRunId!)}
                           >
-                            {copiedRunId ? <Ic.Check size={11} /> : <Ic.Copy size={11} />}
-                            <span>{copiedRunId ? "Copied" : "Copy"}</span>
+                            {copyRunState === "copied" ? <Ic.Check size={11} /> : <Ic.Copy size={11} />}
+                            <span>{copyRunState === "copied" ? "Copied" : "Copy"}</span>
                           </button>
+                          {copyRunState === "failed" && (
+                            <span className="brd-run-copy-err" role="status">
+                              Clipboard unavailable — copy manually.
+                            </span>
+                          )}
                           {instanceHref ? (
                             <a
                               href={instanceHref}

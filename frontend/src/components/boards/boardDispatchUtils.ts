@@ -138,7 +138,8 @@ export function resolveActiveAgentName(card: BoardCardDto): string | null {
  */
 export function resolveQueuedTargetLabel(card: BoardCardDto): string | null {
   if (card.status !== "PendingDispatch") return null;
-  if (hasOpenWp5Dispatch(card)) {
+  if (card.dispatchManaged === true) {
+    if (!hasOpenWp5Dispatch(card)) return null;
     const instanceName = nonEmpty(card.targetAgentInstanceName);
     if (instanceName) return instanceName;
     if (card.dispatchMode === "Builtin") return "Builtin agent";
@@ -173,17 +174,21 @@ export function formatBoardTimestamp(iso: string): string {
   return d.toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 
+const WP5_WRITER_ROLES = new Set(["owner", "admin", "member"]);
+
 /**
- * Matches server board-dispatch member eligibility: excludes bots, deactivated accounts
- * (`effectivePermissions: []`), and Viewers without `boards.write` (while honoring global
- * Admin elevation reflected in `effectivePermissions`).
+ * Matches server WP5 claim & instance-auth eligibility (`AgentInstancePorts.Writers` and
+ * `BoardDispatchLifecycleService.IsWriterMemberAsync`): excludes bots, Viewers (including global
+ * Admins whose team role is Viewer, since current WP5 claim/auth checks require a writer team
+ * role), and deactivated accounts (`effectivePermissions: []`).
  */
 export function isEligibleBoardDispatchMember(member: TeamMemberSummary): boolean {
   if (member.isBot) return false;
+  if (!member.role || !WP5_WRITER_ROLES.has(member.role.toLowerCase())) return false;
   if (member.effectivePermissions != null) {
     return member.effectivePermissions.includes(TeamPermissions.BoardsWrite);
   }
-  return member.role !== null && member.role !== "Viewer";
+  return true;
 }
 
 /**
