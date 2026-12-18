@@ -6,6 +6,7 @@ using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.AgentRunLogging;
+using CodeSpace.Core.Services.Agents.Capture;
 using CodeSpace.Core.Services.Agents.Credentials.Broker;
 using CodeSpace.Core.Services.Agents.Harnesses.Claude;
 using CodeSpace.Core.Services.Agents.Harnesses.Codex;
@@ -1465,6 +1466,373 @@ public sealed class AgentRunReattachFlowTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(true, true)]   // missing out.log, DB already persisted turn.failed -> recovers Failed + exact error
+    [InlineData(false, true)]  // truncated out.log (< checkpoint), DB already persisted turn.failed -> recovers Failed + exact error
+    [InlineData(true, false)]  // missing out.log, DB lacks terminal failure -> fails closed (never Succeeded)
+    [InlineData(false, false)] // truncated out.log (< checkpoint), DB lacks terminal failure -> fails closed (never Succeeded)
+    public async Task Reattach_when_spool_prefix_is_missing_or_truncated_never_turns_run_into_succeeded(bool deleteSpool, bool persistedFailureInDb)
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        const string modelKey = "sk-missing-truncated-spool-key-4a8c1e";
+        const string sessionId = "019f01b0-6aad-72a0-a14e-1c9fc9d13890";
+        const string expectedError = "upstream gateway 503 service unavailable";
+        var harness = new CodexHarness();
+
+        var teamId = await SeedTeamAsync();
+        var credId = await SeedModelCredentialAsync(teamId, "OpenAI", modelKey);
+        Guid runId;
+        using (var scope = await WorkflowsTestSeed.BeginSeedOperatorScopeAsync(_fixture, teamId))
+        {
+            runId = (await scope.Resolve<IAgentRunService>().CreateAsync(
+                new AgentTask { Goal = "verify incomplete spool recovery", Harness = harness.Kind, Model = "gpt-5.4", ModelCredentialId = credId, TimeoutSeconds = 1800 },
+                teamId, null, null, iterationKey: "", cancellationToken: CancellationToken.None)).Id;
+        }
+        using (var scope = _fixture.BeginScope())
+            await scope.Resolve<IAgentRunService>().MarkRunningAsync(runId, CancellationToken.None);
+
+        var openingLine = "{\"type\":\"thread.started\",\"thread_id\":\"" + sessionId + "\"}";
+        var assistantLine = "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"working on task\"}}";
+        var failureLine = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"" + expectedError + "\"}}";
+        var fullSpoolText = openingLine + "\n" + assistantLine + "\n" + failureLine + "\n";
+        var checkpointOffset = System.Text.Encoding.UTF8.GetByteCount(fullSpoolText);
+
+        var spoolDir = NewSpoolDir();
+        var stdoutPath = Path.Combine(spoolDir, "out.log");
+        await File.WriteAllTextAsync(Path.Combine(spoolDir, "exit"), "0");
+        if (!deleteSpool)
+        {
+            // Truncate out.log strictly before the failure line and checkpoint offset.
+            await File.WriteAllTextAsync(stdoutPath, openingLine + "\n");
+            new FileInfo(stdoutPath).Length.ShouldBeLessThan(checkpointOffset);
+        }
+
+        var persistedEvents = new List<AgentEvent>();
+        persistedEvents.AddRange(harness.ParseEvents(openingLine));
+        persistedEvents.AddRange(harness.ParseEvents(assistantLine));
+        if (persistedFailureInDb)
+            persistedEvents.AddRange(harness.ParseEvents(failureLine));
+
+        var handle = new SandboxHandle
+        {
+            Kind = LocalProcessRunner.LocalKind,
+            ProcessId = 2147480091,
+            SpoolDirectory = spoolDir,
+            Deadline = DateTimeOffset.UtcNow.AddMinutes(10),
+            StdoutOffset = checkpointOffset,
+            InjectedKeyFingerprint = new SecretRedactor([modelKey]).Fingerprint,
+        };
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var svc = scope.Resolve<IAgentRunService>();
+            await svc.AppendEventsAsync(runId, persistedEvents, CancellationToken.None);
+            await svc.SetRunnerHandleAsync(runId, JsonSerializer.Serialize(handle, AgentJson.Options), CancellationToken.None);
+            await scope.Resolve<CodeSpaceDbContext>().Database.ExecuteSqlInterpolatedAsync($"UPDATE agent_run SET lease_expires_at = clock_timestamp() - interval '1 hour' WHERE id = {runId}");
+            _reservations[runId] = (await svc.ReserveReattachAsync(runId, CancellationToken.None)).ShouldNotBeNull();
+        }
+
+        await ReattachAsync(runId, harness);
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var svc = scope.Resolve<IAgentRunService>();
+            var run = await svc.GetAsync(runId, CancellationToken.None);
+            run.Status.ShouldBe(AgentRunStatus.Failed, "missing or truncated stdout spool before checkpoint must never resolve as Succeeded");
+
+            var result = JsonSerializer.Deserialize<AgentRunResult>(run.ResultJson!, AgentJson.Options).ShouldNotBeNull();
+            result.SessionId.ShouldBe(sessionId, "persisted run facts must still be recovered from durable events");
+
+            if (persistedFailureInDb)
+            {
+                run.Error.ShouldBe(expectedError);
+                result.ExitReason.ShouldBe("harness-reported-failure");
+            }
+            else
+            {
+                result.ExitReason.ShouldBe("reattach-spool-incomplete");
+                run.Error.ShouldNotBeNull().ShouldContain(checkpointOffset.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+
+            (await svc.GetEventsAsync(runId, teamId, 0, CancellationToken.None)).Count
+                .ShouldBe(persistedEvents.Count, "fallback reconstruction must not duplicate already-persisted events");
+        }
+    }
+
+    [Theory]
+    [InlineData(false)] // Direct resume from legacy mid-line checkpoint inside secret (native already at checkpoint)
+    [InlineData(true)]  // Native capture behind legacy mid-line checkpoint (backfill + resume without double-splicing)
+    public async Task Reattach_from_legacy_midline_checkpoint_inside_secret_redacts_across_boundary_without_leaks(bool nativeBehindCheckpoint)
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        const int readChunk = 8 * 1024 * 1024;
+        const string secret = "sk-legacy-midline-boundary-secret-7e3f1a9c5b2d";
+        var redactor = new SecretRedactor([secret]);
+
+        var teamId = await SeedTeamAsync();
+        var credId = await SeedModelCredentialAsync(teamId, "scripted-provider", secret);
+        var runId = await CreateRunWithCredentialAsync(teamId, credId);
+        using (var scope = _fixture.BeginScope())
+            await scope.Resolve<IAgentRunService>().MarkRunningAsync(runId, CancellationToken.None);
+
+        // Stage a legacy spool whose persisted StdoutOffset lands 12 characters into the secret on a >8 MiB line.
+        const string prefixLine = "prefix-line\n";
+        var longLineHead = new string('x', readChunk - 12);
+        var fullSpool = prefixLine + longLineHead + secret + "\npost-crash-line\n";
+        var legacyMidLineOffset = System.Text.Encoding.UTF8.GetByteCount(prefixLine) + readChunk;
+
+        var spoolDir = NewSpoolDir();
+        await File.WriteAllBytesAsync(Path.Combine(spoolDir, "out.log"), System.Text.Encoding.UTF8.GetBytes(fullSpool));
+        await File.WriteAllTextAsync(Path.Combine(spoolDir, "exit"), "0");
+
+        var harness = new ProjectingHarness("scripted-provider", "SCRIPTED_MODEL_KEY");
+        var handle = new SandboxHandle
+        {
+            Kind = LocalProcessRunner.LocalKind,
+            ProcessId = 2147480092,
+            SpoolDirectory = spoolDir,
+            Deadline = DateTimeOffset.UtcNow.AddMinutes(10),
+            StdoutOffset = legacyMidLineOffset,
+            InjectedKeyFingerprint = redactor.Fingerprint,
+        };
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var svc = scope.Resolve<IAgentRunService>();
+            await svc.SetRunnerHandleAsync(runId, JsonSerializer.Serialize(handle, AgentJson.Options), CancellationToken.None);
+
+            // Open a real native-record execution for this run:
+            //   - nativeBehindCheckpoint=true: 0 records persisted -> Reattach rewinds native to 0 and backfills [0, legacyMidLineOffset).
+            //   - nativeBehindCheckpoint=false: pre-checkpoint prefix already recorded -> Reattach resumes directly at legacyMidLineOffset.
+            var plane = scope.Resolve<INativeRecordPlane>();
+            var pump = await AgentNativeRecordPump.OpenAsync(
+                plane,
+                new NativeRecordCaptureRequest
+                {
+                    TeamId = teamId,
+                    AgentRunId = runId,
+                    HarnessTypeKey = AgentNativeRecordPump.HarnessTypeKeyOf(harness),
+                    ModelCallObservationCoverage = AgentNativeRecordPump.ModelCallObservationCoverageOf(harness),
+                    RunnerKind = LocalProcessRunner.LocalKind,
+                    RunnerLocatorJson = JsonSerializer.Serialize(new { spoolDirectory = spoolDir }, AgentJson.Options),
+                    WorkerFenceEpoch = 1,
+                    Channel = NativeRecordChannel.Stdout,
+                },
+                redactor,
+                NullLogger.Instance,
+                CancellationToken.None);
+
+            if (!nativeBehindCheckpoint)
+            {
+                var preStream = redactor.CreateFrameStream();
+                var preFrames = new List<SandboxOutputFrame>();
+                LocalProcessRunner.ReplayFrames(spoolDir, legacyMidLineOffset, preFrames.Add, CancellationToken.None);
+                foreach (var frame in preFrames)
+                {
+                    var redacted = preStream.Redact(frame.Text, frame.IsComplete);
+                    await pump.CaptureAsync(frame, redacted, harness, CancellationToken.None, parseLine: frame.IsComplete ? null : redacted);
+                }
+                await pump.FlushAsync(CancellationToken.None);
+            }
+
+            await scope.Resolve<CodeSpaceDbContext>().Database.ExecuteSqlInterpolatedAsync($"UPDATE agent_run SET lease_expires_at = clock_timestamp() - interval '1 hour' WHERE id = {runId}");
+            _reservations[runId] = (await svc.ReserveReattachAsync(runId, CancellationToken.None)).ShouldNotBeNull();
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var plane = scope.Resolve<INativeRecordPlane>();
+            await BuildExecutor(scope, harness, nativeRecords: plane).ReattachAsync(_reservations[runId], CancellationToken.None);
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var svc = scope.Resolve<IAgentRunService>();
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            var run = await svc.GetAsync(runId, CancellationToken.None);
+            run.Status.ShouldBe(AgentRunStatus.Succeeded, run.Error);
+
+            var result = JsonSerializer.Deserialize<AgentRunResult>(run.ResultJson!, AgentJson.Options).ShouldNotBeNull();
+            var transcript = result.TranscriptArtifactId is { } transcriptId
+                ? System.Text.Encoding.UTF8.GetString((await scope.Resolve<CodeSpace.Core.Services.Workflows.Artifacts.IArtifactStore>().GetBytesAsync(teamId, transcriptId, CancellationToken.None))!.Bytes)
+                : result.Transcript;
+
+            transcript.ShouldContain(SecretRedactor.Placeholder);
+            transcript.ShouldContain("post-crash-line");
+
+            var events = await svc.GetEventsAsync(runId, teamId, 0, CancellationToken.None);
+            events.ShouldContain(e => e.Text == "post-crash-line");
+
+            var nativeRecords = await db.WorkflowRunNativeRecord.AsNoTracking()
+                .Where(r => r.AgentRunId == runId)
+                .OrderBy(r => r.SourceOffsetBytes)
+                .ThenBy(r => r.Ordinal)
+                .ToListAsync();
+            nativeRecords.ShouldNotBeEmpty();
+
+            if (nativeBehindCheckpoint)
+            {
+                nativeRecords[0].SourceOffsetBytes.ShouldBe(0, "native backfill must start cleanly at byte 0");
+                nativeRecords.Select(r => r.SourceOffsetBytes).Distinct().Count().ShouldBe(nativeRecords.Count, "native backfill must not duplicate or double-splice ranges");
+            }
+
+            var persistedTexts = new List<string> { transcript, run.ResultJson ?? "" };
+            persistedTexts.AddRange(events.Select(e => e.Text ?? ""));
+            persistedTexts.AddRange(events.Select(e => e.DataJson ?? ""));
+            persistedTexts.AddRange(nativeRecords.Select(r => r.InlinePayload ?? ""));
+
+            foreach (var payload in persistedTexts)
+                for (var start = 0; start + 6 <= secret.Length; start++)
+                    payload.Contains(secret.Substring(start, 6), StringComparison.Ordinal)
+                        .ShouldBeFalse($"no fragment of the split secret ('{secret.Substring(start, 6)}') may leak into persisted transcript, native records, events, or result");
+        }
+    }
+
+    [Fact]
+    public async Task Protocol_colliding_secret_produces_identical_events_verdict_and_redaction_across_live_and_reattach()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        // A workflow secret whose literal value equals Codex's protocol event type ("turn.failed"):
+        //   - Live execution parses raw frames before redacting normalized events, so Kind remains Error and Status=Failed.
+        //   - Re-attach prefix replay must follow the exact same order, producing identical event kinds, terminal status,
+        //     and redacted error/event/transcript/native-record outputs without downgrading turn.failed to Warning.
+        const string collidingSecret = "turn.failed";
+        const string sessionId = "019f01b0-6aad-72a0-a14e-1c9fc9d13895";
+        var openingLine = "{\"type\":\"thread.started\",\"thread_id\":\"" + sessionId + "\"}";
+        var assistantLine = "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"before turn.failed check\"}}";
+        var failureLine = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"provider aborted at turn.failed\"}}";
+        var script = $"printf '%s\\n%s\\n%s\\n' '{openingLine}' '{assistantLine}' '{failureLine}'; exit 0";
+
+        var teamId = await SeedTeamAsync();
+        var liveHarness = new ScriptedCodexHarness(script);
+
+        // 1. Live execution through ExecuteAsync (Goal embeds collidingSecret so AgentTaskSecrets seals and re-opens it,
+        //    matching real workflow secret staging).
+        Guid liveRunId;
+        using (var scope = await WorkflowsTestSeed.BeginSeedOperatorScopeAsync(_fixture, teamId))
+        {
+            liveRunId = (await scope.Resolve<IAgentRunService>().CreateAsync(
+                new AgentTask { Goal = $"live check with {collidingSecret}", Harness = liveHarness.Kind, Model = "gpt-5.4", TimeoutSeconds = 60, WorkflowSecrets = [collidingSecret] },
+                teamId, null, null, iterationKey: "", cancellationToken: CancellationToken.None)).Id;
+        }
+        using (var scope = _fixture.BeginScope())
+            await BuildExecutor(scope, liveHarness, nativeRecords: scope.Resolve<INativeRecordPlane>(), sealer: GatedSealer(scope, everyLiveWorkerReadsSealedPayloads: true))
+                .ExecuteAsync(liveRunId, CancellationToken.None);
+
+        // 2. Re-attach execution after the exact same spool was already checkpointed at EOF.
+        Guid reattachRunId;
+        using (var scope = await WorkflowsTestSeed.BeginSeedOperatorScopeAsync(_fixture, teamId))
+        {
+            reattachRunId = (await scope.Resolve<IAgentRunService>().CreateAsync(
+                new AgentTask { Goal = $"reattach check with {collidingSecret}", Harness = liveHarness.Kind, Model = "gpt-5.4", TimeoutSeconds = 60, WorkflowSecrets = [collidingSecret] },
+                teamId, null, null, iterationKey: "", cancellationToken: CancellationToken.None)).Id;
+        }
+        using (var scope = _fixture.BeginScope())
+            await scope.Resolve<IAgentRunService>().MarkRunningAsync(reattachRunId, CancellationToken.None);
+
+        var spoolDir = NewSpoolDir();
+        var fullSpool = openingLine + "\n" + assistantLine + "\n" + failureLine + "\n";
+        var eofOffset = System.Text.Encoding.UTF8.GetByteCount(fullSpool);
+        await File.WriteAllTextAsync(Path.Combine(spoolDir, "out.log"), fullSpool);
+        await File.WriteAllTextAsync(Path.Combine(spoolDir, "exit"), "0");
+
+        var redactor = new SecretRedactor([collidingSecret]);
+        var prePersisted = new[] { openingLine, assistantLine, failureLine }
+            .SelectMany(line => liveHarness.ParseEvents(line))
+            .Select(ev => new AgentEvent
+            {
+                Kind = ev.Kind,
+                Text = redactor.Redact(ev.Text),
+                Data = ev.Data is { } d ? JsonDocument.Parse(redactor.Redact(d.GetRawText())).RootElement.Clone() : null,
+            })
+            .ToList();
+
+        var reattachHandle = new SandboxHandle
+        {
+            Kind = LocalProcessRunner.LocalKind,
+            ProcessId = 2147480093,
+            SpoolDirectory = spoolDir,
+            Deadline = DateTimeOffset.UtcNow.AddMinutes(10),
+            StdoutOffset = eofOffset,
+            InjectedKeyFingerprint = redactor.Fingerprint,
+        };
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var svc = scope.Resolve<IAgentRunService>();
+            var seeded = await svc.GetAsync(reattachRunId, CancellationToken.None);
+            seeded.SealedTaskCiphertext.ShouldNotBeNull("precondition: workflow secret is sealed on the run row so re-attach rebuilds the matching redactor");
+            await svc.AppendEventsAsync(reattachRunId, prePersisted, CancellationToken.None);
+            await svc.SetRunnerHandleAsync(reattachRunId, JsonSerializer.Serialize(reattachHandle, AgentJson.Options), CancellationToken.None);
+            await scope.Resolve<CodeSpaceDbContext>().Database.ExecuteSqlInterpolatedAsync($"UPDATE agent_run SET lease_expires_at = clock_timestamp() - interval '1 hour' WHERE id = {reattachRunId}");
+            _reservations[reattachRunId] = (await svc.ReserveReattachAsync(reattachRunId, CancellationToken.None)).ShouldNotBeNull();
+        }
+
+        using (var scope = _fixture.BeginScope())
+            await BuildExecutor(scope, liveHarness, nativeRecords: scope.Resolve<INativeRecordPlane>(), sealer: GatedSealer(scope, everyLiveWorkerReadsSealedPayloads: true))
+                .ReattachAsync(_reservations[reattachRunId], CancellationToken.None);
+
+        // 3. Compare live vs re-attach outcomes, events, and redaction.
+        using (var scope = _fixture.BeginScope())
+        {
+            var svc = scope.Resolve<IAgentRunService>();
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            var liveRun = await svc.GetAsync(liveRunId, CancellationToken.None);
+            var reattachRun = await svc.GetAsync(reattachRunId, CancellationToken.None);
+
+            liveRun.Status.ShouldBe(AgentRunStatus.Failed);
+            reattachRun.Status.ShouldBe(liveRun.Status, "re-attach must land on the exact same Failed status as live execution");
+            liveRun.Error.ShouldBe("provider aborted at ***");
+            reattachRun.Error.ShouldBe(liveRun.Error, "re-attach must recover the exact same redacted error text");
+
+            var liveResult = JsonSerializer.Deserialize<AgentRunResult>(liveRun.ResultJson!, AgentJson.Options).ShouldNotBeNull();
+            var reattachResult = JsonSerializer.Deserialize<AgentRunResult>(reattachRun.ResultJson!, AgentJson.Options).ShouldNotBeNull();
+            liveResult.ExitReason.ShouldBe("harness-reported-failure");
+            reattachResult.ExitReason.ShouldBe(liveResult.ExitReason);
+            liveResult.SessionId.ShouldBe(sessionId);
+            reattachResult.SessionId.ShouldBe(liveResult.SessionId);
+
+            var liveEvents = await svc.GetEventsAsync(liveRunId, teamId, 0, CancellationToken.None);
+            var reattachEvents = await svc.GetEventsAsync(reattachRunId, teamId, 0, CancellationToken.None);
+
+            liveEvents.Select(e => e.Kind).ShouldBe([AgentEventKind.Started, AgentEventKind.AssistantMessage, AgentEventKind.Error]);
+            reattachEvents.Select(e => (e.Kind, e.Text, e.DataJson)).ShouldBe(liveEvents.Select(e => (e.Kind, e.Text, e.DataJson)));
+
+            var liveNative = await db.WorkflowRunNativeRecord.AsNoTracking().Where(r => r.AgentRunId == liveRunId).ToListAsync();
+            liveNative.ShouldNotBeEmpty();
+
+            var allPersisted = new List<string> { liveRun.ResultJson ?? "", reattachRun.ResultJson ?? "", liveResult.Transcript, reattachResult.Transcript };
+            allPersisted.AddRange(liveEvents.Select(e => e.Text ?? ""));
+            allPersisted.AddRange(liveEvents.Select(e => e.DataJson ?? ""));
+            allPersisted.AddRange(reattachEvents.Select(e => e.Text ?? ""));
+            allPersisted.AddRange(reattachEvents.Select(e => e.DataJson ?? ""));
+            allPersisted.AddRange(liveNative.Select(r => r.InlinePayload ?? ""));
+
+            foreach (var payload in allPersisted)
+                payload.ShouldNotContain(collidingSecret, customMessage: "the protocol-colliding secret must remain redacted in all persisted artifacts");
+        }
+    }
+
+    /// <summary>Runs a scripted shell command while delegating event parsing, run-fact keys, and result folding to the real <see cref="CodexHarness"/>.</summary>
+    private sealed class ScriptedCodexHarness(string script) : IAgentHarness, IAgentHarnessRunFactKeys
+    {
+        private readonly CodexHarness _codex = new();
+
+        public string Kind => _codex.Kind;
+        public string Version => _codex.Version;
+        public IReadOnlyList<string> Models => _codex.Models;
+        public AgentRunFactKeys RunFactKeys => _codex.RunFactKeys;
+
+        public SandboxSpec BuildInvocation(AgentTask task) =>
+            new() { Command = "/bin/sh", Args = ["-c", script], WorkingDirectory = task.WorkspaceDirectory, TimeoutSeconds = task.TimeoutSeconds };
+
+        public IReadOnlyList<AgentEvent> ParseEvents(string rawLine) => _codex.ParseEvents(rawLine);
+        public IAgentEventFolder CreateFolder() => _codex.CreateFolder();
+    }
+
     private sealed class TagExtractingScriptedHarness : IAgentHarness
     {
         public string Kind => "scripted";
@@ -1515,7 +1883,7 @@ public sealed class AgentRunReattachFlowTests : IDisposable
         await BuildExecutor(scope, harness, logCapture, credentialBroker: credentialBroker, sealer: sealer).ReattachAsync(_reservations[runId], CancellationToken.None);
     }
 
-    private static AgentRunExecutor BuildExecutor(ILifetimeScope scope, IAgentHarness harness, IAgentRunLogCaptureBridge? logCapture = null, IAgentRunService? runs = null, CodeSpace.Core.Services.Agents.Credentials.IModelCredentialBroker? credentialBroker = null, WorkflowSensitivePayloadSealer? sealer = null)
+    private static AgentRunExecutor BuildExecutor(ILifetimeScope scope, IAgentHarness harness, IAgentRunLogCaptureBridge? logCapture = null, IAgentRunService? runs = null, CodeSpace.Core.Services.Agents.Credentials.IModelCredentialBroker? credentialBroker = null, WorkflowSensitivePayloadSealer? sealer = null, INativeRecordPlane? nativeRecords = null)
     {
         return new AgentRunExecutor(
             runs ?? scope.Resolve<IAgentRunService>(),
@@ -1535,6 +1903,7 @@ public sealed class AgentRunReattachFlowTests : IDisposable
             scope.Resolve<IEnumerable<CodeSpace.Core.Services.Agents.Publish.IPublishGuard>>(),
             NullLogger<AgentRunExecutor>.Instance,
             logCapture,
+            nativeRecords: nativeRecords,
             credentialBroker: credentialBroker,
             logs: scope.Resolve<CodeSpace.Core.Services.Agents.AgentRunLogging.IAgentRunLogService>(),
             sealer: sealer);

@@ -228,24 +228,24 @@ internal sealed class AgentNativeRecordPump
     /// that succeeds, and would do it differently depending on whether the plane is deployed.
     /// </summary>
     internal async Task<NativeFrame> CaptureAsync(string rawLine, string redactedLine, IAgentHarness harness, CancellationToken cancellationToken)
-        => await CaptureAsync(rawLine, redactedLine, harness, null, backfill: false, propagateParserFailure: true, cancellationToken).ConfigureAwait(false);
+        => await CaptureAsync(rawLine, redactedLine, harness, null, backfill: false, propagateParserFailure: true, parseLine: null, cancellationToken).ConfigureAwait(false);
 
     /// <summary>Capture durable stdout using the source reader's exact range; no source position is reconstructed from decoded text.</summary>
-    internal async Task<NativeFrame> CaptureAsync(SandboxOutputFrame output, string redactedLine, IAgentHarness harness, CancellationToken cancellationToken)
-        => await CaptureAsync(output.Text, redactedLine, harness, output, backfill: false, propagateParserFailure: true, cancellationToken).ConfigureAwait(false);
+    internal async Task<NativeFrame> CaptureAsync(SandboxOutputFrame output, string redactedLine, IAgentHarness harness, CancellationToken cancellationToken, string? parseLine = null)
+        => await CaptureAsync(output.Text, redactedLine, harness, output, backfill: false, propagateParserFailure: true, parseLine, cancellationToken).ConfigureAwait(false);
 
     /// <summary>
     /// Recover a durable frame below the persisted application-output head. Parsing is repeated only to restore the
     /// native plane's projections; its result is never emitted to the normalized log/folder/transcript, and a
     /// non-deterministic parser failure is contained because replay work must not change the already-consumed run.
     /// </summary>
-    internal async Task<NativeFrame> CaptureBackfillAsync(SandboxOutputFrame output, string redactedLine, IAgentHarness harness, CancellationToken cancellationToken)
+    internal async Task<NativeFrame> CaptureBackfillAsync(SandboxOutputFrame output, string redactedLine, IAgentHarness harness, CancellationToken cancellationToken, string? parseLine = null)
     {
-        var frame = await CaptureAsync(output.Text, redactedLine, harness, output, backfill: true, propagateParserFailure: false, cancellationToken).ConfigureAwait(false);
+        var frame = await CaptureAsync(output.Text, redactedLine, harness, output, backfill: true, propagateParserFailure: false, parseLine, cancellationToken).ConfigureAwait(false);
         return frame;
     }
 
-    private async Task<NativeFrame> CaptureAsync(string rawLine, string redactedLine, IAgentHarness harness, SandboxOutputFrame? output, bool backfill, bool propagateParserFailure, CancellationToken cancellationToken)
+    private async Task<NativeFrame> CaptureAsync(string rawLine, string redactedLine, IAgentHarness harness, SandboxOutputFrame? output, bool backfill, bool propagateParserFailure, string? parseLine, CancellationToken cancellationToken)
     {
         await FlushForModeAsync(backfill, cancellationToken).ConfigureAwait(false);
         await FlushIfFullAsync(cancellationToken).ConfigureAwait(false);
@@ -258,7 +258,7 @@ internal sealed class AgentNativeRecordPump
 
         try
         {
-            var parsed = harness.ParseEvents(rawLine);
+            var parsed = harness.ParseEvents(parseLine ?? rawLine);
 
             if (frame is not null) _records.Add(Captured(frame, parsed.Count > 0, null));
 

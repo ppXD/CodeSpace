@@ -1101,20 +1101,53 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         var writer = NewEventWriter(context.Owner, context.TeamId);   // same batched-append + flush-at-checkpoint path as the live tail
         var native = await OpenResumedCaptureAsync(context, redactor, cancellationToken).ConfigureAwait(false);   // G1: the RESUMED frame stream of the same process, continuing its source cursor and the execution's reduction
         var applicationSourceHead = context.Handle.StdoutOffset;
-        var frames = redactor.CreateFrameStream();   // a line the reader cut is redacted with its continuation, as on the live tail
+        var liveReplayStartOffset = Math.Min(applicationSourceHead, native.ReplayStartOffset);
+        var frames = redactor.CreateFrameStream();   // primed through liveReplayStartOffset so legacy mid-line checkpoints preserve _carry across the boundary
+        var liveHadIncompleteLine = false;
+        var prefixReplay = new LocalProcessRunner.SpoolReplayResult(applicationSourceHead, true);
 
-        // Reconstruct the in-memory harness folder and run facts for the already-checkpointed prefix
-        // [0, applicationSourceHead) before tailing the remainder. Those bytes are already durable in agent_run_event
-        // (so they must not be re-emitted to writer, transcript, or native capture), yet crashing after a checkpoint
-        // — including a terminal drain checkpoint at EOF — would otherwise leave folder/facts empty and misclassify a
-        // harness-reported failure (Codex turn.failed, Claude is_error) with exit code 0 as Succeeded.
+        // Reconstruct the in-memory harness folder and run facts for [0, applicationSourceHead) and prime the live
+        // redaction stream through [0, liveReplayStartOffset) before tailing the remainder. Those bytes are already
+        // durable in agent_run_event (so they must not be re-emitted to writer, transcript, or native capture), yet
+        // crashing after a checkpoint — including a terminal drain checkpoint at EOF — would otherwise leave
+        // folder/facts empty and misclassify a harness-reported failure (Codex turn.failed, Claude is_error) with
+        // exit code 0 as Succeeded. If the spool is missing or truncated before applicationSourceHead, reconstruct
+        // from persisted non-system events and refuse to certify Succeeded without a complete spool.
         if (applicationSourceHead > 0)
-            ReplayCheckpointPrefix(context.Handle.SpoolDirectory, applicationSourceHead, redactor, context.Harness, folder, facts, cancellationToken);
+        {
+            (prefixReplay, liveHadIncompleteLine) = ReplayCheckpointPrefix(
+                context.Handle.SpoolDirectory,
+                liveReplayStartOffset,
+                applicationSourceHead,
+                redactor,
+                context.Harness,
+                frames,
+                folder,
+                facts,
+                cancellationToken);
+
+            if (!prefixReplay.ReachedTarget)
+            {
+                folder = context.Harness.CreateFolder();
+                facts = AgentRunFacts.For(context.Harness);
+                var replayedEvents = await ReplayPersistedEventsAsync(context.RunId, context.TeamId, folder, facts, cancellationToken).ConfigureAwait(false);
+                _logger.LogWarning(
+                    "Agent run {RunId}: durable stdout spool only reached byte {Reached} of persisted checkpoint {Checkpoint}; reconstructed fold state from {ReplayedEvents} persisted event(s)",
+                    context.RunId,
+                    prefixReplay.ReachedOffset,
+                    applicationSourceHead,
+                    replayedEvents);
+            }
+        }
 
         async Task PersistFrameAsync(SandboxOutputFrame output)
         {
+            var wasSplitLine = !output.IsComplete || liveHadIncompleteLine;
+            liveHadIncompleteLine = !output.IsComplete;
+
             var line = output.Text;
             var redactedLine = frames.Redact(line, output.IsComplete);
+            var parseLine = wasSplitLine ? redactedLine : null;
 
             // A best-effort native flush may have failed after the normalized events were durable and before this
             // source head was checkpointed. Rewind the reader to the plane head to recover those native frames, but do
@@ -1122,7 +1155,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             // and facts were already reconstructed from [0, applicationSourceHead) by ReplayCheckpointPrefix).
             if (output.SourceStartOffsetBytes < applicationSourceHead)
             {
-                var backfill = await native.CaptureBackfillAsync(output, redactedLine, context.Harness, cancellationToken).ConfigureAwait(false);
+                var backfill = await native.CaptureBackfillAsync(output, redactedLine, context.Harness, cancellationToken, parseLine).ConfigureAwait(false);
                 foreach (var normalized in backfill.Events)
                 {
                     var redacted = Redact(normalized, redactor);
@@ -1131,9 +1164,10 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
                 return;
             }
 
-            await transcript.AppendLineAsync(redactedLine, cancellationToken).ConfigureAwait(false);
+            if (output.SourceEndOffsetBytes > output.SourceStartOffsetBytes || redactedLine.Length > 0)
+                await transcript.AppendLineAsync(redactedLine, cancellationToken).ConfigureAwait(false);
 
-            var frame = await native.CaptureAsync(output, redactedLine, context.Harness, cancellationToken).ConfigureAwait(false);
+            var frame = await native.CaptureAsync(output, redactedLine, context.Harness, cancellationToken, parseLine).ConfigureAwait(false);
 
             foreach (var normalized in frame.Events)
             {
@@ -1158,7 +1192,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         {
             sandbox = await capture.ObserveAsync((capturedHandle, token) =>
             {
-                var replayHandle = capturedHandle with { StdoutOffset = Math.Min(capturedHandle.StdoutOffset, native.ReplayStartOffset) };
+                var replayHandle = capturedHandle with { StdoutOffset = liveReplayStartOffset };
                 return context.Durable.AttachAsync(replayHandle, (frame, _) => PersistFrameAsync(frame), token, CheckpointHandleOffset(context.Owner, capturedHandle, new HarnessSinks(writer, native, CheckpointTickFor(context.Task, new SessionCheckpointTick(context.TeamId, context.Harness, context.Task.WorkspaceDirectory, facts, redactor)))));
             }, cancellationToken).ConfigureAwait(false);
         }
@@ -1182,7 +1216,22 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
 
         ReportUnestablishedFacts(context.Harness, facts, context.RunId);
 
-        var result = await AttachTranscriptAsync(_artifacts, MapSandboxResult(Redacted(sandbox, redactor), folder, facts), context.TeamId, transcript, cancellationToken).ConfigureAwait(false);
+        var folded = MapSandboxResult(Redacted(sandbox, redactor), folder, facts);
+
+        // Fail closed when the spool prefix was missing or truncated before the persisted checkpoint: if persisted
+        // events already proved a failure, keep that recovered verdict and error text; otherwise refuse to certify
+        // Succeeded because uncheckpointed or missing output could have contained a harness-reported failure.
+        if (!prefixReplay.ReachedTarget && folded.Status == AgentRunStatus.Succeeded)
+        {
+            folded = folded with
+            {
+                Status = AgentRunStatus.Failed,
+                ExitReason = "reattach-spool-incomplete",
+                Error = $"The durable stdout spool was incomplete before checkpoint offset {applicationSourceHead} (reached {prefixReplay.ReachedOffset} bytes); completion could not be verified reliably.",
+            };
+        }
+
+        var result = await AttachTranscriptAsync(_artifacts, folded, context.TeamId, transcript, cancellationToken).ConfigureAwait(false);
 
         // Capture the resumable session transcript here too — a run that completes via durable re-attach (worker restart
         // mid-run) is exactly the durability case continuity serves; the config home still lives under the handle's spool.
@@ -1190,25 +1239,127 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
     }
 
     /// <summary>
-    /// Replay the already-checkpointed spool prefix <c>[0, applicationSourceHead)</c> through the verified redactor and
-    /// harness parser into <paramref name="folder"/> and <paramref name="facts"/> only — never into the append-only
-    /// event writer, transcript spool, or native-record plane.
+    /// Replay the already-checkpointed spool prefix <c>[0, applicationSourceHead)</c> into <paramref name="folder"/>
+    /// and <paramref name="facts"/> while priming <paramref name="liveFrames"/> through <c>[0, liveReplayStartOffset)</c>
+    /// (the exact byte offset where <see cref="ISandboxDurableRunner.AttachAsync"/> resumes) without touching the
+    /// append-only event writer, transcript spool, or native-record plane. Whole lines are parsed raw before redacting
+    /// normalized events, matching live execution so a secret colliding with a protocol field never alters event kinds;
+    /// split multi-chunk lines parse the streaming-redacted frame so no split secret fragment can enter events.
     /// </summary>
-    private static void ReplayCheckpointPrefix(string spoolDirectory, long applicationSourceHead, SecretRedactor redactor, IAgentHarness harness, IAgentEventFolder folder, AgentRunFacts facts, CancellationToken cancellationToken)
+    private static (LocalProcessRunner.SpoolReplayResult Replay, bool LiveHadIncompleteLine) ReplayCheckpointPrefix(
+        string spoolDirectory,
+        long liveReplayStartOffset,
+        long applicationSourceHead,
+        SecretRedactor redactor,
+        IAgentHarness harness,
+        SecretFrameRedactionStream liveFrames,
+        IAgentEventFolder folder,
+        AgentRunFacts facts,
+        CancellationToken cancellationToken)
     {
-        var prefixFrames = redactor.CreateFrameStream();
+        var liveHadIncompleteLine = false;
 
-        LocalProcessRunner.ReplayFrames(spoolDirectory, applicationSourceHead, output =>
+        void FoldFrame(SandboxOutputFrame output, SecretFrameRedactionStream stream, ref bool hadIncompleteLine)
         {
-            var redactedLine = prefixFrames.Redact(output.Text, output.IsComplete);
+            var wasSplitLine = !output.IsComplete || hadIncompleteLine;
+            hadIncompleteLine = !output.IsComplete;
 
-            foreach (var normalized in harness.ParseEvents(redactedLine))
+            var redactedLine = stream.Redact(output.Text, output.IsComplete);
+            var parseInput = wasSplitLine ? redactedLine : output.Text;
+
+            foreach (var normalized in harness.ParseEvents(parseInput))
             {
                 var redacted = Redact(normalized, redactor);
                 folder.Add(redacted);
                 facts.Add(redacted);
             }
-        }, cancellationToken);
+        }
+
+        var span1 = LocalProcessRunner.ReplayFrames(
+            spoolDirectory,
+            0,
+            liveReplayStartOffset,
+            output => FoldFrame(output, liveFrames, ref liveHadIncompleteLine),
+            cancellationToken);
+
+        if (!span1.ReachedTarget || liveReplayStartOffset >= applicationSourceHead)
+            return (span1, liveHadIncompleteLine);
+
+        // Native capture is behind applicationSourceHead: fold [liveReplayStartOffset, applicationSourceHead) with a
+        // cloned redaction stream so liveFrames stays positioned at liveReplayStartOffset for AttachAsync's backfill.
+        var span2Frames = liveFrames.Clone();
+        var span2HadIncompleteLine = liveHadIncompleteLine;
+        var span2 = LocalProcessRunner.ReplayFrames(
+            spoolDirectory,
+            liveReplayStartOffset,
+            applicationSourceHead,
+            output => FoldFrame(output, span2Frames, ref span2HadIncompleteLine),
+            cancellationToken);
+
+        return (span2, liveHadIncompleteLine);
+    }
+
+    /// <summary>
+    /// Fallback reconstruction when the durable stdout spool is missing or truncated before the persisted checkpoint:
+    /// fold already-persisted non-system <c>agent_run_event</c> rows in ascending sequence order in bounded pages so
+    /// previously persisted harness errors and run facts still survive recovery.
+    /// </summary>
+    private async Task<int> ReplayPersistedEventsAsync(Guid runId, Guid teamId, IAgentEventFolder folder, AgentRunFacts facts, CancellationToken cancellationToken)
+    {
+        const int pageSize = 512;
+        var afterSequence = 0L;
+        var replayed = 0;
+
+        var owned = await _db.AgentRun.AsNoTracking()
+            .AnyAsync(r => r.Id == runId && r.TeamId == teamId, cancellationToken).ConfigureAwait(false);
+        if (!owned) return 0;
+
+        while (true)
+        {
+            var page = await _db.AgentRunEvent.AsNoTracking()
+                .Where(e => e.AgentRunId == runId && e.Sequence > afterSequence && e.WriterKind != "system")
+                .OrderBy(e => e.Sequence)
+                .Take(pageSize)
+                .ToListAsync(cancellationToken).ConfigureAwait(false);
+
+            if (page.Count == 0) break;
+
+            foreach (var stored in page)
+            {
+                afterSequence = stored.Sequence;
+                var replayedEvent = await MaterializePersistedEventAsync(stored, teamId, facts, cancellationToken).ConfigureAwait(false);
+                folder.Add(replayedEvent);
+                facts.Add(replayedEvent);
+                replayed++;
+            }
+
+            if (page.Count < pageSize) break;
+        }
+
+        return replayed;
+    }
+
+    private async Task<AgentEvent> MaterializePersistedEventAsync(AgentRunEvent stored, Guid teamId, AgentRunFacts facts, CancellationToken cancellationToken)
+    {
+        if (stored.DataJson is { Length: > 0 } || stored.DataArtifactId is not { } artifactId)
+            return ReplayedEvent(stored);
+
+        var needsPayload = stored.Kind is AgentEventKind.Error or AgentEventKind.Completed or AgentEventKind.Started
+                           || facts.SessionId is null
+                           || facts.Model is null;
+        if (!needsPayload)
+            return ReplayedEvent(stored);
+
+        try
+        {
+            var payload = await _offloader.ResolveAsync(teamId, null, artifactId, cancellationToken).ConfigureAwait(false);
+            return payload is { Length: > 0 } ? ReplayedEvent(stored.Kind, stored.Text, payload) : ReplayedEvent(stored);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Agent run {RunId}: could not resolve offloaded payload for persisted event {EventId} during re-attach fallback; retaining event kind and text", stored.AgentRunId, stored.Id);
+            return ReplayedEvent(stored);
+        }
     }
 
     /// <summary>
@@ -4639,23 +4790,31 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         var writer = NewEventWriter(context.Owner, context.TeamId);   // batches the DB inserts; flushed at each spool checkpoint + once at the end
         var native = await OpenNativeCaptureAsync(context, cancellationToken).ConfigureAwait(false);   // G1: the lossless frame plane, dual-written beside the log; a plane that won't open leaves this path unchanged
         var frames = context.Redactor.CreateFrameStream();   // a line longer than one read pass arrives cut; its two frames must not each keep half of a key
+        var hadIncompleteLine = false;
 
         async Task PersistAsync(string line, SandboxOutputFrame? output)
         {
-            var redactedLine = frames.Redact(line, output?.IsComplete ?? true);
+            var isComplete = output?.IsComplete ?? true;
+            var wasSplitLine = !isComplete || hadIncompleteLine;
+            hadIncompleteLine = !isComplete;
+
+            var redactedLine = frames.Redact(line, isComplete);
 
             // Capture the faithful transcript FIRST — redact the raw line, then keep it whether or not ParseEvents
             // surfaces any event. ParseEvents drops blank/unrecognized lines; the transcript keeps them so a replay
-            // is exact. Redacted before it's held, so no secret reaches the offloaded artifact.
-            await context.Transcript.AppendLineAsync(redactedLine, cancellationToken).ConfigureAwait(false);
+            // is exact. Redacted before it's held, so no secret reaches the offloaded artifact. A zero-byte terminal
+            // completion frame only writes when the redactor flushed held-back carry text.
+            if (output is not { } framed || framed.SourceEndOffsetBytes > framed.SourceStartOffsetBytes || redactedLine.Length > 0)
+                await context.Transcript.AppendLineAsync(redactedLine, cancellationToken).ConfigureAwait(false);
 
             // The redacted frame becomes its own durable record BEFORE the harness is asked to interpret it, so a line
             // ParseEvents DROPS is still recorded (which is the whole point — the normalized log has no row for a
             // native class the adapter never learned). The pump owns the parse from here, and owns it TRANSPARENTLY:
             // a parser that throws gets its record marked normalization-failed and the throw is then re-raised, so
             // this loop fails exactly where `foreach (var e in Harness.ParseEvents(line))` used to.
+            var parseLine = wasSplitLine ? redactedLine : null;
             var frame = output is { } source
-                ? await native.CaptureAsync(source, redactedLine, context.Harness, cancellationToken).ConfigureAwait(false)
+                ? await native.CaptureAsync(source, redactedLine, context.Harness, cancellationToken, parseLine).ConfigureAwait(false)
                 : await native.CaptureAsync(line, redactedLine, context.Harness, cancellationToken).ConfigureAwait(false);
 
             // ONE native line can carry several content blocks (reasoning + tool_use + text) → several events, in

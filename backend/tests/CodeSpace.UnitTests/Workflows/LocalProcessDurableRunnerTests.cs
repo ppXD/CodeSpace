@@ -2505,8 +2505,9 @@ public sealed class LocalProcessDurableRunnerTests : IDisposable
         File.WriteAllBytes(Path.Combine(spoolDir, "out.log"), Encoding.UTF8.GetBytes(part1 + part2 + tail));
 
         var replayed = new List<SandboxOutputFrame>();
-        LocalProcessRunner.ReplayFrames(spoolDir, prefixLength, replayed.Add, CancellationToken.None);
+        var fullResult = LocalProcessRunner.ReplayFrames(spoolDir, prefixLength, replayed.Add, CancellationToken.None);
 
+        fullResult.ShouldBe(new LocalProcessRunner.SpoolReplayResult(prefixLength, true));
         replayed.Count.ShouldBe(3);
         replayed[0].IsComplete.ShouldBeFalse();
         replayed[1].IsComplete.ShouldBeTrue();
@@ -2520,15 +2521,92 @@ public sealed class LocalProcessDurableRunnerTests : IDisposable
         var eofBytes = Encoding.UTF8.GetBytes("{\"type\":\"turn.failed\"}");
         File.WriteAllBytes(Path.Combine(eofSpool, "out.log"), eofBytes);
         var eofFrames = new List<SandboxOutputFrame>();
-        LocalProcessRunner.ReplayFrames(eofSpool, eofBytes.Length, eofFrames.Add, CancellationToken.None);
+        var eofResult = LocalProcessRunner.ReplayFrames(eofSpool, eofBytes.Length, eofFrames.Add, CancellationToken.None);
+        eofResult.ShouldBe(new LocalProcessRunner.SpoolReplayResult(eofBytes.Length, true));
         eofFrames.ShouldHaveSingleItem().ShouldBe(new SandboxOutputFrame("{\"type\":\"turn.failed\"}", 0, eofBytes.Length, true));
 
         // Legacy mid-line cap strictly before EOF keeps IsComplete=false so frame redaction holds its carry.
         var partialSpool = TempDir();
         File.WriteAllBytes(Path.Combine(partialSpool, "out.log"), Encoding.UTF8.GetBytes("head-secret-tail\n"));
         var partialFrames = new List<SandboxOutputFrame>();
-        LocalProcessRunner.ReplayFrames(partialSpool, 11, partialFrames.Add, CancellationToken.None);
+        var partialResult = LocalProcessRunner.ReplayFrames(partialSpool, 11, partialFrames.Add, CancellationToken.None);
+        partialResult.ShouldBe(new LocalProcessRunner.SpoolReplayResult(11, true));
         partialFrames.ShouldHaveSingleItem().ShouldBe(new SandboxOutputFrame("head-secret", 0, 11, false));
+
+        // Missing spool file reports incomplete replay at byte 0.
+        var missingSpool = TempDir();
+        var missingFrames = new List<SandboxOutputFrame>();
+        LocalProcessRunner.ReplayFrames(missingSpool, 64, missingFrames.Add, CancellationToken.None)
+            .ShouldBe(new LocalProcessRunner.SpoolReplayResult(0, false));
+        missingFrames.ShouldBeEmpty();
+
+        // Truncated spool shorter than target checkpoint reports the actual reached byte and ReachedTarget=false.
+        var truncatedSpool = TempDir();
+        var truncatedBytes = Encoding.UTF8.GetBytes("line-1\n");
+        File.WriteAllBytes(Path.Combine(truncatedSpool, "out.log"), truncatedBytes);
+        var truncatedFrames = new List<SandboxOutputFrame>();
+        LocalProcessRunner.ReplayFrames(truncatedSpool, 128, truncatedFrames.Add, CancellationToken.None)
+            .ShouldBe(new LocalProcessRunner.SpoolReplayResult(truncatedBytes.Length, false));
+        truncatedFrames.ShouldHaveSingleItem().Text.ShouldBe("line-1");
+    }
+
+    [Fact]
+    public async Task AttachAsync_completes_exact_8mib_unterminated_line_flushes_redactor_carry_and_checkpoints_eof()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        const int readChunk = 8 * 1024 * 1024;
+        const string secret = "sk-exact-chunk-secret-value-9a7b5c3d";
+        var partialSecretPrefix = secret[..14];
+        var redactor = new SecretRedactor([secret]);
+
+        // Exact 8 MiB ASCII line with NO trailing newline, ending with a partial prefix of the configured secret.
+        // The live pass consumes all 8 MiB with IsComplete=false and leaves the redactor holding the partial prefix
+        // in its carry; once the exit marker is confirmed, AttachAsync must complete the frame, flush that held-back
+        // suffix intact, and advance the durable checkpoint to exact EOF.
+        var spoolDir = TempDir();
+        var fullLine = new string('a', readChunk - partialSecretPrefix.Length) + partialSecretPrefix;
+        var bytes = Encoding.UTF8.GetBytes(fullLine);
+        bytes.Length.ShouldBe(readChunk);
+        await File.WriteAllBytesAsync(Path.Combine(spoolDir, "out.log"), bytes);
+        await File.WriteAllTextAsync(Path.Combine(spoolDir, "exit"), "0");
+
+        var handle = new SandboxHandle
+        {
+            Kind = LocalProcessRunner.LocalKind,
+            ProcessId = 2147480097,
+            SpoolDirectory = spoolDir,
+            Deadline = DateTimeOffset.UtcNow.AddMinutes(5),
+        };
+
+        var stream = redactor.CreateFrameStream();
+        var frames = new List<SandboxOutputFrame>();
+        var redactedChunks = new List<string>();
+        var checkpoints = new List<long>();
+
+        var result = await _runner.AttachAsync(
+            handle,
+            (frame, _) =>
+            {
+                frames.Add(frame);
+                redactedChunks.Add(stream.Redact(frame.Text, frame.IsComplete));
+                return Task.CompletedTask;
+            },
+            CancellationToken.None,
+            (offset, _) =>
+            {
+                checkpoints.Add(offset);
+                return Task.CompletedTask;
+            });
+
+        result.Status.ShouldBe(SandboxStatus.Success);
+        frames.Count.ShouldBe(2);
+        frames[0].IsComplete.ShouldBeFalse("live read cannot yet know whether more bytes follow the 8 MiB chunk");
+        frames[1].ShouldBe(new SandboxOutputFrame(string.Empty, readChunk, readChunk, true));
+        redactedChunks[0].Length.ShouldBeLessThan(readChunk, "precondition: the redactor held back the trailing partial secret prefix while the frame was incomplete");
+        redactedChunks[1].ShouldNotBeEmpty("the terminal completion frame must flush the held-back partial prefix");
+        string.Concat(redactedChunks).ShouldBe(fullLine, "the full 8 MiB line including the trailing partial prefix must survive intact");
+        checkpoints.ShouldBe([readChunk], "final checkpoint must advance to exact EOF once the trailing frame is completed");
     }
 
     /// <summary>

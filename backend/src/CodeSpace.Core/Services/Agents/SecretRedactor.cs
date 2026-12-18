@@ -119,6 +119,9 @@ public sealed class SecretFrameRedactionStream
 
         return _redactor.Redact(text[..settled]);
     }
+
+    /// <summary>Snapshot this stream's current carry state so a secondary replay pass can continue without mutating the live observer's carry.</summary>
+    internal SecretFrameRedactionStream Clone() => new(_redactor) { _carry = _carry };
 }
 
 public sealed class SecretUtf8RedactionStream
