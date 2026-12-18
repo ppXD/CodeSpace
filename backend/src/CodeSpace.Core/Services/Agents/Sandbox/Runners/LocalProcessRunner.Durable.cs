@@ -533,12 +533,17 @@ public sealed partial class LocalProcessRunner
 
         while (true)
         {
-            var advanced = await EmitNewFramesAsync(stdoutPath, offset, onStdoutFrame, drainPartial: false, cancellationToken).ConfigureAwait(false);
+            var (advanced, endsComplete) = await EmitNewFramesAsync(stdoutPath, offset, onStdoutFrame, drainPartial: false, cancellationToken).ConfigureAwait(false);
 
-            // Checkpoint AFTER the batch's lines were delivered, only when it advanced — so the persisted offset
-            // never runs ahead of the events (a re-attach at worst re-emits the last batch, never loses lines).
-            if (advanced != offset && onCheckpoint is not null)
+            // Checkpoint AFTER the batch's lines were delivered, only when it advanced AND ended on a complete-line
+            // boundary — so the persisted offset never runs ahead of the events and never splits a mid-line
+            // secret-redaction carry across a crash/re-attach. The in-memory cursor still advances so the next pass
+            // reads the continuation rather than re-emitting the partial frame.
+            if (advanced != offset && endsComplete && onCheckpoint is not null)
+            {
                 await onCheckpoint(advanced, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
 
             offset = advanced;
 
@@ -930,14 +935,8 @@ public sealed partial class LocalProcessRunner
         return end > 0 ? end : read;
     }
 
-    /// <summary>Read the complete frames that landed since <paramref name="offset"/>, emit each with its exact source range, and return the advanced offset.</summary>
-    private static async Task<long> EmitNewFramesAsync(string path, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, bool drainPartial, CancellationToken ct)
-    {
-        var (newOffset, _) = await EmitNewFramesWithCompletenessAsync(path, offset, onFrame, drainPartial, ct).ConfigureAwait(false);
-        return newOffset;
-    }
-
-    private static async Task<(long NewOffset, bool EndsComplete)> EmitNewFramesWithCompletenessAsync(string path, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, bool drainPartial, CancellationToken ct)
+    /// <summary>Read the frames that landed since <paramref name="offset"/>, emit each with its exact source range, and return the advanced offset along with whether the batch ended on a complete-line boundary.</summary>
+    private static async Task<(long NewOffset, bool EndsComplete)> EmitNewFramesAsync(string path, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, bool drainPartial, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -981,19 +980,54 @@ public sealed partial class LocalProcessRunner
         {
             ct.ThrowIfCancellationRequested();
 
-            var (advanced, endsComplete) = await EmitNewFramesWithCompletenessAsync(path, offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
+            var (advanced, endsComplete) = await EmitNewFramesAsync(path, offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
 
             if (advanced <= offset) break;
 
             // Advance the durable offset only on complete-line boundaries (so a mid-line secret-redaction carry is
             // never split across a crash/re-attach), matching the live observer's persist-before-checkpoint invariant.
             if (endsComplete && onCheckpoint is not null)
+            {
                 await onCheckpoint(advanced, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+            }
 
             offset = advanced;
         }
 
         return offset;
+    }
+
+    /// <summary>
+    /// Replay the already-checkpointed stdout prefix <c>[0, endOffset)</c> in bounded <see cref="MaxReadChunk"/>
+    /// passes without reading past <paramref name="endOffset"/>. Used on re-attach so the replacement observer can
+    /// reconstruct its in-memory harness fold and run facts for bytes already durable before the checkpoint without
+    /// re-emitting them to the event log.
+    /// </summary>
+    internal static void ReplayFrames(string spoolDirectory, long endOffset, Action<SandboxOutputFrame> onFrame, CancellationToken ct)
+    {
+        if (endOffset <= 0 || string.IsNullOrEmpty(spoolDirectory)) return;
+
+        var path = Path.Combine(spoolDirectory, StdoutFile);
+        var offset = 0L;
+
+        while (offset < endOffset)
+        {
+            ct.ThrowIfCancellationRequested();
+
+            var (frames, advanced) = ReadNewFrames(path, offset, drainPartial: true, maxEndOffset: endOffset);
+            if (advanced <= offset) break;
+
+            foreach (var frame in frames)
+            {
+                ct.ThrowIfCancellationRequested();
+                onFrame(frame);
+            }
+
+            ct.ThrowIfCancellationRequested();
+
+            offset = advanced;
+        }
     }
 
     /// <summary>
@@ -1653,16 +1687,17 @@ public sealed partial class LocalProcessRunner
     /// delivered text but remain in the range; a forced bounded cut backs off to a whole UTF-8 character and is marked
     /// incomplete, while a terminal drain makes the unterminated tail a complete final frame.
     /// </summary>
-    internal static (IReadOnlyList<SandboxOutputFrame> Frames, long NewOffset) ReadNewFrames(string path, long offset, bool drainPartial)
+    internal static (IReadOnlyList<SandboxOutputFrame> Frames, long NewOffset) ReadNewFrames(string path, long offset, bool drainPartial, long? maxEndOffset = null)
     {
         if (!File.Exists(path)) return (Array.Empty<SandboxOutputFrame>(), offset);
 
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 
-        if (fs.Length <= offset) return (Array.Empty<SandboxOutputFrame>(), offset);
+        var limit = maxEndOffset is { } cap ? Math.Min(fs.Length, cap) : fs.Length;
+        if (limit <= offset) return (Array.Empty<SandboxOutputFrame>(), offset);
 
         fs.Seek(offset, SeekOrigin.Begin);
-        var buffer = new byte[(int)Math.Min(fs.Length - offset, MaxReadChunk)];
+        var buffer = new byte[(int)Math.Min(limit - offset, MaxReadChunk)];
         var read = fs.Read(buffer, 0, buffer.Length);
         var boundary = ResolveFrameBoundary(buffer, read, drainPartial, reachesEnd: offset + read >= fs.Length);
 

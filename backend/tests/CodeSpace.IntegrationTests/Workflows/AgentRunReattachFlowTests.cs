@@ -7,6 +7,8 @@ using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.AgentRunLogging;
 using CodeSpace.Core.Services.Agents.Credentials.Broker;
+using CodeSpace.Core.Services.Agents.Harnesses.Claude;
+using CodeSpace.Core.Services.Agents.Harnesses.Codex;
 using CodeSpace.Core.Services.Agents.ModelCredentials;
 using CodeSpace.Core.Services.Agents.Sandbox;
 using CodeSpace.Core.Services.Agents.Sandbox.Runners;
@@ -1289,6 +1291,178 @@ public sealed class AgentRunReattachFlowTests : IDisposable
         seenTags.ShouldBe(expected, ignoreOrder: false, customMessage: "timeout drain must deliver every line beyond the 8 MiB chunk boundary");
         checkpoints.Count.ShouldBeGreaterThanOrEqualTo(2, "multi-chunk timeout drain must advance checkpoints per complete batch");
         checkpoints[^1].ShouldBeGreaterThan(8 * 1024 * 1024);
+    }
+
+    [Theory]
+    [InlineData("codex")]
+    [InlineData("claude")]
+    public async Task Reattach_after_final_eof_checkpoint_preserves_harness_reported_failure_without_duplicate_events(string harnessKind)
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        // Real detached process emits >8 MiB of output so chunk 1 is checkpointed in the live pass and the final
+        // chunk (containing Codex's turn.failed or Claude's is_error:true) is drained and checkpointed to exact EOF
+        // by DrainAllFramesAsync, while the OS process exits 0. Observer 1 cancels inside that final EOF checkpoint
+        // (simulating a worker crash AFTER the final checkpoint succeeded and BEFORE run finalization commits).
+        // Observer 2 then re-attaches via ReattachAsync: the run must still land Failed with the recovered error
+        // message and session id, and zero duplicate events in agent_run_event.
+        const string modelKey = "sk-eof-reattach-failure-key-9e4d2a1b";
+        IAgentHarness harness;
+        string provider;
+        string model;
+        string sessionId;
+        string expectedError;
+        string openingLine;
+        string assistantLine;
+        string padPrefix;
+        string terminalFailureLine;
+
+        if (harnessKind == "codex")
+        {
+            harness = new CodexHarness();
+            provider = "OpenAI";
+            model = "gpt-5.4";
+            sessionId = "019f01b0-6aad-72a0-a14e-1c9fc9d1387a";
+            expectedError = "upstream gateway 502 bad gateway";
+            openingLine = "{\"type\":\"thread.started\",\"thread_id\":\"" + sessionId + "\"}";
+            assistantLine = "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"working on task\"}}";
+            padPrefix = "{\"type\":\"turn.started\",\"pad\":\"";
+            terminalFailureLine = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"" + expectedError + "\"}}";
+        }
+        else
+        {
+            harness = new ClaudeCodeHarness();
+            provider = "Anthropic";
+            model = "claude-sonnet-4-6";
+            sessionId = "019f01b0-6aad-72a0-a14e-1c9fc9d1387b";
+            expectedError = "rate limit exceeded (429)";
+            openingLine = "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"" + sessionId + "\",\"model\":\"" + model + "\"}";
+            assistantLine = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"working on task\"}]}}";
+            padPrefix = "{\"type\":\"system\",\"subtype\":\"hook_progress\",\"pad\":\"";
+            terminalFailureLine = "{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"result\":\"" + expectedError + "\",\"usage\":{\"input_tokens\":120,\"output_tokens\":15}}";
+        }
+
+        var teamId = await SeedTeamAsync();
+        var credId = await SeedModelCredentialAsync(teamId, provider, modelKey);
+        Guid runId;
+        using (var scope = await WorkflowsTestSeed.BeginSeedOperatorScopeAsync(_fixture, teamId))
+        {
+            runId = (await scope.Resolve<IAgentRunService>().CreateAsync(
+                new AgentTask { Goal = "verify eof failure recovery", Harness = harness.Kind, Model = model, ModelCredentialId = credId, TimeoutSeconds = 1800 },
+                teamId, null, null, iterationKey: "", cancellationToken: CancellationToken.None)).Id;
+        }
+        using (var scope = _fixture.BeginScope())
+            await scope.Resolve<IAgentRunService>().MarkRunningAsync(runId, CancellationToken.None);
+
+        // Emit >8 MiB via suppressed lifecycle lines so DrainAllFramesAsync drains the final chunk carrying the
+        // terminal failure event, then exit 0 cleanly.
+        var script =
+            $"printf '%s\\n' '{openingLine}'; " +
+            $"printf '%s\\n' '{assistantLine}'; " +
+            "s='xxxxxxxxxxxxxxxx'; i=0; while [ $i -lt 12 ]; do s=\"$s$s\"; i=$((i+1)); done; " +
+            $"n=1; while [ $n -le 150 ]; do printf '%s%s\"}}\\n' '{padPrefix}' \"$s\"; n=$((n+1)); done; " +
+            $"printf '%s\\n' '{terminalFailureLine}'; exit 0";
+
+        long stdoutLength;
+        using (var scope = _fixture.BeginScope())
+        {
+            var runner = (ISandboxDurableRunner)scope.Resolve<ISandboxRunnerRegistry>().Resolve(LocalProcessRunner.LocalKind);
+            var svc = scope.Resolve<IAgentRunService>();
+
+            var launched = await runner.LaunchAsync(new SandboxSpec { Command = "/bin/sh", Args = ["-c", script], TimeoutSeconds = 60 }, runId.ToString("N"), CancellationToken.None);
+            _pidsToKill.Add(launched.ProcessId);
+            _spoolDirs.Add(launched.SpoolDirectory);
+
+            var handle = launched with { InjectedKeyFingerprint = new SecretRedactor([modelKey]).Fingerprint };
+            await svc.SetRunnerHandleAsync(runId, JsonSerializer.Serialize(handle, AgentJson.Options), CancellationToken.None);
+
+            var exitFile = Path.Combine(handle.SpoolDirectory, "exit");
+            for (var wait = 0; wait < 200 && !File.Exists(exitFile); wait++)
+                await Task.Delay(50);
+            File.Exists(exitFile).ShouldBeTrue("precondition: detached process finished with exit code 0");
+            (await File.ReadAllTextAsync(exitFile)).Trim().ShouldBe("0");
+
+            stdoutLength = new FileInfo(Path.Combine(handle.SpoolDirectory, "out.log")).Length;
+            stdoutLength.ShouldBeGreaterThan(8 * 1024 * 1024, "precondition: spool spans multiple 8 MiB read passes");
+
+            using var crashBeforeFinalize = new CancellationTokenSource();
+            var buffered = new List<AgentEvent>();
+            var checkpoints = new List<long>();
+            await Should.ThrowAsync<OperationCanceledException>(() => runner.AttachAsync(
+                handle,
+                (frame, _) =>
+                {
+                    buffered.AddRange(harness.ParseEvents(frame.Text));
+                    return Task.CompletedTask;
+                },
+                crashBeforeFinalize.Token,
+                async (offset, _) =>
+                {
+                    if (buffered.Count > 0)
+                    {
+                        await svc.AppendEventsAsync(runId, buffered.ToList(), CancellationToken.None);
+                        buffered.Clear();
+                    }
+                    await svc.SetRunnerHandleAsync(runId, JsonSerializer.Serialize(handle with { StdoutOffset = offset }, AgentJson.Options), CancellationToken.None);
+                    checkpoints.Add(offset);
+                    // Interrupt AFTER the final EOF checkpoint succeeds and BEFORE run finalization can commit.
+                    if (offset == stdoutLength)
+                        crashBeforeFinalize.Cancel();
+                }));
+
+            checkpoints.Count.ShouldBeGreaterThanOrEqualTo(2, "live pass + final DrainAllFramesAsync EOF checkpoint");
+            checkpoints[^1].ShouldBe(stdoutLength);
+            buffered.ShouldBeEmpty();
+        }
+
+        // Verify the run is still Running with checkpoint at exact EOF and all 3 normalized events already durable.
+        IReadOnlyList<AgentRunEvent> preReattachEvents;
+        using (var scope = _fixture.BeginScope())
+        {
+            var svc = scope.Resolve<IAgentRunService>();
+            var run = await svc.GetAsync(runId, CancellationToken.None);
+            run.Status.ShouldBe(AgentRunStatus.Running);
+            JsonSerializer.Deserialize<SandboxHandle>(run.RunnerHandleJson!, AgentJson.Options)!.StdoutOffset
+                .ShouldBe(stdoutLength, "the final checkpoint reached exact EOF before the simulated crash");
+
+            preReattachEvents = await svc.GetEventsAsync(runId, teamId, 0, CancellationToken.None);
+            preReattachEvents.Select(e => e.Kind).ShouldBe([AgentEventKind.Started, AgentEventKind.AssistantMessage, AgentEventKind.Error]);
+            preReattachEvents[^1].Text.ShouldBe(expectedError);
+        }
+
+        // Reclaim and re-attach through the real executor with the real Codex/Claude harness.
+        using (var scope = _fixture.BeginScope())
+        {
+            await scope.Resolve<CodeSpaceDbContext>().Database.ExecuteSqlInterpolatedAsync($"UPDATE agent_run SET lease_expires_at = clock_timestamp() - interval '1 hour' WHERE id = {runId}");
+            _reservations[runId] = (await scope.Resolve<IAgentRunService>().ReserveReattachAsync(runId, CancellationToken.None))!;
+            _reservations[runId].ShouldNotBeNull();
+        }
+
+        await ReattachAsync(runId, harness);
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var svc = scope.Resolve<IAgentRunService>();
+            var run = await svc.GetAsync(runId, CancellationToken.None);
+            run.Status.ShouldBe(AgentRunStatus.Failed, "a harness-reported failure before an EOF checkpoint must remain Failed even when the process exited 0");
+            run.Error.ShouldBe(expectedError, "the pre-checkpoint harness error message must be recovered on re-attach");
+
+            var result = JsonSerializer.Deserialize<AgentRunResult>(run.ResultJson!, AgentJson.Options).ShouldNotBeNull();
+            result.ExitReason.ShouldBe("harness-reported-failure");
+            result.SessionId.ShouldBe(sessionId, "pre-checkpoint run facts must also be reconstructed on re-attach");
+            if (harnessKind == "claude")
+            {
+                result.Model.ShouldBe(model);
+                result.TokenUsage.ShouldNotBeNull();
+                result.TokenUsage!.InputTokens.ShouldBe(120);
+                result.TokenUsage!.OutputTokens.ShouldBe(15);
+            }
+
+            var postReattachEvents = await svc.GetEventsAsync(runId, teamId, 0, CancellationToken.None);
+            postReattachEvents.Select(e => (e.Id, e.Sequence, e.Kind, e.Text))
+                .ShouldBe(preReattachEvents.Select(e => (e.Id, e.Sequence, e.Kind, e.Text)),
+                    customMessage: "reconstructing fold state on re-attach must not duplicate already-persisted events");
+        }
     }
 
     private sealed class TagExtractingScriptedHarness : IAgentHarness

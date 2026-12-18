@@ -1103,6 +1103,14 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         var applicationSourceHead = context.Handle.StdoutOffset;
         var frames = redactor.CreateFrameStream();   // a line the reader cut is redacted with its continuation, as on the live tail
 
+        // Reconstruct the in-memory harness folder and run facts for the already-checkpointed prefix
+        // [0, applicationSourceHead) before tailing the remainder. Those bytes are already durable in agent_run_event
+        // (so they must not be re-emitted to writer, transcript, or native capture), yet crashing after a checkpoint
+        // — including a terminal drain checkpoint at EOF — would otherwise leave folder/facts empty and misclassify a
+        // harness-reported failure (Codex turn.failed, Claude is_error) with exit code 0 as Succeeded.
+        if (applicationSourceHead > 0)
+            ReplayCheckpointPrefix(context.Handle.SpoolDirectory, applicationSourceHead, redactor, context.Harness, folder, facts, cancellationToken);
+
         async Task PersistFrameAsync(SandboxOutputFrame output)
         {
             var line = output.Text;
@@ -1110,7 +1118,8 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
 
             // A best-effort native flush may have failed after the normalized events were durable and before this
             // source head was checkpointed. Rewind the reader to the plane head to recover those native frames, but do
-            // not feed their already-consumed text back into the transcript, normalized log, folder or facts.
+            // not feed their already-consumed text back into the transcript, normalized log, folder or facts (folder
+            // and facts were already reconstructed from [0, applicationSourceHead) by ReplayCheckpointPrefix).
             if (output.SourceStartOffsetBytes < applicationSourceHead)
             {
                 var backfill = await native.CaptureBackfillAsync(output, redactedLine, context.Harness, cancellationToken).ConfigureAwait(false);
@@ -1178,6 +1187,28 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         // Capture the resumable session transcript here too — a run that completes via durable re-attach (worker restart
         // mid-run) is exactly the durability case continuity serves; the config home still lives under the handle's spool.
         return await CaptureSessionTranscriptAsync(new SessionCapture(context.RunId, context.Task, context.Harness, capture.Handle, redactor), result, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Replay the already-checkpointed spool prefix <c>[0, applicationSourceHead)</c> through the verified redactor and
+    /// harness parser into <paramref name="folder"/> and <paramref name="facts"/> only — never into the append-only
+    /// event writer, transcript spool, or native-record plane.
+    /// </summary>
+    private static void ReplayCheckpointPrefix(string spoolDirectory, long applicationSourceHead, SecretRedactor redactor, IAgentHarness harness, IAgentEventFolder folder, AgentRunFacts facts, CancellationToken cancellationToken)
+    {
+        var prefixFrames = redactor.CreateFrameStream();
+
+        LocalProcessRunner.ReplayFrames(spoolDirectory, applicationSourceHead, output =>
+        {
+            var redactedLine = prefixFrames.Redact(output.Text, output.IsComplete);
+
+            foreach (var normalized in harness.ParseEvents(redactedLine))
+            {
+                var redacted = Redact(normalized, redactor);
+                folder.Add(redacted);
+                facts.Add(redacted);
+            }
+        }, cancellationToken);
     }
 
     /// <summary>
