@@ -27,8 +27,10 @@ const {
     { id: "repo-2", fullPath: "acme/api", defaultBranch: "develop" },
   ],
   membersData: [
-    { userId: "user-1", name: "Alice", email: "alice@example.com", avatarUrl: null, isBot: false, role: "Owner", joinedAt: null },
-    { userId: "user-2", name: "Bob", email: "bob@example.com", avatarUrl: null, isBot: false, role: "Member", joinedAt: null },
+    { userId: "user-1", name: "Alice", email: "alice@example.com", avatarUrl: null, isBot: false, role: "Owner", joinedAt: null, effectivePermissions: ["boards.write"] },
+    { userId: "user-2", name: "Bob", email: "bob@example.com", avatarUrl: null, isBot: false, role: "Member", joinedAt: null, effectivePermissions: ["boards.write"] },
+    { userId: "user-3", name: "Vic Viewer", email: "vic@example.com", avatarUrl: null, isBot: false, role: "Viewer", joinedAt: null, effectivePermissions: [] },
+    { userId: "user-4", name: "Grace AdminViewer", email: "grace@example.com", avatarUrl: null, isBot: false, role: "Viewer", joinedAt: null, effectivePermissions: ["boards.write"] },
   ],
 }));
 
@@ -477,5 +479,81 @@ describe("BoardModals — validation and accurate copy", () => {
     rerender(<CreateBoardCardModal board={sampleBoard} targetDeleted onClose={onClose} />);
     expect(screen.getByText(/This board no longer exists/i)).toBeTruthy();
     expect((screen.getByRole("button", { name: "Create card" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("filters regular Viewers out of CreateBoardCardModal Assignee options while keeping global-admin Viewers with boards.write", () => {
+    render(<CreateBoardCardModal board={sampleBoard} onClose={vi.fn()} />);
+
+    expect(screen.getByText(/Only members with board write access can be assigned/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Unassigned/i }));
+    expect(screen.getByRole("option", { name: /Alice/i })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Bob/i })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Grace AdminViewer/i })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Vic Viewer/i })).toBeNull();
+  });
+
+  it("suppresses stale onClose and onCreated callbacks when CreateBoardCardModal unmounts while a request is in flight", async () => {
+    let resolveCreate!: (value: BoardCardDto) => void;
+    createCardMutate.mockImplementationOnce(() => new Promise<BoardCardDto>((resolve) => { resolveCreate = resolve; }));
+
+    const onClose = vi.fn();
+    const onCreated = vi.fn();
+    const { unmount } = render(<CreateBoardCardModal board={sampleBoard} onClose={onClose} onCreated={onCreated} />);
+
+    fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "Draft A" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create card" }));
+    unmount();
+
+    resolveCreate({
+      id: "card-late",
+      teamId: "team-1",
+      boardId: "board-1",
+      cardNumber: 12,
+      title: "Draft A",
+      descriptionMd: "",
+      status: "PendingDispatch",
+      completionPolicy: "ExternalConfirm",
+      labels: [],
+      sourceType: null,
+      sourceId: null,
+      sourceUrl: null,
+      splitBatchId: null,
+      repositoryId: null,
+      repositoryFullPath: null,
+      prUrl: null,
+      deliverySummary: null,
+      assigneeUserId: null,
+      assigneeUserName: null,
+      activeLeaseId: null,
+      activeLease: null,
+      latestEventSequence: 5,
+      deliveredAt: null,
+      completedAt: null,
+      archivedAt: null,
+      createdDate: "2026-12-18T00:00:00Z",
+      lastModifiedDate: "2026-12-18T00:00:00Z",
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // BoardModal unmount while createBoard is in flight must also suppress stale onSaved navigation & onClose.
+    let resolveBoard!: (value: BoardSummary) => void;
+    createBoardMutate.mockImplementationOnce(() => new Promise<BoardSummary>((resolve) => { resolveBoard = resolve; }));
+    const onBoardSaved = vi.fn();
+    const onBoardClose = vi.fn();
+    const boardModal = render(<BoardModal mode="create" groupId="group-1" onClose={onBoardClose} onSaved={onBoardSaved} />);
+    fireEvent.change(screen.getByLabelText(/Board name/i), { target: { value: "Stale board" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create board" }));
+    boardModal.unmount();
+
+    resolveBoard({ ...sampleBoard, id: "board-late", name: "Stale board", slug: "stale-board" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onBoardSaved).not.toHaveBeenCalled();
+    expect(onBoardClose).not.toHaveBeenCalled();
   });
 });

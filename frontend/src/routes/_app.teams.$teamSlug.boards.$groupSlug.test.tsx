@@ -790,4 +790,119 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     });
     expect(screen.queryByRole("dialog", { name: "New card" })).toBeNull();
   });
+
+  it("keeps reopened CreateBoardCardModal draft B open when an earlier closed submission A resolves late", async () => {
+    const board = makeBoard({ id: "b-1", slug: "main", name: "Main" });
+    groupQueryState.data = { group: makeGroup({ id: "group-1", boardCount: 1 }), boards: [board] };
+    cardsQueryState.data = { pages: [{ items: [], nextCursor: null, hasMore: false, latestEventSequence: 0 }], pageParams: [undefined] };
+
+    let resolveFirst!: (card: BoardCardDto) => void;
+    createCardMutate.mockImplementationOnce(() => new Promise<BoardCardDto>((resolve) => { resolveFirst = resolve; }));
+
+    render(<BoardGroupPage />);
+
+    // Open modal A, type Draft A, submit (request stays in flight), then close via Cancel.
+    fireEvent.click(screen.getByRole("button", { name: /New card/i }));
+    fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "Draft A" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create card" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "New card" })).toBeNull();
+
+    // Reopen modal B on the SAME board and type Draft B.
+    fireEvent.click(screen.getByRole("button", { name: /New card/i }));
+    const titleInputB = screen.getByLabelText(/Title/i) as HTMLInputElement;
+    fireEvent.change(titleInputB, { target: { value: "Draft B" } });
+    expect(titleInputB.value).toBe("Draft B");
+
+    // Now the stale request A resolves! Modal B MUST stay open with Draft B intact.
+    await act(async () => {
+      resolveFirst({
+        id: "card-a",
+        teamId: "team-1",
+        boardId: "b-1",
+        cardNumber: 1,
+        title: "Draft A",
+        descriptionMd: "",
+        status: "PendingDispatch",
+        completionPolicy: "ExternalConfirm",
+        labels: [],
+        sourceType: null,
+        sourceId: null,
+        sourceUrl: null,
+        splitBatchId: null,
+        repositoryId: null,
+        repositoryFullPath: null,
+        prUrl: null,
+        deliverySummary: null,
+        assigneeUserId: null,
+        assigneeUserName: null,
+        activeLeaseId: null,
+        activeLease: null,
+        latestEventSequence: 1,
+        deliveredAt: null,
+        completedAt: null,
+        archivedAt: null,
+        createdDate: "2026-12-18T00:00:00Z",
+        lastModifiedDate: "2026-12-18T00:00:00Z",
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("dialog", { name: "New card" })).toBeInTheDocument();
+    expect((screen.getByLabelText(/Title/i) as HTMLInputElement).value).toBe("Draft B");
+  });
+
+  it("preserves original expectedBoardIds across poll updates when retrying a failed board reorder so conflicts return 409", async () => {
+    const boardA = makeBoard({ id: "b-a", slug: "a", name: "Board A", sortOrder: 0 });
+    const boardB = makeBoard({ id: "b-b", slug: "b", name: "Board B", sortOrder: 1 });
+    const boardC = makeBoard({ id: "b-c", slug: "c", name: "Board C", sortOrder: 2 });
+
+    groupQueryState.data = {
+      group: makeGroup({ id: "group-1", boardCount: 3 }),
+      boards: [boardA, boardB, boardC],
+    };
+    cardsQueryState.data = { pages: [{ items: [], nextCursor: null, hasMore: false }], pageParams: [undefined] };
+
+    // Attempt 1 fails with transient 500; Attempt 2 (Retry) fails with 409 Conflict from backend concurrency check.
+    reorderBoardsMutate
+      .mockImplementationOnce((_vars: unknown, opts?: { onError?: (err: unknown) => void }) => {
+        opts?.onError?.(new ApiError(500, "internal", "Temporary error"));
+      })
+      .mockImplementationOnce((_vars: unknown, opts?: { onError?: (err: unknown) => void }) => {
+        opts?.onError?.(new ApiError(409, "conflict", "Board order changed concurrently."));
+      });
+
+    const { rerender } = render(<BoardGroupPage />);
+
+    // User reorders [A, B, C] -> [B, A, C] via Alt+ArrowRight on Board A tab.
+    const tabA = screen.getByRole("tab", { name: /Board A/i });
+    fireEvent.keyDown(tabA, { key: "ArrowRight", altKey: true });
+
+    expect(reorderBoardsMutate).toHaveBeenCalledTimes(1);
+    expect(reorderBoardsMutate.mock.calls[0][0]).toEqual({
+      groupId: "group-1",
+      boardIds: ["b-b", "b-a", "b-c"],
+      expectedBoardIds: ["b-a", "b-b", "b-c"],
+    });
+    expect(screen.getByText("Temporary error")).toBeInTheDocument();
+
+    // Background poll delivers a teammate's new order [C, A, B].
+    groupQueryState.data = {
+      group: makeGroup({ id: "group-1", boardCount: 3 }),
+      boards: [boardC, boardA, boardB],
+    };
+    rerender(<BoardGroupPage />);
+
+    // Clicking Retry MUST send the ORIGINAL expectedBoardIds ["b-a", "b-b", "b-c"], NOT ["b-c", "b-a", "b-b"]!
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(reorderBoardsMutate).toHaveBeenCalledTimes(2);
+    expect(reorderBoardsMutate.mock.calls[1][0]).toEqual({
+      groupId: "group-1",
+      boardIds: ["b-b", "b-a", "b-c"],
+      expectedBoardIds: ["b-a", "b-b", "b-c"],
+    });
+    expect(screen.getByText("Board order changed concurrently.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
 });

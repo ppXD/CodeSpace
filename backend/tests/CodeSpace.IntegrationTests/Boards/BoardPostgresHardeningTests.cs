@@ -2402,4 +2402,364 @@ public class BoardPostgresHardeningTests
             new EdgeDefinition { From = "try", To = "caught", SourceHandle = WorkflowHandles.Catch },
         ],
     };
+
+    [Fact]
+    public async Task Engine_parallel_top_level_board_wait_cards_preserve_pending_sibling_wait_and_original_deadline_on_partial_resume()
+    {
+        var (teamId, userId, boardId) = await SeedTeamAndBoardAsync();
+
+        Guid cardAId;
+        Guid cardBId;
+        using (var scope = _fixture.BeginScope())
+        {
+            var boards = scope.Resolve<IBoardService>();
+            var a = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+            {
+                BoardId = boardId,
+                Title = "Parallel A",
+                Labels = ["fe"],
+            }, BoardActor.Workflow(), CancellationToken.None);
+            var b = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+            {
+                BoardId = boardId,
+                Title = "Parallel B",
+                Labels = ["be"],
+            }, BoardActor.Workflow(), CancellationToken.None);
+            cardAId = a.Card.Id;
+            cardBId = b.Card.Id;
+        }
+
+        var workflowId = await CreateWorkflowAsync(teamId, userId, TwoParallelTopLevelWaitCardsDefinition(cardAId, cardBId));
+        var runId = await WorkflowsTestSeed.SeedManualRunAsync(_fixture, workflowId, teamId);
+
+        var jobClient = ResolveJobClient();
+        var prevAuto = jobClient.AutoExecute;
+        jobClient.Clear();
+        jobClient.AutoExecute = false;
+
+        try
+        {
+            // 1. First walk parks BOTH top-level waitA and waitB (each with a 10-minute deadline).
+            await RunEngineAsync(runId);
+
+            Guid originalWaitBId;
+            DateTimeOffset originalWaitBWakeAt;
+            string originalWaitBTimeoutPayload;
+            using (var verify = _fixture.BeginScope())
+            {
+                var db = verify.Resolve<CodeSpaceDbContext>();
+                (await db.WorkflowRun.AsNoTracking().SingleAsync(r => r.Id == runId)).Status.ShouldBe(WorkflowRunStatus.Suspended);
+
+                var waits = await db.WorkflowRunWait
+                    .Where(w => w.RunId == runId && w.WaitKind == WorkflowWaitKinds.BoardCard && w.Status == WorkflowWaitStatuses.Pending)
+                    .ToListAsync();
+                waits.Count.ShouldBe(2);
+
+                var waitB = waits.Single(w => w.NodeId == "waitB");
+                waitB.WakeAt.ShouldNotBeNull();
+
+                // Simulate 9 minutes having elapsed before Card A delivers (1 minute left on waitB).
+                waitB.WakeAt = DateTimeOffset.UtcNow.AddMinutes(1);
+                await db.SaveChangesAsync();
+
+                originalWaitBId = waitB.Id;
+                originalWaitBWakeAt = waitB.WakeAt!.Value;
+                originalWaitBTimeoutPayload = BoardCardWaitPayload.Serialize(
+                    card: null,
+                    timedOut: true,
+                    deadlineAt: originalWaitBWakeAt,
+                    cardId: cardBId,
+                    waitFor: BoardCardWaitCondition.Delivered);
+            }
+
+            // 2. Deliver ONLY Card A -> notifier resolves waitA and flips run Suspended -> Pending.
+            using (var scope = _fixture.BeginScope())
+            {
+                var dispatch = scope.Resolve<IBoardDispatchService>();
+                var claim = await dispatch.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+                {
+                    ClientInstanceId = "worker-a",
+                    Labels = ["fe"],
+                    Scope = BoardDispatchScope.TeamPool,
+                    BoardIds = [boardId],
+                }, CancellationToken.None);
+                claim.ShouldNotBeNull();
+                await dispatch.DeliverLeaseAsync(teamId, userId, claim!.Lease.Id, new DeliverBoardCardLeaseInput
+                {
+                    LeaseToken = claim.LeaseToken,
+                    Summary = "Delivered A at T+9m",
+                    PrUrl = "https://github.com/acme/repo/pull/501",
+                }, CancellationToken.None);
+            }
+
+            // 3. Partial replay consumes waitA and MUST preserve waitB's exact row ID and original WakeAt deadline!
+            await RunEngineAsync(runId);
+
+            using (var verify = _fixture.BeginScope())
+            {
+                var db = verify.Resolve<CodeSpaceDbContext>();
+                (await db.WorkflowRun.AsNoTracking().SingleAsync(r => r.Id == runId)).Status.ShouldBe(WorkflowRunStatus.Suspended);
+
+                var nodeA = await db.WorkflowRunNode.AsNoTracking().SingleAsync(n => n.RunId == runId && n.NodeId == "waitA" && n.IterationKey == "");
+                nodeA.Status.ShouldBe(NodeStatus.Success);
+
+                var waitBAfterReplay = await db.WorkflowRunWait.AsNoTracking()
+                    .SingleAsync(w => w.RunId == runId && w.NodeId == "waitB" && w.IterationKey == "");
+                waitBAfterReplay.Status.ShouldBe(WorkflowWaitStatuses.Pending);
+                waitBAfterReplay.Id.ShouldBe(originalWaitBId, "partial top-level replay must NOT replace the still-pending sibling wait row");
+                waitBAfterReplay.WakeAt.ShouldNotBeNull();
+                (waitBAfterReplay.WakeAt!.Value - originalWaitBWakeAt).Duration().ShouldBeLessThan(TimeSpan.FromMilliseconds(10),
+                    "partial top-level replay must preserve the sibling's original WakeAt instead of extending its deadline");
+            }
+
+            // 4. Original scheduled timeout job fires using originalWaitBId -> succeeds and completes the workflow!
+            using (var scope = _fixture.BeginScope())
+            {
+                var resumed = await scope.Resolve<IWorkflowResumeService>()
+                    .ResumeByDeadlineAsync(originalWaitBId, originalWaitBTimeoutPayload, CancellationToken.None);
+                resumed.ShouldBeTrue("original scheduled timeout waitId must still be valid after partial sibling replay");
+            }
+
+            await RunEngineAsync(runId);
+
+            using (var verify = _fixture.BeginScope())
+            {
+                var db = verify.Resolve<CodeSpaceDbContext>();
+                var run = await db.WorkflowRun.AsNoTracking().SingleAsync(r => r.Id == runId);
+                run.Status.ShouldBe(WorkflowRunStatus.Success);
+                var outputs = JsonDocument.Parse(run.OutputsJson).RootElement;
+                outputs.GetProperty("aTimedOut").GetBoolean().ShouldBeFalse();
+                outputs.GetProperty("bTimedOut").GetBoolean().ShouldBeTrue();
+            }
+        }
+        finally
+        {
+            jobClient.AutoExecute = prevAuto;
+        }
+    }
+
+    [Fact]
+    public async Task Postgres_reconciler_preserves_pre_deadline_satisfaction_when_rework_happens_after_deadline()
+    {
+        var (teamId, userId, boardId) = await SeedTeamAndBoardAsync();
+        var deadline = DateTimeOffset.UtcNow - StuckRunReconcilerService.BoardCardDeadlineLostAfter - TimeSpan.FromMinutes(3);
+
+        Guid postDeadlineReworkCardId;
+        Guid preDeadlineReworkCardId;
+        using (var scope = _fixture.BeginScope())
+        {
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            var postCommit = scope.Resolve<IPostCommitActions>();
+            var boards = new BoardService(db, new NoopBoardCardWaitNotifier(), postCommit, NullLogger<BoardService>.Instance);
+            var dispatch = new BoardDispatchService(db, boards, new NoopBoardCardWaitNotifier(), postCommit, NullLogger<BoardDispatchService>.Instance);
+
+            // Card 1: Delivered at deadline - 1m, reworked AFTER deadline at deadline + 1m -> MUST wake as timedOut=false!
+            var c1 = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+            {
+                BoardId = boardId,
+                Title = "Post-deadline rework SQL parity",
+                Labels = ["post"],
+            }, BoardActor.Workflow(), CancellationToken.None);
+            postDeadlineReworkCardId = c1.Card.Id;
+
+            var claim1 = await dispatch.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+            {
+                ClientInstanceId = "pg-w1",
+                Labels = ["post"],
+                Scope = BoardDispatchScope.TeamPool,
+                BoardIds = [boardId],
+            }, CancellationToken.None);
+            await dispatch.DeliverLeaseAsync(teamId, userId, claim1!.Lease.Id, new DeliverBoardCardLeaseInput
+            {
+                LeaseToken = claim1.LeaseToken,
+                Summary = "Delivered at T-1m",
+            }, CancellationToken.None);
+            var c1Delivered = await db.BoardCardEvent.SingleAsync(e => e.CardId == postDeadlineReworkCardId && e.EventType == "Delivered");
+            c1Delivered.CreatedDate = deadline.AddMinutes(-1);
+            await db.SaveChangesAsync();
+
+            await boards.SetCardStatusAsync(teamId, postDeadlineReworkCardId, BoardCardStatus.PendingDispatch, "Reworked after deadline", BoardActor.User(userId), CancellationToken.None);
+            var c1Rework = await db.BoardCardEvent.SingleAsync(e => e.CardId == postDeadlineReworkCardId && e.EventType == "StatusChanged");
+            c1Rework.CreatedDate = deadline.AddMinutes(1);
+            await db.SaveChangesAsync();
+
+            // Card 2: Delivered at deadline - 2m, reworked BEFORE deadline at deadline - 1m -> MUST wake as timedOut=true!
+            var c2 = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+            {
+                BoardId = boardId,
+                Title = "Pre-deadline rework SQL parity",
+                Labels = ["pre"],
+            }, BoardActor.Workflow(), CancellationToken.None);
+            preDeadlineReworkCardId = c2.Card.Id;
+
+            var claim2 = await dispatch.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+            {
+                ClientInstanceId = "pg-w2",
+                Labels = ["pre"],
+                Scope = BoardDispatchScope.TeamPool,
+                BoardIds = [boardId],
+            }, CancellationToken.None);
+            await dispatch.DeliverLeaseAsync(teamId, userId, claim2!.Lease.Id, new DeliverBoardCardLeaseInput
+            {
+                LeaseToken = claim2.LeaseToken,
+                Summary = "Delivered at T-2m",
+            }, CancellationToken.None);
+            var c2Delivered = await db.BoardCardEvent.SingleAsync(e => e.CardId == preDeadlineReworkCardId && e.EventType == "Delivered");
+            c2Delivered.CreatedDate = deadline.AddMinutes(-2);
+            await db.SaveChangesAsync();
+
+            await boards.SetCardStatusAsync(teamId, preDeadlineReworkCardId, BoardCardStatus.PendingDispatch, "Reworked before deadline", BoardActor.User(userId), CancellationToken.None);
+            var c2Rework = await db.BoardCardEvent.SingleAsync(e => e.CardId == preDeadlineReworkCardId && e.EventType == "StatusChanged");
+            c2Rework.CreatedDate = deadline.AddMinutes(-1);
+            await db.SaveChangesAsync();
+        }
+
+        var workflowId = await SeedMinimalWorkflowAsync(teamId, userId);
+        var postRunId = await WorkflowsTestSeed.SeedManualRunAsync(_fixture, workflowId, teamId);
+        var preRunId = await WorkflowsTestSeed.SeedManualRunAsync(_fixture, workflowId, teamId);
+        var postWaitId = Guid.NewGuid();
+        var preWaitId = Guid.NewGuid();
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            await db.WorkflowRun.Where(r => r.Id == postRunId || r.Id == preRunId)
+                .ExecuteUpdateAsync(s => s.SetProperty(r => r.Status, WorkflowRunStatus.Suspended));
+
+            db.WorkflowRunWait.AddRange(
+                new WorkflowRunWait
+                {
+                    Id = postWaitId,
+                    RunId = postRunId,
+                    NodeId = "wait",
+                    IterationKey = "",
+                    WaitKind = WorkflowWaitKinds.BoardCard,
+                    Token = postDeadlineReworkCardId.ToString(),
+                    Status = WorkflowWaitStatuses.Pending,
+                    WakeAt = deadline,
+                    PayloadJson = JsonSerializer.Serialize(new { cardId = postDeadlineReworkCardId, waitFor = "Delivered", deadlineAt = deadline }),
+                    CreatedAt = deadline.AddMinutes(-10),
+                },
+                new WorkflowRunWait
+                {
+                    Id = preWaitId,
+                    RunId = preRunId,
+                    NodeId = "wait",
+                    IterationKey = "",
+                    WaitKind = WorkflowWaitKinds.BoardCard,
+                    Token = preDeadlineReworkCardId.ToString(),
+                    Status = WorkflowWaitStatuses.Pending,
+                    WakeAt = deadline,
+                    PayloadJson = JsonSerializer.Serialize(new { cardId = preDeadlineReworkCardId, waitFor = "Delivered", deadlineAt = deadline }),
+                    CreatedAt = deadline.AddMinutes(-10),
+                });
+            await db.SaveChangesAsync();
+        }
+
+        var jobClient = ResolveJobClient();
+        var prevAuto = jobClient.AutoExecute;
+        jobClient.Clear();
+        jobClient.AutoExecute = false;
+        try
+        {
+            using (var scope = _fixture.BeginScope())
+            {
+                var reconciler = scope.Resolve<StuckRunReconcilerService>();
+                var recovered = await reconciler.RecoverStrandedBoardCardWaitsAsync(CancellationToken.None);
+                recovered.ShouldBeGreaterThanOrEqualTo(2);
+            }
+
+            using (var verify = _fixture.BeginScope())
+            {
+                var db = verify.Resolve<CodeSpaceDbContext>();
+                var postWait = await db.WorkflowRunWait.AsNoTracking().SingleAsync(w => w.Id == postWaitId);
+                postWait.Status.ShouldBe(WorkflowWaitStatuses.Resolved);
+                using (var doc = JsonDocument.Parse(postWait.PayloadJson!))
+                    doc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeFalse("Postgres SQL + C# must keep pre-deadline satisfaction when rework occurred after deadline");
+
+                var preWait = await db.WorkflowRunWait.AsNoTracking().SingleAsync(w => w.Id == preWaitId);
+                preWait.Status.ShouldBe(WorkflowWaitStatuses.Resolved);
+                using (var doc = JsonDocument.Parse(preWait.PayloadJson!))
+                {
+                    doc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeTrue("Postgres SQL + C# must time out when rework occurred before deadline");
+                    doc.RootElement.GetProperty("cardId").GetGuid().ShouldBe(preDeadlineReworkCardId);
+                    doc.RootElement.GetProperty("waitFor").GetString().ShouldBe("Delivered");
+                }
+            }
+        }
+        finally
+        {
+            jobClient.AutoExecute = prevAuto;
+        }
+    }
+
+    [Fact]
+    public async Task Postgres_ListCardsPage_returns_board_level_latest_event_sequence_watermark()
+    {
+        var (teamId, userId, boardId) = await SeedTeamAndBoardAsync();
+
+        using var scope = _fixture.BeginScope();
+        var boards = scope.Resolve<IBoardService>();
+
+        var older = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+        {
+            BoardId = boardId,
+            Title = "Older page 2 card",
+        }, BoardActor.User(userId), CancellationToken.None);
+        await Task.Delay(15);
+        var newer = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+        {
+            BoardId = boardId,
+            Title = "Newer page 1 card",
+        }, BoardActor.User(userId), CancellationToken.None);
+
+        var latestEvent = await boards.CommentCardAsync(teamId, older.Card.Id, "Updated older card", BoardActor.User(userId), CancellationToken.None);
+
+        var page1 = await boards.ListCardsPageAsync(teamId, new ListBoardCardsFilter
+        {
+            BoardId = boardId,
+            Limit = 1,
+        }, CancellationToken.None);
+
+        page1.Items.Single().Id.ShouldBe(newer.Card.Id);
+        page1.LatestEventSequence.ShouldBe(latestEvent.Sequence);
+        page1.LatestEventSequence!.Value.ShouldBeGreaterThan(page1.Items[0].LatestEventSequence);
+    }
+
+    private static WorkflowDefinition TwoParallelTopLevelWaitCardsDefinition(Guid cardAId, Guid cardBId) => new()
+    {
+        SchemaVersion = 1,
+        Nodes =
+        [
+            new NodeDefinition { Id = "start", TypeKey = "trigger.manual", Config = WorkflowsTestSeed.EmptyJson(), Inputs = WorkflowsTestSeed.EmptyJson() },
+            new NodeDefinition
+            {
+                Id = "waitA",
+                TypeKey = "board.wait_card",
+                Config = WorkflowsTestSeed.EmptyJson(),
+                Inputs = WorkflowsTestSeed.Json($$"""{ "cardId": "{{cardAId}}", "waitFor": "Delivered", "timeoutMinutes": 10 }"""),
+            },
+            new NodeDefinition
+            {
+                Id = "waitB",
+                TypeKey = "board.wait_card",
+                Config = WorkflowsTestSeed.EmptyJson(),
+                Inputs = WorkflowsTestSeed.Json($$"""{ "cardId": "{{cardBId}}", "waitFor": "Delivered", "timeoutMinutes": 10 }"""),
+            },
+            new NodeDefinition
+            {
+                Id = "done",
+                TypeKey = "builtin.terminal",
+                Config = WorkflowsTestSeed.EmptyJson(),
+                Inputs = WorkflowsTestSeed.Json("""{ "aTimedOut": "{{nodes.waitA.outputs.timedOut}}", "bTimedOut": "{{nodes.waitB.outputs.timedOut}}" }"""),
+            },
+        ],
+        Edges =
+        [
+            new EdgeDefinition { From = "start", To = "waitA" },
+            new EdgeDefinition { From = "start", To = "waitB" },
+            new EdgeDefinition { From = "waitA", To = "done" },
+            new EdgeDefinition { From = "waitB", To = "done" },
+        ],
+    };
 }

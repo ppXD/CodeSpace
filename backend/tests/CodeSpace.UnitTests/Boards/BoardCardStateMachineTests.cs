@@ -96,4 +96,36 @@ public class BoardCardStateMachineTests
         BoardCardStateMachine.Slugify("Frontend Team").ShouldBe("frontend-team");
         BoardCardStateMachine.Slugify("前端组").ShouldStartWith("b-");
     }
+
+    [Theory]
+    [InlineData("InProgress, PendingReview")]
+    [InlineData("PendingDispatch, Done")]
+    [InlineData("Done, Done")]
+    [InlineData("0")]
+    [InlineData("1")]
+    [InlineData("2")]
+    [InlineData("3")]
+    [InlineData("+3")]
+    [InlineData("-1")]
+    [InlineData("999")]
+    public void Single_value_enum_parsers_reject_comma_combinations_and_numeric_strings(string invalidInput)
+    {
+        // "InProgress, PendingReview" bitwise-ORs to 1 | 2 = 3 (Done) under raw Enum.TryParse.
+        BoardCardStateMachine.TryParseCardStatus(invalidInput, out _).ShouldBeFalse();
+        BoardCardStateMachine.TryParseWaitCondition(invalidInput, out _).ShouldBeFalse();
+        BoardCardStateMachine.TryParseCompletionPolicy(invalidInput, out _).ShouldBeFalse();
+    }
+
+    [Fact]
+    public void Single_value_enum_parsers_accept_canonical_names_case_insensitively()
+    {
+        BoardCardStateMachine.TryParseCardStatus(" done ", out var status).ShouldBeTrue();
+        status.ShouldBe(BoardCardStatus.Done);
+
+        BoardCardStateMachine.TryParseWaitCondition("pendingreview", out var waitFor).ShouldBeTrue();
+        waitFor.ShouldBe(BoardCardWaitCondition.PendingReview);
+
+        BoardCardStateMachine.TryParseCompletionPolicy("OnDelivery", out var policy).ShouldBeTrue();
+        policy.ShouldBe(BoardCompletionPolicy.OnDelivery);
+    }
 }

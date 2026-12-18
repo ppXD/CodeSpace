@@ -39,6 +39,32 @@ describe("GroupBoardSelector", () => {
     fireEvent.mouseDown(screen.getByRole("option", { name: "Frontend Team / Feature Board" }));
     expect(onChange).toHaveBeenCalledWith("b-1");
   });
+
+  it("does not clear a selected board or group when clicking the field label, and focuses the search input instead", () => {
+    const onChange = vi.fn();
+    render(<GroupBoardSelector value="b-1" onChange={onChange} />);
+
+    // Select a group too so both selectors render a chip with a leading remove button.
+    fireEvent.focus(screen.getByRole("textbox", { name: "All groups" }));
+    fireEvent.mouseDown(screen.getByRole("option", { name: /Frontend Team/ }));
+
+    const boardLabel = screen.getByText("Board");
+    const boardInput = screen.getByRole("textbox", { name: "Pick a board…" });
+    expect(boardLabel.tagName).toBe("LABEL");
+    expect(boardLabel.getAttribute("for")).toBe(boardInput.id);
+
+    fireEvent.click(boardLabel);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByText("Frontend Team / Feature Board")).toBeInTheDocument();
+
+    const groupLabel = screen.getByText("Board group");
+    const groupInput = screen.getByRole("textbox", { name: "All groups" });
+    expect(groupLabel.tagName).toBe("LABEL");
+    expect(groupLabel.getAttribute("for")).toBe(groupInput.id);
+
+    fireEvent.click(groupLabel);
+    expect(screen.getByText("Frontend Team")).toBeInTheDocument();
+  });
 });
 
 describe("BoardGroupSelector", () => {

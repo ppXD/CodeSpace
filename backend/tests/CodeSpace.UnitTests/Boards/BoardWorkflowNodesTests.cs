@@ -1,6 +1,8 @@
 using System.Text.Json;
+using CodeSpace.Core.Authorization;
 using CodeSpace.Core.Middlewares.Transactional;
 using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Boards;
 using CodeSpace.Core.Services.Workflows.Nodes;
 using CodeSpace.Core.Services.Workflows.Nodes.Builtin;
@@ -12,6 +14,7 @@ using CodeSpace.Messages.Dtos.Boards;
 using CodeSpace.Messages.Enums;
 using CodeSpace.Messages.Events.PullRequest;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Shouldly;
 
@@ -827,5 +830,510 @@ public class BoardWorkflowNodesTests
                 }
             }
         }
+    }
+
+    private static NodeRunContext BuildResolvedContext(
+        Guid teamId,
+        string rawInputsJson,
+        NodeRunScope scope,
+        PersistenceSecretRedactor? redactor = null,
+        JsonElement? resumePayload = null)
+    {
+        var rawInputs = JsonDocument.Parse(rawInputsJson).RootElement.Clone();
+        var resolvedInputs = VariableResolver.ResolveBag(rawInputs, scope);
+        return new NodeRunContext
+        {
+            NodeId = "n1",
+            Config = new Dictionary<string, JsonElement>(),
+            RawConfig = JsonDocument.Parse("{}").RootElement,
+            RawInputs = rawInputs,
+            Inputs = resolvedInputs,
+            Scope = scope,
+            PersistenceRedactor = redactor ?? PersistenceSecretRedactor.FromScope(scope),
+            ResumePayload = resumePayload,
+            Logger = NullLogger.Instance,
+            Observability = NodeObservability.NoOp,
+        };
+    }
+
+    private static NodeRunScope BuildScope(
+        Guid teamId,
+        Dictionary<string, JsonElement>? trigger = null,
+        Dictionary<string, JsonElement>? team = null,
+        Dictionary<string, IReadOnlyDictionary<string, JsonElement>>? projects = null,
+        HashSet<string>? secretPaths = null) =>
+        new()
+        {
+            Trigger = trigger ?? new Dictionary<string, JsonElement>(),
+            Team = team ?? new Dictionary<string, JsonElement>(),
+            Projects = projects ?? new Dictionary<string, IReadOnlyDictionary<string, JsonElement>>(),
+            SecretPaths = secretPaths ?? new HashSet<string>(),
+            Sys = new Dictionary<string, JsonElement>
+            {
+                [SystemScopeKeys.TeamId] = JsonSerializer.SerializeToElement(teamId.ToString()),
+                [SystemScopeKeys.WorkflowRunId] = JsonSerializer.SerializeToElement(Guid.NewGuid().ToString()),
+            },
+        };
+
+    [Fact]
+    public async Task Bound_missing_webUrl_fails_list_cards_and_set_status_without_completing_or_revoking_other_claimed_card()
+    {
+        await using var db = CreateDb();
+        var postCommit = new NoopPostCommit();
+        var notifier = new NoopNotifier();
+        var boardService = new BoardService(db, notifier, postCommit, NullLogger<BoardService>.Instance);
+        var dispatch = new BoardDispatchService(db, boardService, notifier, postCommit, NullLogger<BoardDispatchService>.Instance);
+
+        var teamId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var group = await boardService.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "Eng" }, userId, CancellationToken.None);
+        var board = await boardService.CreateBoardAsync(teamId, new CreateBoardInput
+        {
+            GroupId = group.Id,
+            Name = "Dev",
+            DefaultCompletionPolicy = BoardCompletionPolicy.ExternalConfirm,
+        }, userId, CancellationToken.None);
+
+        // Seed another active claimed card on the same board that MUST NOT be matched, completed, or have its lease revoked.
+        var otherCard = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput
+        {
+            BoardId = board.Id,
+            Title = "Unrelated active task",
+            Labels = ["frontend"],
+        }, BoardActor.Workflow(), CancellationToken.None);
+        var claim = await dispatch.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+        {
+            ClientInstanceId = "worker-other",
+            Labels = ["frontend"],
+            Scope = BoardDispatchScope.TeamPool,
+        }, CancellationToken.None);
+        claim.ShouldNotBeNull();
+
+        // Trigger payload with missing (null) webUrl — valid for trigger.pr.merged.
+        var nullUrlScope = BuildScope(teamId, trigger: new Dictionary<string, JsonElement>
+        {
+            ["webUrl"] = JsonSerializer.SerializeToElement<string?>(null),
+        });
+
+        var listNode = new BoardListCardsNode(boardService);
+        var listRaw = JsonSerializer.Serialize(new { boardId = board.Id.ToString(), prUrl = "{{trigger.webUrl}}" });
+        var listRes = await listNode.RunAsync(
+            BuildResolvedContext(teamId, listRaw, nullUrlScope),
+            CancellationToken.None);
+        listRes.Status.ShouldBe(NodeStatus.Failure);
+
+        var setStatusNode = new BoardSetStatusNode(boardService);
+        var setStatusRaw = JsonSerializer.Serialize(new { cardId = otherCard.Card.Id.ToString(), status = "Done", expectedPrUrl = "{{trigger.webUrl}}" });
+        var setStatusRes = await setStatusNode.RunAsync(
+            BuildResolvedContext(teamId, setStatusRaw, nullUrlScope),
+            CancellationToken.None);
+        setStatusRes.Status.ShouldBe(NodeStatus.Failure);
+
+        // Blank, wrong-type, and non-http(s) bound URLs also fail.
+        foreach (var badTriggerValue in new JsonElement[]
+        {
+            JsonSerializer.SerializeToElement("   "),
+            JsonSerializer.SerializeToElement(12345),
+            JsonSerializer.SerializeToElement("javascript:alert(1)"),
+        })
+        {
+            var badScope = BuildScope(teamId, trigger: new Dictionary<string, JsonElement> { ["webUrl"] = badTriggerValue });
+            (await listNode.RunAsync(
+                BuildResolvedContext(teamId, listRaw, badScope),
+                CancellationToken.None)).Status.ShouldBe(NodeStatus.Failure);
+            (await setStatusNode.RunAsync(
+                BuildResolvedContext(teamId, setStatusRaw, badScope),
+                CancellationToken.None)).Status.ShouldBe(NodeStatus.Failure);
+        }
+
+        // The other claimed card's status and active lease must remain completely untouched!
+        var liveOther = await boardService.GetCardAsync(teamId, otherCard.Card.Id, CancellationToken.None);
+        liveOther!.Status.ShouldBe(BoardCardStatus.InProgress);
+        liveOther.ActiveLeaseId.ShouldBe(claim!.Lease.Id);
+    }
+
+    [Fact]
+    public async Task Board_write_nodes_reject_secrets_before_truncation_or_normalization_and_keep_detail_and_stream_clean()
+    {
+        var dbName = $"board-secret-guard-{Guid.NewGuid():N}";
+        var services = new ServiceCollection();
+        services.AddDbContext<CodeSpaceDbContext>(opts => opts.UseInMemoryDatabase(dbName));
+        services.AddScoped<ITeamStandingCheck>(_ => new AlwaysValidStandingCheck());
+        await using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
+
+        var boardService = new BoardService(db, new NoopNotifier(), new NoopPostCommit(), NullLogger<BoardService>.Instance);
+        var teamId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var group = await boardService.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "Sec" }, userId, CancellationToken.None);
+        var board = await boardService.CreateBoardAsync(teamId, new CreateBoardInput { GroupId = group.Id, Name = "Board" }, userId, CancellationToken.None);
+        var existing = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput
+        {
+            BoardId = board.Id,
+            Title = "Clean card",
+            Labels = ["backend"],
+        }, BoardActor.Workflow(), CancellationToken.None);
+
+        const string secretVal = "SUPER_SECRET_TOKEN_XYZ_98765";
+        var secretScope = BuildScope(
+            teamId,
+            team: new Dictionary<string, JsonElement> { ["API_TOKEN"] = JsonSerializer.SerializeToElement(secretVal) },
+            secretPaths: new HashSet<string>(StringComparer.Ordinal) { "team.API_TOKEN" });
+        var redactor = new PersistenceSecretRedactor([secretVal]);
+
+        var createNode = new BoardCreateCardNode(boardService);
+        var updateNode = new BoardUpdateCardNode(boardService);
+        var commentNode = new BoardCommentCardNode(boardService);
+        var setStatusNode = new BoardSetStatusNode(boardService);
+        var archiveNode = new BoardArchiveCardNode(boardService);
+
+        // 1. Direct secret reference in title, description, labels (even >64 runes & mixed case!), sourceType, sourceId, sourceUrl.
+        var longLabelWithSecret = new string('a', 70) + secretVal;
+        var longDescWithSecret = new string('x', 65_000) + secretVal;
+
+        var createAttempts = new[]
+        {
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { boardId = board.Id.ToString(), title = "Token {{team.API_TOKEN}}" }), secretScope),
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { boardId = board.Id.ToString(), title = "T", description = longDescWithSecret }), secretScope, redactor),
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { boardId = board.Id.ToString(), title = "T", labels = new[] { longLabelWithSecret } }), secretScope, redactor),
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { boardId = board.Id.ToString(), title = "T", sourceType = "{{team.API_TOKEN}}" }), secretScope),
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { boardId = board.Id.ToString(), title = "T", sourceId = "{{team.API_TOKEN}}" }), secretScope),
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { boardId = board.Id.ToString(), title = "T", sourceUrl = "https://example.com/?k={{team.API_TOKEN}}" }), secretScope),
+        };
+        foreach (var ctx in createAttempts)
+        {
+            var res = await createNode.RunAsync(ctx, CancellationToken.None);
+            res.Status.ShouldBe(NodeStatus.Failure);
+            res.Error.ShouldNotBeNull();
+            res.Error!.ShouldNotContain(secretVal);
+        }
+
+        // 2. Update card: title, description, labels, prUrl (propagated secret via redactor).
+        var updateAttempts = new[]
+        {
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { cardId = existing.Card.Id.ToString(), title = $"Leaked {secretVal}" }), BuildScope(teamId), redactor),
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { cardId = existing.Card.Id.ToString(), description = $"Leaked {secretVal}" }), BuildScope(teamId), redactor),
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { cardId = existing.Card.Id.ToString(), labels = new[] { secretVal } }), BuildScope(teamId), redactor),
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { cardId = existing.Card.Id.ToString(), prUrl = $"https://github.com/org/repo/pull/1?t={secretVal}" }), BuildScope(teamId), redactor),
+        };
+        foreach (var ctx in updateAttempts)
+        {
+            var res = await updateNode.RunAsync(ctx, CancellationToken.None);
+            res.Status.ShouldBe(NodeStatus.Failure);
+            res.Error!.ShouldNotContain(secretVal);
+        }
+
+        // 3. Comment, SetStatus (reason & expectedPrUrl), Archive (reason).
+        var commentRes = await commentNode.RunAsync(
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { cardId = existing.Card.Id.ToString(), body = "Auth: {{team.API_TOKEN}}" }), secretScope),
+            CancellationToken.None);
+        commentRes.Status.ShouldBe(NodeStatus.Failure);
+        commentRes.Error!.ShouldNotContain(secretVal);
+
+        var statusReasonRes = await setStatusNode.RunAsync(
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { cardId = existing.Card.Id.ToString(), status = "PendingReview", reason = "Key {{team.API_TOKEN}}" }), secretScope),
+            CancellationToken.None);
+        statusReasonRes.Status.ShouldBe(NodeStatus.Failure);
+        statusReasonRes.Error!.ShouldNotContain(secretVal);
+
+        var statusPrRes = await setStatusNode.RunAsync(
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { cardId = existing.Card.Id.ToString(), status = "Done", expectedPrUrl = "https://github.com/org/repo/pull/1?t={{team.API_TOKEN}}" }), secretScope),
+            CancellationToken.None);
+        statusPrRes.Status.ShouldBe(NodeStatus.Failure);
+        statusPrRes.Error!.ShouldNotContain(secretVal);
+
+        var archiveRes = await archiveNode.RunAsync(
+            BuildResolvedContext(teamId, JsonSerializer.Serialize(new { cardId = existing.Card.Id.ToString(), reason = "Drop {{team.API_TOKEN}}" }), secretScope),
+            CancellationToken.None);
+        archiveRes.Status.ShouldBe(NodeStatus.Failure);
+        archiveRes.Error!.ShouldNotContain(secretVal);
+
+        // Verify card detail, board card list, and SSE event stream contain ZERO secret values.
+        (await boardService.ListCardsAsync(teamId, new ListBoardCardsFilter { BoardId = board.Id }, CancellationToken.None)).Count.ShouldBe(1);
+        var detail = await boardService.GetCardDetailAsync(teamId, existing.Card.Id, CancellationToken.None);
+        JsonSerializer.Serialize(detail).ShouldNotContain(secretVal);
+
+        var streamer = new BoardCardEventStreamer(provider.GetRequiredService<IServiceScopeFactory>(), TimeSpan.FromMilliseconds(10), TimeSpan.FromSeconds(5));
+        var tail = await streamer.OpenTailAsync(teamId, existing.Card.Id, afterSequence: 0, CancellationToken.None);
+        tail.ShouldNotBeNull();
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(80));
+        try
+        {
+            await foreach (var ev in tail!.WithCancellation(cts.Token))
+            {
+                if (ev != null) JsonSerializer.Serialize(ev).ShouldNotContain(secretVal);
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    [Fact]
+    public async Task Numeric_sourceId_from_VariableResolver_converts_cleanly_for_dedupe_and_list_and_invalid_types_fail()
+    {
+        await using var db = CreateDb();
+        var boardService = new BoardService(db, new NoopNotifier(), new NoopPostCommit(), NullLogger<BoardService>.Instance);
+
+        var teamId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var group = await boardService.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "Eng" }, userId, CancellationToken.None);
+        var board = await boardService.CreateBoardAsync(teamId, new CreateBoardInput { GroupId = group.Id, Name = "Dev" }, userId, CancellationToken.None);
+
+        // Real VariableResolver preserves integer type for sole-placeholder {{trigger.number}}.
+        var triggerScope = BuildScope(teamId, trigger: new Dictionary<string, JsonElement>
+        {
+            ["number"] = JsonSerializer.SerializeToElement(42),
+        });
+
+        var createNode = new BoardCreateCardNode(boardService);
+        var createRaw = JsonSerializer.Serialize(new
+        {
+            boardId = board.Id.ToString(),
+            title = "Issue #42",
+            sourceType = "github",
+            sourceId = "{{trigger.number}}",
+        });
+
+        var first = await createNode.RunAsync(BuildResolvedContext(teamId, createRaw, triggerScope), CancellationToken.None);
+        first.Status.ShouldBe(NodeStatus.Success);
+        first.Outputs["deduplicated"].GetBoolean().ShouldBeFalse();
+        first.Outputs["card"].GetProperty("sourceId").GetString().ShouldBe("42");
+
+        var second = await createNode.RunAsync(BuildResolvedContext(teamId, createRaw, triggerScope), CancellationToken.None);
+        second.Status.ShouldBe(NodeStatus.Success);
+        second.Outputs["deduplicated"].GetBoolean().ShouldBeTrue();
+        second.Outputs["cardId"].GetString().ShouldBe(first.Outputs["cardId"].GetString());
+
+        // board.list_cards using the same {{trigger.number}} binding finds the exact card.
+        var listNode = new BoardListCardsNode(boardService);
+        var listRaw = JsonSerializer.Serialize(new { boardId = board.Id.ToString(), sourceId = "{{trigger.number}}" });
+        var listed = await listNode.RunAsync(
+            BuildResolvedContext(teamId, listRaw, triggerScope),
+            CancellationToken.None);
+        listed.Status.ShouldBe(NodeStatus.Success);
+        listed.Outputs["count"].GetInt32().ShouldBe(1);
+        listed.Outputs["firstCard"].GetProperty("id").GetString().ShouldBe(first.Outputs["cardId"].GetString());
+
+        // Non-integral numbers, booleans, objects, arrays, and bound nulls fail instead of silently dropping sourceId!
+        foreach (var badVal in new JsonElement[]
+        {
+            JsonSerializer.SerializeToElement(12.5),
+            JsonSerializer.SerializeToElement(true),
+            JsonSerializer.SerializeToElement(new { id = 42 }),
+            JsonSerializer.SerializeToElement(new[] { 42 }),
+            JsonSerializer.SerializeToElement<string?>(null),
+        })
+        {
+            var badScope = BuildScope(teamId, trigger: new Dictionary<string, JsonElement> { ["number"] = badVal });
+            (await createNode.RunAsync(BuildResolvedContext(teamId, createRaw, badScope), CancellationToken.None)).Status.ShouldBe(NodeStatus.Failure);
+            (await listNode.RunAsync(BuildResolvedContext(teamId, listRaw, badScope), CancellationToken.None)).Status.ShouldBe(NodeStatus.Failure);
+        }
+    }
+
+    [Fact]
+    public async Task BoardWaitCardNode_timeout_resume_prioritizes_persisted_payload_over_modified_bound_variables()
+    {
+        await using var db = CreateDb();
+        var postCommit = new NoopPostCommit();
+        var notifier = new NoopNotifier();
+        var boardService = new BoardService(db, notifier, postCommit, NullLogger<BoardService>.Instance);
+
+        var teamId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var group = await boardService.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "G" }, userId, CancellationToken.None);
+        var board = await boardService.CreateBoardAsync(teamId, new CreateBoardInput { GroupId = group.Id, Name = "B" }, userId, CancellationToken.None);
+
+        var cardA = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Card A (still pending)" }, BoardActor.Workflow(), CancellationToken.None);
+        var cardB = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput { BoardId = board.Id, Title = "Card B (already done)" }, BoardActor.Workflow(), CancellationToken.None);
+        await boardService.SetCardStatusAsync(teamId, cardB.Card.Id, BoardCardStatus.Done, "Completed early", BoardActor.Workflow(), CancellationToken.None);
+
+        var waitNode = new BoardWaitCardNode(boardService);
+        var rawInputs = """{"cardId":"{{project.app.targetCardId}}","waitFor":"{{project.app.targetWait}}","timeoutMinutes":10}""";
+
+        // 1. Park while project variable points to Card A (waitFor = Done).
+        var parkScope = BuildScope(teamId, projects: new Dictionary<string, IReadOnlyDictionary<string, JsonElement>>
+        {
+            ["app"] = new Dictionary<string, JsonElement>
+            {
+                ["targetCardId"] = JsonSerializer.SerializeToElement(cardA.Card.Id.ToString()),
+                ["targetWait"] = JsonSerializer.SerializeToElement("Done"),
+            },
+        });
+        var parked = await waitNode.RunAsync(BuildResolvedContext(teamId, rawInputs, parkScope), CancellationToken.None);
+        parked.Status.ShouldBe(NodeStatus.Suspended);
+        var timeoutPayload = parked.SuspendUntil!.TimeoutPayload!.Value.Clone();
+
+        // 2. While waiting, operator changes project variable to point to Card B (which is already Done) and waitFor = Delivered!
+        var mutatedScope = BuildScope(teamId, projects: new Dictionary<string, IReadOnlyDictionary<string, JsonElement>>
+        {
+            ["app"] = new Dictionary<string, JsonElement>
+            {
+                ["targetCardId"] = JsonSerializer.SerializeToElement(cardB.Card.Id.ToString()),
+                ["targetWait"] = JsonSerializer.SerializeToElement("Delivered"),
+            },
+        });
+
+        // 3. Timeout resumes: MUST evaluate original Card A (timedOut=true), NEVER Card B!
+        var resumed = await waitNode.RunAsync(BuildResolvedContext(teamId, rawInputs, mutatedScope, resumePayload: timeoutPayload), CancellationToken.None);
+        resumed.Status.ShouldBe(NodeStatus.Success);
+        resumed.Outputs["timedOut"].GetBoolean().ShouldBeTrue();
+        resumed.Outputs["card"].GetProperty("id").GetGuid().ShouldBe(cardA.Card.Id);
+
+        // 4. Legacy timeout payload without cardId/waitFor still falls back to inputs cleanly.
+        var legacyPayload = JsonSerializer.SerializeToElement(new { timedOut = true, deadlineAt = DateTimeOffset.UtcNow.AddMinutes(5) });
+        var legacyResumed = await waitNode.RunAsync(BuildResolvedContext(teamId, rawInputs, mutatedScope, resumePayload: legacyPayload), CancellationToken.None);
+        legacyResumed.Status.ShouldBe(NodeStatus.Success);
+        legacyResumed.Outputs["card"].GetProperty("id").GetGuid().ShouldBe(cardB.Card.Id);
+        legacyResumed.Outputs["timedOut"].GetBoolean().ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task Board_nodes_reject_invalid_labels_elements_and_preserve_existing_labels_while_allowing_explicit_empty_clear()
+    {
+        await using var db = CreateDb();
+        var boardService = new BoardService(db, new NoopNotifier(), new NoopPostCommit(), NullLogger<BoardService>.Instance);
+
+        var teamId = Guid.NewGuid();
+        var userId = Guid.NewGuid();
+        var group = await boardService.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "G" }, userId, CancellationToken.None);
+        var board = await boardService.CreateBoardAsync(teamId, new CreateBoardInput { GroupId = group.Id, Name = "B" }, userId, CancellationToken.None);
+        var card = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput
+        {
+            BoardId = board.Id,
+            Title = "Labeled card",
+            Labels = ["backend", "frontend"],
+            SplitMode = "single",
+        }, BoardActor.Workflow(), CancellationToken.None);
+
+        var createNode = new BoardCreateCardNode(boardService);
+        var updateNode = new BoardUpdateCardNode(boardService);
+        var listNode = new BoardListCardsNode(boardService);
+
+        object[] invalidLabelsInputs =
+        [
+            new[] { new { name = "backend" } },
+            new object[] { "backend", 123 },
+            new object[] { "backend", "   " },
+            new { name = "backend" },
+            42,
+        ];
+
+        foreach (var badLabels in invalidLabelsInputs)
+        {
+            (await createNode.RunAsync(BuildContext(teamId, new()
+            {
+                ["boardId"] = board.Id.ToString(),
+                ["title"] = "Bad labels",
+                ["labels"] = badLabels,
+            }), CancellationToken.None)).Status.ShouldBe(NodeStatus.Failure);
+
+            (await updateNode.RunAsync(BuildContext(teamId, new()
+            {
+                ["cardId"] = card.Card.Id.ToString(),
+                ["labels"] = badLabels,
+            }), CancellationToken.None)).Status.ShouldBe(NodeStatus.Failure);
+
+            (await listNode.RunAsync(BuildContext(teamId, new()
+            {
+                ["boardId"] = board.Id.ToString(),
+                ["labels"] = badLabels,
+            }), CancellationToken.None)).Status.ShouldBe(NodeStatus.Failure);
+        }
+
+        // Original labels must remain completely intact after failed updates.
+        var afterFailedUpdates = await boardService.GetCardAsync(teamId, card.Card.Id, CancellationToken.None);
+        afterFailedUpdates!.Labels.ShouldBe(["backend", "frontend"]);
+
+        // Explicit empty array [] still clears labels as intended.
+        var cleared = await updateNode.RunAsync(BuildContext(teamId, new()
+        {
+            ["cardId"] = card.Card.Id.ToString(),
+            ["labels"] = Array.Empty<string>(),
+        }), CancellationToken.None);
+        cleared.Status.ShouldBe(NodeStatus.Success);
+        (await boardService.GetCardAsync(teamId, card.Card.Id, CancellationToken.None))!.Labels.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task Board_nodes_reject_comma_combined_enum_status_and_enforce_assignee_permission_and_active_lease_guard()
+    {
+        await using var db = CreateDb();
+        var postCommit = new NoopPostCommit();
+        var notifier = new NoopNotifier();
+        var boardService = new BoardService(db, notifier, postCommit, NullLogger<BoardService>.Instance);
+        var dispatch = new BoardDispatchService(db, boardService, notifier, postCommit, NullLogger<BoardDispatchService>.Instance);
+
+        var teamId = Guid.NewGuid();
+        var memberA = Guid.NewGuid();
+        var memberB = Guid.NewGuid();
+        var viewerId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+
+        db.User.AddRange(
+            new User { Id = memberA, Name = "Alice", Email = "a@example.com", PasswordHash = "x", CreatedDate = now, LastModifiedDate = now },
+            new User { Id = memberB, Name = "Bob", Email = "b@example.com", PasswordHash = "x", CreatedDate = now, LastModifiedDate = now },
+            new User { Id = viewerId, Name = "Vic", Email = "v@example.com", PasswordHash = "x", CreatedDate = now, LastModifiedDate = now });
+        db.TeamMembership.AddRange(
+            new TeamMembership { Id = Guid.NewGuid(), TeamId = teamId, UserId = memberA, Role = TeamRole.Member, CreatedDate = now, LastModifiedDate = now },
+            new TeamMembership { Id = Guid.NewGuid(), TeamId = teamId, UserId = memberB, Role = TeamRole.Member, CreatedDate = now, LastModifiedDate = now },
+            new TeamMembership { Id = Guid.NewGuid(), TeamId = teamId, UserId = viewerId, Role = TeamRole.Viewer, CreatedDate = now, LastModifiedDate = now });
+        await db.SaveChangesAsync();
+
+        var group = await boardService.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "G" }, memberA, CancellationToken.None);
+        var board = await boardService.CreateBoardAsync(teamId, new CreateBoardInput { GroupId = group.Id, Name = "B" }, memberA, CancellationToken.None);
+
+        // Comma-combined enum string "InProgress, PendingReview" must fail board.set_status (never bitwise-OR to Done).
+        var card = await boardService.CreateCardAsync(teamId, new CreateBoardCardInput
+        {
+            BoardId = board.Id,
+            Title = "Enum guard card",
+            AssigneeUserId = memberA,
+        }, BoardActor.Workflow(), CancellationToken.None);
+        var badStatus = await new BoardSetStatusNode(boardService).RunAsync(BuildContext(teamId, new()
+        {
+            ["cardId"] = card.Card.Id.ToString(),
+            ["status"] = "InProgress, PendingReview",
+        }), CancellationToken.None);
+        badStatus.Status.ShouldBe(NodeStatus.Failure);
+        (await boardService.GetCardAsync(teamId, card.Card.Id, CancellationToken.None))!.Status.ShouldBe(BoardCardStatus.PendingDispatch);
+
+        // Assigning Viewer via board.create_card and board.assign_card fails cleanly.
+        var createViewer = await new BoardCreateCardNode(boardService).RunAsync(BuildContext(teamId, new()
+        {
+            ["boardId"] = board.Id.ToString(),
+            ["title"] = "Viewer assigned",
+            ["assigneeUserId"] = viewerId.ToString(),
+        }), CancellationToken.None);
+        createViewer.Status.ShouldBe(NodeStatus.Failure);
+
+        var assignNode = new BoardAssignCardNode(boardService);
+        var assignViewer = await assignNode.RunAsync(BuildContext(teamId, new()
+        {
+            ["cardId"] = card.Card.Id.ToString(),
+            ["assigneeUserId"] = viewerId.ToString(),
+        }), CancellationToken.None);
+        assignViewer.Status.ShouldBe(NodeStatus.Failure);
+
+        // Reassigning while Alice holds an active lease fails cleanly through board.assign_card.
+        var claim = await dispatch.ClaimLeaseAsync(teamId, memberA, new ClaimBoardCardLeaseInput
+        {
+            ClientInstanceId = "worker-a",
+            Scope = BoardDispatchScope.OwnerAssignedOnly,
+        }, CancellationToken.None);
+        claim.ShouldNotBeNull();
+
+        var conflictAssign = await assignNode.RunAsync(BuildContext(teamId, new()
+        {
+            ["cardId"] = card.Card.Id.ToString(),
+            ["assigneeUserId"] = memberB.ToString(),
+        }), CancellationToken.None);
+        conflictAssign.Status.ShouldBe(NodeStatus.Failure);
+        conflictAssign.Error!.ShouldContain("active lease");
+    }
+
+    private sealed class AlwaysValidStandingCheck : ITeamStandingCheck
+    {
+        public bool WithinTokenLifetime() => true;
+        public Task<bool> HoldsAsync(Guid teamId, CancellationToken cancellationToken) => Task.FromResult(true);
     }
 }

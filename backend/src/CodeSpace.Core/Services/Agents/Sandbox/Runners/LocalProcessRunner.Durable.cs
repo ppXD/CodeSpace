@@ -542,10 +542,10 @@ public sealed partial class LocalProcessRunner
 
             offset = advanced;
 
-            if (NativeDeadlineExpired(handle)) return await TimeoutAsync(handle, offset, onStdoutFrame, cancellationToken, onCheckpoint).ConfigureAwait(false);
+            if (NativeDeadlineExpired(handle)) return await TimeoutAsync(handle, offset, onStdoutFrame, cancellationToken).ConfigureAwait(false);
 
             if (TryReadExitCode(exitPath, out var code))
-                return await CompleteFromSpoolAsync(handle, offset, code, onStdoutFrame, cancellationToken, onCheckpoint).ConfigureAwait(false);
+                return await CompleteFromSpoolAsync(handle, offset, code, onStdoutFrame, cancellationToken).ConfigureAwait(false);
 
             // The execution wall deadline is checked BEFORE the lease and nothing can renew past it. It is not the whole
             // safety argument though — it is optional (TimeoutSeconds ≤0 ⇒ MaxValue), and a run without one refuses the
@@ -553,14 +553,14 @@ public sealed partial class LocalProcessRunner
             // stop: VanishedAsync classifies that corpse by how it died, where OOM evidence keeps its own verdict and only
             // a plain failure past the deadline becomes a timeout. A pid this worker cannot resolve is not provably gone.
             if (DateTimeOffset.UtcNow >= handle.Deadline && !IsSupervisorGone(handle))
-                return await TimeoutAsync(handle, offset, onStdoutFrame, cancellationToken, onCheckpoint).ConfigureAwait(false);
+                return await TimeoutAsync(handle, offset, onStdoutFrame, cancellationToken).ConfigureAwait(false);
 
             if (progress is not null)
             {
                 progress.Observe();
 
                 if (progress.NoProgress)
-                    return await StalledAsync(handle, offset, onStdoutFrame, cancellationToken, onCheckpoint).ConfigureAwait(false);
+                    return await StalledAsync(handle, offset, onStdoutFrame, cancellationToken).ConfigureAwait(false);
             }
 
             // Only a pid THIS worker can resolve may end the observation as vanished. A re-attach dispatched onto a
@@ -568,7 +568,7 @@ public sealed partial class LocalProcessRunner
             // exit marker on a shared spool — and otherwise lands on the deadline / no-progress bound rather than
             // reporting a live run as failed.
             if (IsSupervisorGone(handle))
-                return await VanishedAsync(handle, offset, onStdoutFrame, cancellationToken, onCheckpoint).ConfigureAwait(false);
+                return await VanishedAsync(handle, offset, onStdoutFrame, cancellationToken).ConfigureAwait(false);
 
             await Task.Delay(PollInterval, cancellationToken).ConfigureAwait(false);
         }
@@ -689,7 +689,7 @@ public sealed partial class LocalProcessRunner
     }
 
     /// <summary>Final drain (incl. a trailing partial line) + the bounded stderr excerpt, mapped to Success / Failed / ResourceExhausted by the exit code and the run's cgroup OOM evidence.</summary>
-    private async Task<SandboxResult> CompleteFromSpoolAsync(SandboxHandle handle, long offset, int exitCode, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, CancellationToken ct, Func<long, CancellationToken, Task>? onCheckpoint = null)
+    private async Task<SandboxResult> CompleteFromSpoolAsync(SandboxHandle handle, long offset, int exitCode, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, CancellationToken ct)
     {
         var producerExited = await WaitForProducerExitAsync(handle, ct).ConfigureAwait(false);
         if (producerExited && SuccessfulLogCopiers(handle) && await WaitForSpoolsQuiescentAsync(handle, ct).ConfigureAwait(false))
@@ -700,7 +700,7 @@ public sealed partial class LocalProcessRunner
 
         await TearDownIsolationAsync(handle).ConfigureAwait(false);
 
-        await DrainAllFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, ct, onCheckpoint).ConfigureAwait(false);
+        await EmitNewFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
 
         var stderr = await ReadDiagnosticTailAsync(Path.Combine(handle.SpoolDirectory, StderrFile)).ConfigureAwait(false);
 
@@ -730,13 +730,13 @@ public sealed partial class LocalProcessRunner
     }
 
     /// <summary>Deadline elapsed: terminate the process tree, drain what landed, return TimedOut.</summary>
-    private async Task<SandboxResult> TimeoutAsync(SandboxHandle handle, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, CancellationToken ct, Func<long, CancellationToken, Task>? onCheckpoint = null)
+    private async Task<SandboxResult> TimeoutAsync(SandboxHandle handle, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, CancellationToken ct)
     {
         await KillByIdAndWaitAsync(handle, ct).ConfigureAwait(false);
 
         await TearDownIsolationAsync(handle).ConfigureAwait(false);
 
-        await DrainAllFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, ct, onCheckpoint).ConfigureAwait(false);
+        await EmitNewFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
 
         var stderr = await ReadDiagnosticTailAsync(Path.Combine(handle.SpoolDirectory, StderrFile)).ConfigureAwait(false);
 
@@ -744,13 +744,13 @@ public sealed partial class LocalProcessRunner
     }
 
     /// <summary>The no-progress watchdog tripped (no progress signal of any kind for the whole window): terminate the process tree, drain what landed, return Stalled — the SAME terminal it has always resolved to; only WHEN it is reached changed.</summary>
-    private async Task<SandboxResult> StalledAsync(SandboxHandle handle, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, CancellationToken ct, Func<long, CancellationToken, Task>? onCheckpoint = null)
+    private async Task<SandboxResult> StalledAsync(SandboxHandle handle, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, CancellationToken ct)
     {
         await KillByIdAndWaitAsync(handle, ct).ConfigureAwait(false);
 
         await TearDownIsolationAsync(handle).ConfigureAwait(false);
 
-        await DrainAllFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, ct, onCheckpoint).ConfigureAwait(false);
+        await EmitNewFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
 
         var stderr = await ReadDiagnosticTailAsync(Path.Combine(handle.SpoolDirectory, StderrFile)).ConfigureAwait(false);
 
@@ -758,19 +758,19 @@ public sealed partial class LocalProcessRunner
     }
 
     /// <summary>Supervisor disappeared: it writes the marker before exiting, so re-check after a beat — a true "gone with no marker" was a kill. It is TimedOut when a controller's deadline stop is on record, or when it is a plain failure observed after its deadline, including the re-check delay; OOM evidence keeps its own verdict. Internal so a test can hand it that corpse: the loop has no signal for the gap it falls into.</summary>
-    internal async Task<SandboxResult> VanishedAsync(SandboxHandle handle, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, CancellationToken ct, Func<long, CancellationToken, Task>? onCheckpoint = null)
+    internal async Task<SandboxResult> VanishedAsync(SandboxHandle handle, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, CancellationToken ct)
     {
         await Task.Delay(PollInterval, ct).ConfigureAwait(false);
 
         // The marker re-check delegates to CompleteFromSpoolAsync (which itself tears the netns down), so tear down only
         // on the genuine "gone with no marker" branch below — idempotence makes a double-call harmless either way.
         if (TryReadExitCode(Path.Combine(handle.SpoolDirectory, ExitMarkerFile), out var code))
-            return await CompleteFromSpoolAsync(handle, offset, code, onFrame, ct, onCheckpoint).ConfigureAwait(false);
+            return await CompleteFromSpoolAsync(handle, offset, code, onFrame, ct).ConfigureAwait(false);
 
         // A broker or guardian that enforces the deadline after the loop read the stop file and the clock, but before it
         // read liveness, leaves this same corpse: no marker, supervisor gone. Its stop record says the deadline killed it,
         // ahead of the OOM counter, which is cumulative: a child OOM the run survived must not claim a later deadline kill.
-        if (NativeDeadlineExpired(handle)) return await TimeoutAsync(handle, offset, onFrame, ct, onCheckpoint).ConfigureAwait(false);
+        if (NativeDeadlineExpired(handle)) return await TimeoutAsync(handle, offset, onFrame, ct).ConfigureAwait(false);
 
         // Same read as the marker path, and for the same reason: the OOM killer can take the supervisor along with the
         // agent, leaving no marker at all — the cgroup counter is what tells that apart from an external kill.
@@ -778,11 +778,11 @@ public sealed partial class LocalProcessRunner
 
         // Without a stop record the clock may only claim a plain failure: an OOM kill just before the deadline stays
         // ResourceExhausted even though the re-check delay above carried it past the deadline.
-        if (status == SandboxStatus.Failed && DateTimeOffset.UtcNow >= handle.Deadline) return await TimeoutAsync(handle, offset, onFrame, ct, onCheckpoint).ConfigureAwait(false);
+        if (status == SandboxStatus.Failed && DateTimeOffset.UtcNow >= handle.Deadline) return await TimeoutAsync(handle, offset, onFrame, ct).ConfigureAwait(false);
 
         await TearDownIsolationAsync(handle).ConfigureAwait(false);
 
-        await DrainAllFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, ct, onCheckpoint).ConfigureAwait(false);
+        await EmitNewFramesAsync(Path.Combine(handle.SpoolDirectory, StdoutFile), offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
 
         var stderr = await ReadVanishedDiagnosticsAsync(handle).ConfigureAwait(false);
 
@@ -933,67 +933,11 @@ public sealed partial class LocalProcessRunner
     /// <summary>Read the complete frames that landed since <paramref name="offset"/>, emit each with its exact source range, and return the advanced offset.</summary>
     private static async Task<long> EmitNewFramesAsync(string path, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, bool drainPartial, CancellationToken ct)
     {
-        var (newOffset, _) = await EmitNewFramesWithCompletenessAsync(path, offset, onFrame, drainPartial, ct).ConfigureAwait(false);
-        return newOffset;
-    }
-
-    private static async Task<(long NewOffset, bool EndsComplete)> EmitNewFramesWithCompletenessAsync(string path, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, bool drainPartial, CancellationToken ct)
-    {
-        ct.ThrowIfCancellationRequested();
-
         var (frames, newOffset) = ReadNewFrames(path, offset, drainPartial);
 
-        foreach (var frame in frames)
-        {
-            ct.ThrowIfCancellationRequested();
-            await onFrame(frame, ct).ConfigureAwait(false);
-        }
+        foreach (var frame in frames) await onFrame(frame, ct).ConfigureAwait(false);
 
-        ct.ThrowIfCancellationRequested();
-
-        var endsComplete = frames.Count == 0 || frames[^1].IsComplete;
-        return (newOffset, endsComplete);
-    }
-
-    /// <summary>
-    /// Drain every remaining frame from <paramref name="offset"/> through the spool's current end in bounded
-    /// <see cref="MaxReadChunk"/> passes, including any trailing partial line. Honors <paramref name="ct"/> between
-    /// every frame and chunk pass, and invokes <paramref name="onCheckpoint"/> after each complete-frame batch using
-    /// the same persist-events-then-advance-offset protocol as the live tail loop.
-    /// </summary>
-    internal static async Task<long> DrainAllFramesAsync(string path, long offset, Func<SandboxOutputFrame, CancellationToken, Task> onFrame, CancellationToken ct, Func<long, CancellationToken, Task>? onCheckpoint = null)
-    {
-        ct.ThrowIfCancellationRequested();
-
-        long endOffset;
-        try
-        {
-            var info = new FileInfo(path);
-            if (!info.Exists) return offset;
-            endOffset = info.Length;
-        }
-        catch (FileNotFoundException)
-        {
-            return offset;
-        }
-
-        while (offset < endOffset)
-        {
-            ct.ThrowIfCancellationRequested();
-
-            var (advanced, endsComplete) = await EmitNewFramesWithCompletenessAsync(path, offset, onFrame, drainPartial: true, ct).ConfigureAwait(false);
-
-            if (advanced <= offset) break;
-
-            // Advance the durable offset only on complete-line boundaries (so a mid-line secret-redaction carry is
-            // never split across a crash/re-attach), matching the live observer's persist-before-checkpoint invariant.
-            if (endsComplete && onCheckpoint is not null)
-                await onCheckpoint(advanced, ct).ConfigureAwait(false);
-
-            offset = advanced;
-        }
-
-        return offset;
+        return newOffset;
     }
 
     /// <summary>
@@ -1664,7 +1608,7 @@ public sealed partial class LocalProcessRunner
         fs.Seek(offset, SeekOrigin.Begin);
         var buffer = new byte[(int)Math.Min(fs.Length - offset, MaxReadChunk)];
         var read = fs.Read(buffer, 0, buffer.Length);
-        var boundary = ResolveFrameBoundary(buffer, read, drainPartial, reachesEnd: offset + read >= fs.Length);
+        var boundary = ResolveFrameBoundary(buffer, read, drainPartial);
 
         if (boundary.Bytes == 0) return (Array.Empty<SandboxOutputFrame>(), offset);
 
@@ -1690,14 +1634,14 @@ public sealed partial class LocalProcessRunner
         new(Encoding.UTF8.GetString(buffer, textStart, textEnd - textStart), offset + textStart, offset + sourceEnd, isComplete);
 
     /// <summary>How many bytes this pass consumes and whether its non-newline tail is a whole final frame.</summary>
-    private static (int Bytes, bool IsComplete) ResolveFrameBoundary(byte[] buffer, int read, bool drainPartial, bool reachesEnd)
+    private static (int Bytes, bool IsComplete) ResolveFrameBoundary(byte[] buffer, int read, bool drainPartial)
     {
-        if (drainPartial && reachesEnd) return (read, true);
+        if (drainPartial) return (read, true);
 
         for (var i = read - 1; i >= 0; i--)
             if (buffer[i] == (byte)'\n') return (i + 1, true);
 
-        return read == MaxReadChunk || drainPartial ? (WholeCharacters(buffer, read), false) : (0, false);
+        return read == MaxReadChunk ? (WholeCharacters(buffer, read), false) : (0, false);
     }
 
     /// <summary>Split decoded spool text into lines: drop the empty remainder after a final newline, keep a non-empty trailing partial, and trim a CR from CRLF endings.</summary>

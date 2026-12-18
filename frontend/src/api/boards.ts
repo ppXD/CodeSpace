@@ -109,6 +109,7 @@ export interface BoardCardPage {
   items: BoardCardDto[];
   nextCursor: string | null;
   hasMore: boolean;
+  latestEventSequence?: number | null;
 }
 
 export interface ListBoardCardsOptions {

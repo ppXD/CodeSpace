@@ -60,26 +60,28 @@ public sealed class BoardUpdateCardNode : INodeRuntime
     {
         if (!NodeScopeReader.TryReadTeamId(context, out var teamId))
             return NodeResult.Fail("This run has no team context.");
+        if (!BoardNodeHelpers.TryEnsureNoSecretsInFields(context, ["title", "description", "labels", "prUrl"], out var secretError))
+            return NodeResult.Fail(secretError!);
         if (!BoardNodeHelpers.TryReadGuid(context, "cardId", out var cardId))
             return NodeResult.Fail("Input 'cardId' is required and must be a UUID.");
-        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "repositoryId", out var repositoryId, out var repoError))
+        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "repositoryId", out var repositoryId, out var repoError, failOnBoundEmpty: true))
             return NodeResult.Fail(repoError!);
-
-        string? titleInput = null;
-        if (context.Inputs.TryGetValue("title", out var titleEl) && titleEl.ValueKind == JsonValueKind.String)
-            titleInput = titleEl.GetString();
-
-        string? prUrlInput = null;
-        if (context.Inputs.TryGetValue("prUrl", out var prEl) && prEl.ValueKind == JsonValueKind.String)
-            prUrlInput = prEl.GetString();
+        if (!BoardNodeHelpers.TryReadOptionalString(context, "title", out var titleInput, out var titleError, failOnBoundEmpty: true, trim: false, preserveEmptyString: true))
+            return NodeResult.Fail(titleError!);
+        if (!BoardNodeHelpers.TryReadOptionalString(context, "description", out var descInput, out var descError, failOnBoundEmpty: false, trim: false, preserveEmptyString: true))
+            return NodeResult.Fail(descError!);
+        if (!BoardNodeHelpers.TryReadOptionalLabels(context, "labels", out var labels, out var labelsError, failOnBoundEmpty: true))
+            return NodeResult.Fail(labelsError!);
+        if (!BoardNodeHelpers.TryReadOptionalHttpUrl(context, "prUrl", out var prUrlInput, out var prUrlError, failOnBoundEmpty: true, preserveEmptyString: true))
+            return NodeResult.Fail(prUrlError!);
 
         try
         {
             var card = await _boardService.UpdateCardAsync(teamId, cardId, new UpdateBoardCardInput
             {
                 Title = titleInput,
-                DescriptionMd = context.Inputs.TryGetValue("description", out var descEl) && descEl.ValueKind == JsonValueKind.String ? descEl.GetString() : null,
-                Labels = BoardNodeHelpers.ReadOptionalStringArray(context, "labels"),
+                DescriptionMd = descInput,
+                Labels = labels,
                 RepositoryId = repositoryId,
                 PrUrl = prUrlInput,
             }, BoardNodeHelpers.WorkflowActor(context), cancellationToken).ConfigureAwait(false);

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CodeSpace.Messages.Dtos.Boards;
+using CodeSpace.Messages.Enums;
 
 namespace CodeSpace.Core.Services.Boards;
 
@@ -18,19 +19,32 @@ public static class BoardCardWaitPayload
         Converters = { new JsonStringEnumConverter() },
     };
 
-    public static object Build(BoardCardDto? card, bool timedOut, DateTimeOffset? deadlineAt = null)
+    public static object Build(
+        BoardCardDto? card,
+        bool timedOut,
+        DateTimeOffset? deadlineAt = null,
+        Guid? cardId = null,
+        BoardCardWaitCondition? waitFor = null,
+        long? parkedAtEventSequence = null)
     {
-        if (deadlineAt.HasValue)
+        if (timedOut || deadlineAt.HasValue || cardId.HasValue || waitFor.HasValue || parkedAtEventSequence.HasValue)
         {
-            return new
+            var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
             {
-                card,
-                status = card?.Status.ToString(),
-                prUrl = card?.PrUrl,
-                deliverySummary = card?.DeliverySummary,
-                timedOut,
-                deadlineAt = deadlineAt.Value,
+                ["card"] = card,
+                ["status"] = card?.Status.ToString(),
+                ["prUrl"] = card?.PrUrl,
+                ["deliverySummary"] = card?.DeliverySummary,
+                ["timedOut"] = timedOut,
             };
+
+            var resolvedCardId = cardId ?? card?.Id;
+            if (resolvedCardId.HasValue) payload["cardId"] = resolvedCardId.Value;
+            if (waitFor.HasValue) payload["waitFor"] = waitFor.Value.ToString();
+            if (deadlineAt.HasValue) payload["deadlineAt"] = deadlineAt.Value;
+            if (parkedAtEventSequence.HasValue) payload["parkedAtEventSequence"] = parkedAtEventSequence.Value;
+
+            return payload;
         }
 
         return new
@@ -43,11 +57,50 @@ public static class BoardCardWaitPayload
         };
     }
 
-    public static string Serialize(BoardCardDto? card, bool timedOut, DateTimeOffset? deadlineAt = null) =>
-        JsonSerializer.Serialize(Build(card, timedOut, deadlineAt), JsonOptions);
+    public static string Serialize(
+        BoardCardDto? card,
+        bool timedOut,
+        DateTimeOffset? deadlineAt = null,
+        Guid? cardId = null,
+        BoardCardWaitCondition? waitFor = null,
+        long? parkedAtEventSequence = null) =>
+        JsonSerializer.Serialize(Build(card, timedOut, deadlineAt, cardId, waitFor, parkedAtEventSequence), JsonOptions);
 
-    public static JsonElement ToElement(BoardCardDto? card, bool timedOut, DateTimeOffset? deadlineAt = null) =>
-        JsonSerializer.SerializeToElement(Build(card, timedOut, deadlineAt), JsonOptions);
+    public static JsonElement ToElement(
+        BoardCardDto? card,
+        bool timedOut,
+        DateTimeOffset? deadlineAt = null,
+        Guid? cardId = null,
+        BoardCardWaitCondition? waitFor = null,
+        long? parkedAtEventSequence = null) =>
+        JsonSerializer.SerializeToElement(Build(card, timedOut, deadlineAt, cardId, waitFor, parkedAtEventSequence), JsonOptions);
+
+    public static bool TryReadCardId(JsonElement payload, out Guid cardId)
+    {
+        if (payload.ValueKind == JsonValueKind.Object)
+        {
+            if (payload.TryGetProperty("cardId", out var idEl)
+                && idEl.ValueKind == JsonValueKind.String
+                && Guid.TryParse(idEl.GetString(), out cardId)
+                && cardId != Guid.Empty)
+            {
+                return true;
+            }
+
+            if (payload.TryGetProperty("card", out var cardEl)
+                && cardEl.ValueKind == JsonValueKind.Object
+                && cardEl.TryGetProperty("id", out var nestedId)
+                && nestedId.ValueKind == JsonValueKind.String
+                && Guid.TryParse(nestedId.GetString(), out cardId)
+                && cardId != Guid.Empty)
+            {
+                return true;
+            }
+        }
+
+        cardId = Guid.Empty;
+        return false;
+    }
 
     public static bool TryReadDeadlineAt(JsonElement payload, out DateTimeOffset deadlineAt)
     {
@@ -60,6 +113,35 @@ public static class BoardCardWaitPayload
         }
         deadlineAt = default;
         return false;
+    }
+
+    public static bool TryReadParkedAtEventSequence(JsonElement payload, out long sequence)
+    {
+        if (payload.ValueKind == JsonValueKind.Object
+            && payload.TryGetProperty("parkedAtEventSequence", out var el)
+            && el.ValueKind == JsonValueKind.Number
+            && el.TryGetInt64(out sequence)
+            && sequence >= 0)
+        {
+            return true;
+        }
+
+        sequence = 0;
+        return false;
+    }
+
+    public static long? ReadParkedAtEventSequence(string? payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            return TryReadParkedAtEventSequence(doc.RootElement, out var seq) ? seq : null;
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     public static Dictionary<string, JsonElement> ToNodeOutputs(BoardCardDto? card, bool timedOut) =>

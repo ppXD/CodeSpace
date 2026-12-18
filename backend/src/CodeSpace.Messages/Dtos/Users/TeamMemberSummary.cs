@@ -31,4 +31,10 @@ public sealed record TeamMemberSummary
 
     /// <summary>When they joined. Null for an owner seeded without a membership row (see migration 0008).</summary>
     public DateTimeOffset? JoinedAt { get; init; }
+
+    /// <summary>
+    /// Effective team permissions granted to this member (expanding their <see cref="Role"/> and any active
+    /// global Admin elevation via <c>TeamPermissionMatrix.GrantedTo</c>). Null for bots.
+    /// </summary>
+    public IReadOnlyList<string>? EffectivePermissions { get; init; }
 }

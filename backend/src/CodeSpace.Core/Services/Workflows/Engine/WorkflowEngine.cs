@@ -2875,6 +2875,7 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
             .ToListAsync(cancellationToken).ConfigureAwait(false);
 
         InjectWaitAnswers(waits, bodyState.ResumePayloads);
+        RecordPendingBoardCardWaits(waits, iterationKey, bodyState.ResumePayloads, bodyState.PendingWaitIds);
     }
 
     // The three iteration-key helpers below are the nested-loop key backbone (durable resume parses
@@ -3414,6 +3415,31 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
             .ToListAsync(cancellationToken).ConfigureAwait(false);
 
         InjectWaitAnswers(waits, state.ResumePayloads);
+        RecordPendingBoardCardWaits(waits, NoIteration, state.ResumePayloads, state.PendingWaitIds);
+    }
+
+    /// <summary>
+    /// Tracks top-level / loop-body <see cref="WorkflowWaitKinds.BoardCard"/> cells that STILL have a Pending wait
+    /// on replay (when a parallel sibling resolved first via immediate <c>ResumeWaitAsync</c>). Mirrors
+    /// <see cref="RehydrateMapBranchAsync"/>'s still-suspended check so the re-walk preserves the sibling wait's
+    /// existing row, <c>WaitId</c>, and original <c>WakeAt</c> deadline instead of replacing it with a fresh timeout.
+    /// </summary>
+    private static void RecordPendingBoardCardWaits(
+        IEnumerable<WorkflowRunWait> waits,
+        string iterationKey,
+        IDictionary<string, JsonElement> resumePayloads,
+        IDictionary<string, Guid> pendingWaitIds)
+    {
+        foreach (var wait in waits.OrderBy(w => w.CreatedAt))
+        {
+            if (wait.IterationKey == iterationKey
+                && wait.Status == WorkflowWaitStatuses.Pending
+                && wait.WaitKind == WorkflowWaitKinds.BoardCard
+                && !resumePayloads.ContainsKey(wait.NodeId))
+            {
+                pendingWaitIds[wait.NodeId] = wait.Id;
+            }
+        }
     }
 
     /// <summary>
@@ -3464,6 +3490,27 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
     /// </summary>
     private async Task<NodeRunOutcome> ExecuteNodeAsync(WorkflowRun run, NodeDefinition node, NodeRunScope scope, WalkerState state, CancellationToken cancellationToken, string iterationKey = NoIteration)
     {
+        // On a resumed run the node was suspended; rehydrate loaded its resolved wait's payload
+        // into state.ResumePayloads. The node knows it's being resumed via this.
+        var resumePayload = state.ResumePayloads.TryGetValue(node.Id, out var rp) ? rp : (JsonElement?)null;
+
+        // If a parallel top-level / loop-body BoardCard wait is STILL Pending during a sibling's immediate replay,
+        // keep its existing wait row (and original WakeAt / scheduled deadline job) intact instead of re-executing
+        // the node and replacing the wait with a brand-new timeout. Re-check live wait state so a concurrent
+        // resolution that landed right after rehydration is picked up immediately.
+        if (resumePayload is null && state.PendingWaitIds.TryGetValue(node.Id, out var pendingWaitId))
+        {
+            var existingWait = await _db.WorkflowRunWait.AsNoTracking()
+                .FirstOrDefaultAsync(w => w.Id == pendingWaitId, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (existingWait?.Status == WorkflowWaitStatuses.Pending)
+                return new NodeRunOutcome(NodeStatus.Suspended, null, null, null);
+
+            if (existingWait?.Status == WorkflowWaitStatuses.Resolved)
+                resumePayload = ParseResumePayload(existingWait.PayloadJson);
+        }
+
         var runtime = _nodeRegistry.Resolve(node.TypeKey);
         var resolvedConfig = VariableResolver.ResolveBag(node.Config, scope);
         var resolvedInputs = VariableResolver.ResolveBag(node.Inputs, scope);
@@ -3474,9 +3521,6 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
         // to it via parent_record_id. The NodeObservability handle carries the link.
         var parentRecordId = await _recordLogger.NodeStartedAsync(run.Id, node.Id, iterationKey, redactedInputs, redactedConfig, cancellationToken).ConfigureAwait(false);
 
-        // On a resumed run the node was suspended; rehydrate loaded its resolved wait's payload
-        // into state.ResumePayloads. The node knows it's being resumed via this.
-        var resumePayload = state.ResumePayloads.TryGetValue(node.Id, out var rp) ? rp : (JsonElement?)null;
         var exec = new NodeExecution(run, node, runtime, scope, state, resolvedInputs, resolvedConfig, redactedConfig, parentRecordId, resumePayload, startedAt, iterationKey);
 
         // D7-3 rerun side-effect gate: on a from-node rerun, a re-run side-effecting node parks for human
@@ -4120,6 +4164,9 @@ public sealed class WorkflowEngine : IWorkflowEngine, IScopedDependency
 
         /// <summary>Per suspended-then-resumed node: the resolved wait's payload, injected as the node's ResumePayload on re-run.</summary>
         public Dictionary<string, JsonElement> ResumePayloads { get; } = new();
+
+        /// <summary>Nodes in this walk scope that still hold an unresolved Pending BoardCard wait on partial replay, mapped to that wait's Id.</summary>
+        public Dictionary<string, Guid> PendingWaitIds { get; } = new();
 
         /// <summary>
         /// Last successful Terminal node's resolved Inputs — written to workflow_run.OutputsJson

@@ -70,13 +70,15 @@ public sealed class BoardCreateCardNode : INodeRuntime
     {
         if (!NodeScopeReader.TryReadTeamId(context, out var teamId))
             return NodeResult.Fail("This run has no team context.");
+        if (!BoardNodeHelpers.TryEnsureNoSecretsInFields(context, ["title", "description", "labels", "sourceType", "sourceId", "sourceUrl"], out var secretError))
+            return NodeResult.Fail(secretError!);
         if (!BoardNodeHelpers.TryReadGuid(context, "boardId", out var boardId))
             return NodeResult.Fail("Input 'boardId' is required and must be a UUID.");
         if (!BoardNodeHelpers.TryReadNonEmpty(context, "title", out var title))
             return NodeResult.Fail("Input 'title' is required.");
 
         BoardCompletionPolicy? policyOverride = null;
-        if (!BoardNodeHelpers.TryReadOptionalEnumToken(context, "completionPolicy", out var policyRaw, out var policyTypeError))
+        if (!BoardNodeHelpers.TryReadOptionalEnumToken(context, "completionPolicy", out var policyRaw, out var policyTypeError, failOnBoundEmpty: true))
             return NodeResult.Fail(policyTypeError!);
         if (!string.IsNullOrEmpty(policyRaw) && !string.Equals(policyRaw, "inherit", StringComparison.OrdinalIgnoreCase))
         {
@@ -85,17 +87,29 @@ public sealed class BoardCreateCardNode : INodeRuntime
             policyOverride = parsedPolicy;
         }
 
-        var splitMode = BoardNodeHelpers.ReadOptionalString(context, "splitMode") ?? "by_label";
+        if (!BoardNodeHelpers.TryReadOptionalEnumToken(context, "splitMode", out var splitModeRaw, out var splitModeTypeError, failOnBoundEmpty: true))
+            return NodeResult.Fail(splitModeTypeError!);
+        var splitMode = splitModeRaw ?? "by_label";
         if (!string.Equals(splitMode, "by_label", StringComparison.OrdinalIgnoreCase)
             && !string.Equals(splitMode, "single", StringComparison.OrdinalIgnoreCase))
         {
             return NodeResult.Fail($"Invalid splitMode '{splitMode}'. Expected by_label or single.");
         }
 
-        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "repositoryId", out var repositoryId, out var repoError))
+        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "repositoryId", out var repositoryId, out var repoError, failOnBoundEmpty: true))
             return NodeResult.Fail(repoError!);
-        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "assigneeUserId", out var assigneeUserId, out var assigneeError))
+        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "assigneeUserId", out var assigneeUserId, out var assigneeError, failOnBoundEmpty: true))
             return NodeResult.Fail(assigneeError!);
+        if (!BoardNodeHelpers.TryReadOptionalString(context, "description", out var description, out var descError, failOnBoundEmpty: false, trim: false))
+            return NodeResult.Fail(descError!);
+        if (!BoardNodeHelpers.TryReadOptionalLabels(context, "labels", out var labels, out var labelsError, failOnBoundEmpty: true))
+            return NodeResult.Fail(labelsError!);
+        if (!BoardNodeHelpers.TryReadOptionalString(context, "sourceType", out var sourceType, out var sourceTypeError, failOnBoundEmpty: true))
+            return NodeResult.Fail(sourceTypeError!);
+        if (!BoardNodeHelpers.TryReadOptionalSourceId(context, "sourceId", out var sourceId, out var sourceIdError))
+            return NodeResult.Fail(sourceIdError!);
+        if (!BoardNodeHelpers.TryReadOptionalHttpUrl(context, "sourceUrl", out var sourceUrl, out var sourceUrlError, failOnBoundEmpty: true))
+            return NodeResult.Fail(sourceUrlError!);
 
         try
         {
@@ -103,13 +117,13 @@ public sealed class BoardCreateCardNode : INodeRuntime
             {
                 BoardId = boardId,
                 Title = title,
-                DescriptionMd = BoardNodeHelpers.ReadOptionalString(context, "description"),
-                Labels = BoardNodeHelpers.ReadOptionalStringArray(context, "labels"),
+                DescriptionMd = description,
+                Labels = labels,
                 SplitMode = splitMode,
                 CompletionPolicyOverride = policyOverride,
-                SourceType = BoardNodeHelpers.ReadOptionalString(context, "sourceType"),
-                SourceId = BoardNodeHelpers.ReadOptionalString(context, "sourceId"),
-                SourceUrl = BoardNodeHelpers.ReadOptionalString(context, "sourceUrl"),
+                SourceType = sourceType,
+                SourceId = sourceId,
+                SourceUrl = sourceUrl,
                 RepositoryId = repositoryId,
                 AssigneeUserId = assigneeUserId,
             }, BoardNodeHelpers.WorkflowActor(context), cancellationToken).ConfigureAwait(false);

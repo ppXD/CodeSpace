@@ -57,6 +57,8 @@ public sealed class BoardCommentCardNode : INodeRuntime
     {
         if (!NodeScopeReader.TryReadTeamId(context, out var teamId))
             return NodeResult.Fail("This run has no team context.");
+        if (!BoardNodeHelpers.TryEnsureNoSecretsInFields(context, ["body"], out var secretError))
+            return NodeResult.Fail(secretError!);
         if (!BoardNodeHelpers.TryReadGuid(context, "cardId", out var cardId))
             return NodeResult.Fail("Input 'cardId' is required and must be a UUID.");
         if (!BoardNodeHelpers.TryReadNonEmpty(context, "body", out var body))

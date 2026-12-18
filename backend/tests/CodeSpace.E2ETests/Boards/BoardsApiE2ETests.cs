@@ -805,6 +805,25 @@ public sealed class BoardsApiE2ETests : IClassFixture<TaskLaunchApiFactory>
             assigneeUserId = outsider,
         })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
 
+        // Regular Viewer lacks boards.write and cannot claim leases, so manual card creation rejects them with 400.
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "Viewer assignee",
+            assigneeUserId = viewerA,
+        })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        // GET /api/teams/members reports effectivePermissions so the UI Assignee picker can exclude non-claimable Viewers.
+        var membersRes = await _tenants.SendAsync(HttpMethod.Get, "/api/teams/members", memberA, teamA);
+        membersRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using (var membersDoc = JsonDocument.Parse(await membersRes.Content.ReadAsStringAsync()))
+        {
+            var members = membersDoc.RootElement.EnumerateArray().ToList();
+            var memberEntry = members.Single(m => m.GetProperty("userId").GetGuid() == memberA);
+            var viewerEntry = members.Single(m => m.GetProperty("userId").GetGuid() == viewerA);
+            memberEntry.GetProperty("effectivePermissions").EnumerateArray().Select(p => p.GetString()).ShouldContain(CodeSpace.Messages.Constants.TeamPermissions.BoardsWrite);
+            viewerEntry.GetProperty("effectivePermissions").EnumerateArray().Select(p => p.GetString()).ShouldNotContain(CodeSpace.Messages.Constants.TeamPermissions.BoardsWrite);
+        }
+
         (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
         {
             title = "Real foreign repo",

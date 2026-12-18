@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Ic } from "@/_imported/ai-code-space/icons";
 import { ApiError } from "@/api/request";
@@ -22,7 +22,16 @@ function BoardGroupsListPage() {
   const canWrite = useTeamPermissions().can(TeamPermissions.BoardsWrite);
 
   const [query, setQuery] = useState("");
-  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const modalSessionRef = useRef(0);
+  const nextModalSession = () => {
+    modalSessionRef.current += 1;
+    return modalSessionRef.current;
+  };
+  const teamSlugRef = useRef(teamSlug);
+  useEffect(() => {
+    teamSlugRef.current = teamSlug;
+  }, [teamSlug]);
+  const [createGroupSession, setCreateGroupSession] = useState<number | null>(null);
 
   const groups = useMemo(() => groupsQuery.data ?? [], [groupsQuery.data]);
   const filtered = useMemo(() => {
@@ -49,7 +58,7 @@ function BoardGroupsListPage() {
           </div>
           <div className="ct-actions">
             {canWrite && (
-              <button type="button" className="btn btn-primary" onClick={() => setCreateGroupOpen(true)}>
+              <button type="button" className="btn btn-primary" onClick={() => setCreateGroupSession(nextModalSession())}>
                 <Ic.Plus size={14} /> New group
               </button>
             )}
@@ -106,7 +115,7 @@ function BoardGroupsListPage() {
             </div>
             {canWrite && (
               <div style={{ marginTop: 14 }}>
-                <button type="button" className="btn btn-primary" onClick={() => setCreateGroupOpen(true)}>
+                <button type="button" className="btn btn-primary" onClick={() => setCreateGroupSession(nextModalSession())}>
                   <Ic.Plus size={14} /> Create first group
                 </button>
               </div>
@@ -175,18 +184,24 @@ function BoardGroupsListPage() {
         )}
       </div>
 
-      {createGroupOpen && (
-        <BoardGroupModal
-          mode="create"
-          onClose={() => setCreateGroupOpen(false)}
-          onSaved={(saved) =>
-            navigate({
-              to: "/teams/$teamSlug/boards/$groupSlug",
-              params: { teamSlug, groupSlug: saved.slug },
-            })
-          }
-        />
-      )}
+      {createGroupSession !== null && (() => {
+        const session = createGroupSession;
+        const capturedTeam = teamSlug;
+        return (
+          <BoardGroupModal
+            key={session}
+            mode="create"
+            onClose={() => setCreateGroupSession((cur) => (cur === session ? null : cur))}
+            onSaved={(saved) => {
+              if (teamSlugRef.current !== capturedTeam) return;
+              navigate({
+                to: "/teams/$teamSlug/boards/$groupSlug",
+                params: { teamSlug: capturedTeam, groupSlug: saved.slug },
+              });
+            }}
+          />
+        );
+      })()}
     </section>
   );
 }

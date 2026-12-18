@@ -3,6 +3,7 @@ using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Middlewares.Transactional;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Messages.Authorization;
 using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Dtos.Boards;
 using CodeSpace.Messages.Enums;
@@ -1020,12 +1021,45 @@ public sealed class BoardService : IBoardService, IScopedDependency
         var pageRows = hasMore ? rows.GetRange(0, take) : rows;
         var items = await HydrateCardsAsync(teamId, pageRows, cancellationToken).ConfigureAwait(false);
         var nextCursor = hasMore ? new BoardCardCursor(pageRows[^1].CreatedDate, pageRows[^1].Id).Encode() : null;
+        var boardLatestEventSequence = filter.BoardId.HasValue
+            ? await LoadBoardLatestEventSequenceAsync(teamId, filter.BoardId.Value, cancellationToken).ConfigureAwait(false)
+            : (long?)null;
 
         return new BoardCardPage
         {
             Items = items,
             NextCursor = nextCursor,
+            LatestEventSequence = boardLatestEventSequence,
         };
+    }
+
+    private async Task<long> LoadBoardLatestEventSequenceAsync(Guid teamId, Guid boardId, CancellationToken cancellationToken)
+    {
+        if (_db.Database.IsNpgsql())
+        {
+            var latest = await _db.Database.SqlQuery<long>($"""
+                SELECT e.sequence AS "Value"
+                FROM board_card_event e
+                JOIN board_card c ON c.id = e.card_id
+                WHERE e.team_id = {teamId}
+                  AND c.team_id = {teamId}
+                  AND c.board_id = {boardId}
+                  AND c.deleted_date IS NULL
+                ORDER BY e.sequence DESC
+                LIMIT 1
+                """)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            return latest.Count > 0 ? latest[0] : 0L;
+        }
+
+        return await (
+                from e in _db.BoardCardEvent.AsNoTracking()
+                join c in _db.BoardCard.AsNoTracking() on e.CardId equals c.Id
+                where e.TeamId == teamId && c.TeamId == teamId && c.BoardId == boardId && c.DeletedDate == null
+                select (long?)e.Sequence)
+            .MaxAsync(cancellationToken)
+            .ConfigureAwait(false) ?? 0L;
     }
 
     public async Task<BoardCardDto?> GetCardAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken)
@@ -1442,6 +1476,18 @@ public sealed class BoardService : IBoardService, IScopedDependency
             ?? throw BoardException.NotFound("Board card not found.");
         if (card.ArchivedAt.HasValue)
             throw BoardException.Conflict("Archived cards cannot be modified.");
+
+        if (card.ActiveLeaseId.HasValue)
+        {
+            var activeLease = await _db.BoardCardLease.AsNoTracking()
+                .Where(l => l.Id == card.ActiveLeaseId.Value && l.TeamId == teamId && l.Status == BoardLeaseStatus.Active)
+                .Select(l => new { l.OwnerUserId })
+                .FirstOrDefaultAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (activeLease != null && assigneeUserId != activeLease.OwnerUserId)
+                throw BoardException.Conflict("Card currently holds an active lease; release or revoke the lease before reassigning.");
+        }
 
         await ValidateOptionalRefsAsync(teamId, null, assigneeUserId, cancellationToken).ConfigureAwait(false);
 
@@ -1906,12 +1952,40 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
         if (assigneeUserId.HasValue)
         {
-            var isMember = await _db.TeamMembership.AsNoTracking()
-                .AnyAsync(m => m.TeamId == teamId && m.UserId == assigneeUserId.Value, cancellationToken)
+            var membership = await _db.TeamMembership.AsNoTracking()
+                .Where(m => m.TeamId == teamId && m.UserId == assigneeUserId.Value)
+                .Select(m => new { m.Role })
+                .FirstOrDefaultAsync(cancellationToken)
                 .ConfigureAwait(false);
-            if (!isMember) throw BoardException.Invalid("Assigned user is not a member of this team.");
+
+            if (membership == null)
+            {
+                var isGlobalAdmin = await IsActiveGlobalAdminAsync(assigneeUserId.Value, cancellationToken).ConfigureAwait(false);
+                if (!isGlobalAdmin)
+                    throw BoardException.Invalid("Assigned user is not a member of this team.");
+            }
+            else if (!TeamPermissionMatrix.IsGranted(membership.Role, TeamPermissions.BoardsWrite))
+            {
+                var isGlobalAdmin = await IsActiveGlobalAdminAsync(assigneeUserId.Value, cancellationToken).ConfigureAwait(false);
+                var effectiveRole = isGlobalAdmin ? TeamRole.Owner : membership.Role;
+                if (!TeamPermissionMatrix.IsGranted(effectiveRole, TeamPermissions.BoardsWrite))
+                    throw BoardException.Invalid("Assigned user does not have permission to claim cards on this board.");
+            }
         }
     }
+
+    private Task<bool> IsActiveGlobalAdminAsync(Guid userId, CancellationToken cancellationToken) =>
+        (from ru in _db.RoleUser.AsNoTracking()
+         join r in _db.Role.AsNoTracking() on ru.RoleId equals r.Id
+         join u in _db.User.IgnoreQueryFilters().AsNoTracking() on ru.UserId equals u.Id
+         where ru.UserId == userId
+             && r.Name == Roles.Admin
+             && r.Status
+             && !u.IsBot
+             && u.DeletedDate == null
+             && u.DeactivatedAt == null
+         select r.Id)
+        .AnyAsync(cancellationToken);
 
     private async Task<string?> ResolveActorNameAsync(BoardActor actor, CancellationToken cancellationToken)
     {
