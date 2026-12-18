@@ -140,7 +140,9 @@ public sealed class UserService : IUserService, IScopedDependency
             var membership = memberships[u.Id];
             var effectivePermissions = u.IsBot
                 ? null
-                : TeamPermissionMatrix.GrantedTo(globalAdminIds.Contains(u.Id) ? TeamRole.Owner : membership.Role);
+                : u.DeactivatedAt != null
+                    ? Array.Empty<string>()
+                    : TeamPermissionMatrix.GrantedTo(globalAdminIds.Contains(u.Id) ? TeamRole.Owner : membership.Role);
 
             return new TeamMemberSummary
             {

@@ -90,15 +90,17 @@ public sealed class BoardWaitCardNode : INodeRuntime
                     var eval = await _boardService.GetCardForWaitEvaluationAsync(resumeTeamId, resumeCardId, cancellationToken).ConfigureAwait(false);
                     var hasDeadline = BoardCardWaitPayload.TryReadDeadlineAt(payload, out var persistedDeadline);
                     var parkedAtSeq = BoardCardWaitPayload.TryReadParkedAtEventSequence(payload, out var parsedSeq) ? parsedSeq : (long?)null;
-                    if (eval != null && hasDeadline)
+                    if (eval != null && hasDeadline
+                        && BoardCardWaitEvaluator.TryResolveSatisfiedCard(
+                            eval.Card,
+                            eval.TransitionEvents,
+                            resumeWaitFor,
+                            persistedDeadline,
+                            parkedAtSeq,
+                            out var matchedCard,
+                            out _))
                     {
-                        var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
-                            eval.Card.Status, eval.Card.DeliveredAt, eval.Card.CompletedAt, eval.Card.LastModifiedDate,
-                            eval.TransitionEvents, resumeWaitFor, persistedDeadline, parkedAtSeq);
-                        if (BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, persistedDeadline))
-                        {
-                            return NodeResult.Ok(BoardCardWaitPayload.ToNodeOutputs(eval.Card, timedOut: false));
-                        }
+                        return NodeResult.Ok(BoardCardWaitPayload.ToNodeOutputs(matchedCard, timedOut: false));
                     }
 
                     // Keep the timeout-resume contract consistent with BoardCardWaitNotifier and StuckRunReconciler:

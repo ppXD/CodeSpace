@@ -61,16 +61,31 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
         // Re-read the committed live card AFTER querying candidate waits so a delayed post-commit callback
         // from an earlier delivery round can never wake a new wait created after rework to PendingDispatch
         // with a stale PendingReview snapshot.
-        var liveEntity = await _db.BoardCard.AsNoTracking()
-            .FirstOrDefaultAsync(c => c.Id == card.Id && c.TeamId == card.TeamId && c.DeletedDate == null, cancellationToken)
+        var liveRow = await (
+                from c in _db.BoardCard.AsNoTracking()
+                where c.Id == card.Id && c.TeamId == card.TeamId && c.DeletedDate == null
+                select new
+                {
+                    Card = c,
+                    LatestEventSequence = _db.BoardCardEvent.AsNoTracking()
+                        .Where(e => e.TeamId == c.TeamId && e.CardId == c.Id)
+                        .OrderByDescending(e => e.Sequence)
+                        .Select(e => (long?)e.Sequence)
+                        .FirstOrDefault() ?? 0L,
+                })
+            .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
-        if (liveEntity == null) return;
+        if (liveRow == null) return;
 
-        var liveCard = (await BoardCardHydrator.HydrateAsync(_db, card.TeamId, [liveEntity], cancellationToken).ConfigureAwait(false))[0];
+        var liveCard = (await BoardCardHydrator.HydrateAsync(
+            _db,
+            card.TeamId,
+            [liveRow.Card],
+            cancellationToken,
+            new Dictionary<Guid, long> { [liveRow.Card.Id] = liveRow.LatestEventSequence }).ConfigureAwait(false))[0];
         var eventsByCard = await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, [card.Id], cancellationToken).ConfigureAwait(false);
         var cardEvents = eventsByCard.TryGetValue(card.Id, out var foundEvents) ? foundEvents : null;
 
-        var resumePayloadJson = BoardCardWaitPayload.Serialize(liveCard, timedOut: false);
         var now = DateTimeOffset.UtcNow;
 
         foreach (var wait in pendingWaits)
@@ -86,35 +101,21 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
             }
 
             var parkedAtSeq = BoardCardWaitPayload.ReadParkedAtEventSequence(wait.PayloadJson);
-            var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
-                liveCard.Status, liveCard.DeliveredAt, liveCard.CompletedAt, liveCard.LastModifiedDate, cardEvents, waitFor, wait.WakeAt, parkedAtSeq);
-            if (!satisfiedAt.HasValue)
+            if (BoardCardWaitEvaluator.TryResolveSatisfiedCard(liveCard, cardEvents, waitFor, wait.WakeAt, parkedAtSeq, out var matchedCard, out _))
             {
-                // Bounded wait whose deadline already elapsed without pre-deadline satisfaction.
-                if (wait.WakeAt.HasValue && wait.WakeAt.Value <= now)
-                {
-                    var currentSatisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
-                        liveCard.Status, liveCard.DeliveredAt, liveCard.CompletedAt, liveCard.LastModifiedDate, cardEvents, waitFor, deadlineAt: null, afterEventSequence: parkedAtSeq);
-                    if (currentSatisfiedAt.HasValue)
-                    {
-                        var timeoutPayload = BoardCardWaitPayload.Serialize(
-                            liveCard,
-                            timedOut: true,
-                            deadlineAt: wait.WakeAt,
-                            cardId: liveCard.Id,
-                            waitFor: waitFor,
-                            parkedAtEventSequence: parkedAtSeq);
-                        await TryResumeByDeadlineAsync(wait.RunId, wait.Id, liveCard.Id, timeoutPayload, cancellationToken).ConfigureAwait(false);
-                    }
-                }
+                var resumePayloadJson = BoardCardWaitPayload.Serialize(matchedCard, timedOut: false);
+                await TryResumeWaitAsync(wait.RunId, wait.Id, liveCard.Id, resumePayloadJson, matchedCard.Status.ToString(), cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
-            if (!BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
+            // Bounded wait whose deadline already elapsed without pre-deadline satisfaction: if the card
+            // reached waitFor only AFTER the wait's deadline, honor deadline semantics instead of leaving
+            // the wait for a delayed Hangfire timeout job.
+            if (wait.WakeAt.HasValue && wait.WakeAt.Value <= now)
             {
-                // Card satisfied waitFor only AFTER the wait's deadline; honor deadline semantics instead of
-                // returning timedOut=false when a Hangfire timeout job is delayed.
-                if (wait.WakeAt.HasValue && wait.WakeAt.Value <= now)
+                var currentSatisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
+                    liveCard.Status, liveCard.DeliveredAt, liveCard.CompletedAt, liveCard.LastModifiedDate, cardEvents, waitFor, deadlineAt: null, afterEventSequence: parkedAtSeq);
+                if (currentSatisfiedAt.HasValue)
                 {
                     var timeoutPayload = BoardCardWaitPayload.Serialize(
                         liveCard,
@@ -125,10 +126,7 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
                         parkedAtEventSequence: parkedAtSeq);
                     await TryResumeByDeadlineAsync(wait.RunId, wait.Id, liveCard.Id, timeoutPayload, cancellationToken).ConfigureAwait(false);
                 }
-                continue;
             }
-
-            await TryResumeWaitAsync(wait.RunId, wait.Id, liveCard.Id, resumePayloadJson, liveCard.Status.ToString(), cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -149,17 +147,31 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
 
         if (pendingWaits.Count == 0) return;
 
-        var liveEntity = await _db.BoardCard.AsNoTracking()
-            .FirstOrDefaultAsync(c => c.Id == card.Id && c.TeamId == card.TeamId && c.DeletedDate == null, cancellationToken)
+        var liveRow = await (
+                from c in _db.BoardCard.AsNoTracking()
+                where c.Id == card.Id && c.TeamId == card.TeamId && c.DeletedDate == null
+                select new
+                {
+                    Card = c,
+                    LatestEventSequence = _db.BoardCardEvent.AsNoTracking()
+                        .Where(e => e.TeamId == c.TeamId && e.CardId == c.Id)
+                        .OrderByDescending(e => e.Sequence)
+                        .Select(e => (long?)e.Sequence)
+                        .FirstOrDefault() ?? 0L,
+                })
+            .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
-        if (liveEntity == null) return;
+        if (liveRow == null) return;
 
-        var liveCard = (await BoardCardHydrator.HydrateAsync(_db, card.TeamId, [liveEntity], cancellationToken).ConfigureAwait(false))[0];
+        var liveCard = (await BoardCardHydrator.HydrateAsync(
+            _db,
+            card.TeamId,
+            [liveRow.Card],
+            cancellationToken,
+            new Dictionary<Guid, long> { [liveRow.Card.Id] = liveRow.LatestEventSequence }).ConfigureAwait(false))[0];
         var eventsByCard = await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, [card.Id], cancellationToken).ConfigureAwait(false);
         var cardEvents = eventsByCard.TryGetValue(card.Id, out var foundEvents) ? foundEvents : null;
         var now = DateTimeOffset.UtcNow;
-
-        string? satisfiedPayloadJson = null;
 
         foreach (var wait in pendingWaits)
         {
@@ -174,12 +186,10 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
             }
 
             var parkedAtSeq = BoardCardWaitPayload.ReadParkedAtEventSequence(wait.PayloadJson);
-            var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
-                liveCard.Status, liveCard.DeliveredAt, liveCard.CompletedAt, liveCard.LastModifiedDate, cardEvents, waitFor, wait.WakeAt, parkedAtSeq);
-            if (BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
+            if (BoardCardWaitEvaluator.TryResolveSatisfiedCard(liveCard, cardEvents, waitFor, wait.WakeAt, parkedAtSeq, out var matchedCard, out _))
             {
-                satisfiedPayloadJson ??= BoardCardWaitPayload.Serialize(liveCard, timedOut: false);
-                await TryResumeWaitAsync(wait.RunId, wait.Id, liveCard.Id, satisfiedPayloadJson, liveCard.Status.ToString(), cancellationToken).ConfigureAwait(false);
+                var satisfiedPayloadJson = BoardCardWaitPayload.Serialize(matchedCard, timedOut: false);
+                await TryResumeWaitAsync(wait.RunId, wait.Id, liveCard.Id, satisfiedPayloadJson, matchedCard.Status.ToString(), cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
@@ -279,12 +289,11 @@ public sealed class BoardCardWaitNotifier : IBoardCardWaitNotifier, IScopedDepen
 
             var cardEvents = eventsByCard.TryGetValue(entity.Id, out var evs) ? evs : null;
             var parkedAtSeq = BoardCardWaitPayload.ReadParkedAtEventSequence(wait.PayloadJson);
-            var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
-                entity.Status, entity.DeliveredAt, entity.CompletedAt, entity.LastModifiedDate, cardEvents, waitFor, wait.WakeAt, parkedAtSeq);
-            if (cardDto != null && BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
+            if (cardDto != null
+                && BoardCardWaitEvaluator.TryResolveSatisfiedCard(cardDto, cardEvents, waitFor, wait.WakeAt, parkedAtSeq, out var matchedCard, out _))
             {
-                var satisfiedPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
-                await TryResumeWaitAsync(wait.RunId, wait.Id, entity.Id, satisfiedPayload, entity.Status.ToString(), cancellationToken).ConfigureAwait(false);
+                var satisfiedPayload = BoardCardWaitPayload.Serialize(matchedCard, timedOut: false);
+                await TryResumeWaitAsync(wait.RunId, wait.Id, entity.Id, satisfiedPayload, matchedCard.Status.ToString(), cancellationToken).ConfigureAwait(false);
                 continue;
             }
 

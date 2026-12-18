@@ -1002,7 +1002,7 @@ public class BoardWaitRecoveryTests
         var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(detail.Card, detail.Timeline, BoardCardWaitCondition.Delivered, deadline);
         BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, deadline).ShouldBeTrue("rework after deadline must not erase pre-deadline delivery");
 
-        // 2. Timeout resume through BoardWaitCardNode preserves timedOut=false!
+        // 2. Timeout resume through BoardWaitCardNode preserves timedOut=false AND Round 1 status/prUrl/deliverySummary!
         var timeoutPayload = JsonSerializer.SerializeToElement(new
         {
             cardId = created.Card.Id,
@@ -1013,8 +1013,14 @@ public class BoardWaitRecoveryTests
         var nodeRes = await waitNode.RunAsync(BuildWaitContext(teamId, created.Card.Id, "Delivered", timeoutPayload), CancellationToken.None);
         nodeRes.Status.ShouldBe(NodeStatus.Success);
         nodeRes.Outputs["timedOut"].GetBoolean().ShouldBeFalse();
+        nodeRes.Outputs["status"].GetString().ShouldBe("PendingReview");
+        nodeRes.Outputs["prUrl"].GetString().ShouldBe("https://github.com/acme/repo/pull/959");
+        nodeRes.Outputs["deliverySummary"].GetString().ShouldBe("Delivered at 09:59");
+        nodeRes.Outputs["card"].GetProperty("status").GetString().ShouldBe("PendingReview");
+        nodeRes.Outputs["card"].GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/959");
+        nodeRes.Outputs["card"].GetProperty("deliverySummary").GetString().ShouldBe("Delivered at 09:59");
 
-        // 3. Reconciler sweep wakes the wait as satisfied (timedOut=false) via ResumeWaitAsync, NOT ResumeByDeadlineAsync!
+        // 3. Reconciler sweep wakes the wait with timedOut=false AND Round 1 status/prUrl/deliverySummary!
         var runId = Guid.NewGuid();
         var waitId = Guid.NewGuid();
         db.WorkflowRun.Add(new WorkflowRun { Id = runId, TeamId = teamId, RunRequestId = Guid.NewGuid(), SourceType = WorkflowRunSourceTypes.Manual, Status = WorkflowRunStatus.Suspended, CreatedDate = deadline.AddMinutes(-10) });
@@ -1039,8 +1045,169 @@ public class BoardWaitRecoveryTests
         resume.WaitResumes.Count.ShouldBe(1);
         resume.WaitResumes[0].WaitId.ShouldBe(waitId);
         resume.DeadlineResumes.ShouldBeEmpty();
-        using var recDoc = JsonDocument.Parse(resume.WaitResumes[0].PayloadJson!);
-        recDoc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeFalse();
+        using (var recDoc = JsonDocument.Parse(resume.WaitResumes[0].PayloadJson!))
+        {
+            recDoc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeFalse();
+            recDoc.RootElement.GetProperty("status").GetString().ShouldBe("PendingReview");
+            recDoc.RootElement.GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/959");
+            recDoc.RootElement.GetProperty("deliverySummary").GetString().ShouldBe("Delivered at 09:59");
+            recDoc.RootElement.GetProperty("card").GetProperty("status").GetString().ShouldBe("PendingReview");
+            recDoc.RootElement.GetProperty("card").GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/959");
+            recDoc.RootElement.GetProperty("card").GetProperty("deliverySummary").GetString().ShouldBe("Delivered at 09:59");
+        }
+
+        // 4. Notifier path ALSO reconstructs Round 1 status/prUrl/deliverySummary while live card is PendingDispatch!
+        var notifierRunId = Guid.NewGuid();
+        var notifierWaitId = Guid.NewGuid();
+        db.WorkflowRun.Add(new WorkflowRun { Id = notifierRunId, TeamId = teamId, RunRequestId = Guid.NewGuid(), SourceType = WorkflowRunSourceTypes.Manual, Status = WorkflowRunStatus.Suspended, CreatedDate = deadline.AddMinutes(-10) });
+        db.WorkflowRunWait.Add(new WorkflowRunWait
+        {
+            Id = notifierWaitId,
+            RunId = notifierRunId,
+            NodeId = "wait",
+            IterationKey = "",
+            WaitKind = WorkflowWaitKinds.BoardCard,
+            Token = created.Card.Id.ToString(),
+            Status = WorkflowWaitStatuses.Pending,
+            WakeAt = deadline,
+            PayloadJson = JsonSerializer.Serialize(new { cardId = created.Card.Id, waitFor = "Delivered", deadlineAt = deadline }),
+            CreatedAt = deadline.AddMinutes(-10),
+        });
+        await db.SaveChangesAsync();
+
+        var notifierResume = new CapturingResumeService(db);
+        var notifier = new BoardCardWaitNotifier(db, new Lazy<IWorkflowResumeService>(() => notifierResume), NullLogger<BoardCardWaitNotifier>.Instance);
+        await notifier.NotifyCardChangedAsync(detail.Card, CancellationToken.None);
+        notifierResume.WaitResumes.Count.ShouldBe(1);
+        using (var nDoc = JsonDocument.Parse(notifierResume.WaitResumes[0].PayloadJson!))
+        {
+            nDoc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeFalse();
+            nDoc.RootElement.GetProperty("status").GetString().ShouldBe("PendingReview");
+            nDoc.RootElement.GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/959");
+            nDoc.RootElement.GetProperty("deliverySummary").GetString().ShouldBe("Delivered at 09:59");
+        }
+
+        // 5. Post-deadline SECOND delivery (10:01:30 PR B + Summary B) must NOT overwrite Round 1 on any of the 3 recovery paths,
+        //    while a concurrent Round 2 wait parked after rework receives PR B + Summary B!
+        var reworkSeq = (await boards.GetCardAsync(teamId, created.Card.Id, CancellationToken.None))!.LatestEventSequence;
+
+        var claim2 = await dispatch.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+        {
+            ClientInstanceId = "worker-2",
+            Labels = ["be"],
+            Scope = BoardDispatchScope.TeamPool,
+        }, CancellationToken.None);
+        var delivery2 = await dispatch.DeliverLeaseAsync(teamId, userId, claim2!.Lease.Id, new DeliverBoardCardLeaseInput
+        {
+            LeaseToken = claim2.LeaseToken,
+            Summary = "Second delivery at 10:01:30",
+            PrUrl = "https://github.com/acme/repo/pull/1002",
+        }, CancellationToken.None);
+        var deliveredEvent2 = await db.BoardCardEvent
+            .Where(e => e.CardId == created.Card.Id && e.EventType == "Delivered")
+            .OrderByDescending(e => e.Sequence)
+            .FirstAsync();
+        deliveredEvent2.CreatedDate = deadline.AddSeconds(90);
+        await db.SaveChangesAsync();
+
+        // 5a. BoardWaitCardNode timeout resume still returns Round 1 PR A + Summary A (never PR B).
+        var nodeResAfterSecondDelivery = await waitNode.RunAsync(BuildWaitContext(teamId, created.Card.Id, "Delivered", timeoutPayload), CancellationToken.None);
+        nodeResAfterSecondDelivery.Status.ShouldBe(NodeStatus.Success);
+        nodeResAfterSecondDelivery.Outputs["timedOut"].GetBoolean().ShouldBeFalse();
+        nodeResAfterSecondDelivery.Outputs["status"].GetString().ShouldBe("PendingReview");
+        nodeResAfterSecondDelivery.Outputs["prUrl"].GetString().ShouldBe("https://github.com/acme/repo/pull/959");
+        nodeResAfterSecondDelivery.Outputs["deliverySummary"].GetString().ShouldBe("Delivered at 09:59");
+        nodeResAfterSecondDelivery.Outputs["card"].GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/959");
+        nodeResAfterSecondDelivery.Outputs["card"].GetProperty("deliverySummary").GetString().ShouldBe("Delivered at 09:59");
+
+        // 5b. Reconciler still wakes a Round 1 wait with PR A + Summary A (never PR B).
+        var rec2RunId = Guid.NewGuid();
+        var rec2WaitId = Guid.NewGuid();
+        db.WorkflowRun.Add(new WorkflowRun { Id = rec2RunId, TeamId = teamId, RunRequestId = Guid.NewGuid(), SourceType = WorkflowRunSourceTypes.Manual, Status = WorkflowRunStatus.Suspended, CreatedDate = deadline.AddMinutes(-10) });
+        db.WorkflowRunWait.Add(new WorkflowRunWait
+        {
+            Id = rec2WaitId,
+            RunId = rec2RunId,
+            NodeId = "wait",
+            IterationKey = "",
+            WaitKind = WorkflowWaitKinds.BoardCard,
+            Token = created.Card.Id.ToString(),
+            Status = WorkflowWaitStatuses.Pending,
+            WakeAt = deadline,
+            PayloadJson = JsonSerializer.Serialize(new { cardId = created.Card.Id, waitFor = "Delivered", deadlineAt = deadline }),
+            CreatedAt = deadline.AddMinutes(-10),
+        });
+        await db.SaveChangesAsync();
+
+        var rec2Resume = new CapturingResumeService(db);
+        var reconciler2 = new StuckRunReconcilerService(db, null!, rec2Resume, null!, null!, null!, NullLogger<StuckRunReconcilerService>.Instance);
+        (await reconciler2.RecoverStrandedBoardCardWaitsAsync(CancellationToken.None)).ShouldBe(1);
+        rec2Resume.WaitResumes.Count.ShouldBe(1);
+        using (var r2Doc = JsonDocument.Parse(rec2Resume.WaitResumes[0].PayloadJson!))
+        {
+            r2Doc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeFalse();
+            r2Doc.RootElement.GetProperty("status").GetString().ShouldBe("PendingReview");
+            r2Doc.RootElement.GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/959");
+            r2Doc.RootElement.GetProperty("deliverySummary").GetString().ShouldBe("Delivered at 09:59");
+            r2Doc.RootElement.GetProperty("card").GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/959");
+        }
+
+        // 5c. Notifier handles BOTH a Round 1 wait (deadline 10:00 -> PR A) AND a Round 2 wait (parked after rework -> PR B) accurately in one pass!
+        var nRound1Run = Guid.NewGuid();
+        var nRound1Wait = Guid.NewGuid();
+        var nRound2Run = Guid.NewGuid();
+        var nRound2Wait = Guid.NewGuid();
+        db.WorkflowRun.AddRange(
+            new WorkflowRun { Id = nRound1Run, TeamId = teamId, RunRequestId = Guid.NewGuid(), SourceType = WorkflowRunSourceTypes.Manual, Status = WorkflowRunStatus.Suspended, CreatedDate = deadline.AddMinutes(-10) },
+            new WorkflowRun { Id = nRound2Run, TeamId = teamId, RunRequestId = Guid.NewGuid(), SourceType = WorkflowRunSourceTypes.Manual, Status = WorkflowRunStatus.Suspended, CreatedDate = deadline.AddMinutes(1) });
+        db.WorkflowRunWait.AddRange(
+            new WorkflowRunWait
+            {
+                Id = nRound1Wait,
+                RunId = nRound1Run,
+                NodeId = "wait",
+                IterationKey = "",
+                WaitKind = WorkflowWaitKinds.BoardCard,
+                Token = created.Card.Id.ToString(),
+                Status = WorkflowWaitStatuses.Pending,
+                WakeAt = deadline,
+                PayloadJson = JsonSerializer.Serialize(new { cardId = created.Card.Id, waitFor = "Delivered", deadlineAt = deadline }),
+                CreatedAt = deadline.AddMinutes(-10),
+            },
+            new WorkflowRunWait
+            {
+                Id = nRound2Wait,
+                RunId = nRound2Run,
+                NodeId = "wait",
+                IterationKey = "",
+                WaitKind = WorkflowWaitKinds.BoardCard,
+                Token = created.Card.Id.ToString(),
+                Status = WorkflowWaitStatuses.Pending,
+                WakeAt = deadline.AddMinutes(30),
+                PayloadJson = JsonSerializer.Serialize(new { cardId = created.Card.Id, waitFor = "Delivered", deadlineAt = deadline.AddMinutes(30), parkedAtEventSequence = reworkSeq }),
+                CreatedAt = deadline.AddMinutes(1),
+            });
+        await db.SaveChangesAsync();
+
+        var nBothResume = new CapturingResumeService(db);
+        var notifierBoth = new BoardCardWaitNotifier(db, new Lazy<IWorkflowResumeService>(() => nBothResume), NullLogger<BoardCardWaitNotifier>.Instance);
+        await notifierBoth.NotifyCardChangedAsync(delivery2.Card, CancellationToken.None);
+        nBothResume.WaitResumes.Count.ShouldBe(2);
+
+        using (var r1Payload = JsonDocument.Parse(nBothResume.WaitResumes.Single(x => x.WaitId == nRound1Wait).PayloadJson!))
+        {
+            r1Payload.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeFalse();
+            r1Payload.RootElement.GetProperty("status").GetString().ShouldBe("PendingReview");
+            r1Payload.RootElement.GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/959");
+            r1Payload.RootElement.GetProperty("deliverySummary").GetString().ShouldBe("Delivered at 09:59");
+        }
+        using (var r2Payload = JsonDocument.Parse(nBothResume.WaitResumes.Single(x => x.WaitId == nRound2Wait).PayloadJson!))
+        {
+            r2Payload.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeFalse();
+            r2Payload.RootElement.GetProperty("status").GetString().ShouldBe("PendingReview");
+            r2Payload.RootElement.GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/1002");
+            r2Payload.RootElement.GetProperty("deliverySummary").GetString().ShouldBe("Second delivery at 10:01:30");
+        }
     }
 
     private sealed class QueuedPostCommit : IPostCommitActions

@@ -30,7 +30,8 @@ internal static class BoardCardHydrator
         CodeSpaceDbContext db,
         Guid teamId,
         IReadOnlyList<BoardCard> cards,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<Guid, long>? precomputedLatestEventSeq = null)
     {
         if (cards.Count == 0) return Array.Empty<BoardCardDto>();
 
@@ -56,10 +57,32 @@ internal static class BoardCardHydrator
         var cardsWithoutActiveLease = cards.Where(c => !c.ActiveLeaseId.HasValue).Select(c => c.Id).Distinct().ToArray();
         var lastAgentByCard = await LoadLastAgentByCardAsync(db, teamId, cardsWithoutActiveLease, cancellationToken).ConfigureAwait(false);
 
-        // Single batch aggregation for unread watermark tracking on the board list. On Postgres,
-        // LATERAL LIMIT 1 probes idx_board_card_event_card_seq backwards in O(cards) instead of
-        // scanning every progress event across the page.
-        var latestEventSeqByCard = await LoadLatestEventSeqByCardAsync(db, teamId, cardIds, cancellationToken).ConfigureAwait(false);
+        // Single batch aggregation for unread watermark tracking on the board list. When the caller already
+        // projected LatestEventSequence in the same SQL snapshot as the BoardCard row (e.g. GetCardAsync for
+        // board.wait_card parking), preserve that snapshot value instead of running a separate second query.
+        Dictionary<Guid, long> latestEventSeqByCard;
+        if (precomputedLatestEventSeq != null)
+        {
+            latestEventSeqByCard = new Dictionary<Guid, long>(cardIds.Length);
+            var missingCardIds = new List<Guid>();
+            foreach (var id in cardIds)
+            {
+                if (precomputedLatestEventSeq.TryGetValue(id, out var seq))
+                    latestEventSeqByCard[id] = seq;
+                else
+                    missingCardIds.Add(id);
+            }
+            if (missingCardIds.Count > 0)
+            {
+                var loaded = await LoadLatestEventSeqByCardAsync(db, teamId, missingCardIds.ToArray(), cancellationToken).ConfigureAwait(false);
+                foreach (var (id, seq) in loaded)
+                    latestEventSeqByCard[id] = seq;
+            }
+        }
+        else
+        {
+            latestEventSeqByCard = await LoadLatestEventSeqByCardAsync(db, teamId, cardIds, cancellationToken).ConfigureAwait(false);
+        }
 
         var repos = repoIds.Count == 0
             ? new Dictionary<Guid, string>()

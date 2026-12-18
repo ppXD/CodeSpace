@@ -31,6 +31,7 @@ const {
     { userId: "user-2", name: "Bob", email: "bob@example.com", avatarUrl: null, isBot: false, role: "Member", joinedAt: null, effectivePermissions: ["boards.write"] },
     { userId: "user-3", name: "Vic Viewer", email: "vic@example.com", avatarUrl: null, isBot: false, role: "Viewer", joinedAt: null, effectivePermissions: [] },
     { userId: "user-4", name: "Grace AdminViewer", email: "grace@example.com", avatarUrl: null, isBot: false, role: "Viewer", joinedAt: null, effectivePermissions: ["boards.write"] },
+    { userId: "user-5", name: "Dana Deactivated", email: "dana@example.com", avatarUrl: null, isBot: false, role: "Member", joinedAt: null, effectivePermissions: [] },
   ],
 }));
 
@@ -481,7 +482,7 @@ describe("BoardModals — validation and accurate copy", () => {
     expect((screen.getByRole("button", { name: "Create card" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("filters regular Viewers out of CreateBoardCardModal Assignee options while keeping global-admin Viewers with boards.write", () => {
+  it("filters regular Viewers and deactivated Members out of CreateBoardCardModal Assignee options while keeping global-admin Viewers with boards.write", () => {
     render(<CreateBoardCardModal board={sampleBoard} onClose={vi.fn()} />);
 
     expect(screen.getByText(/Only members with board write access can be assigned/i)).toBeInTheDocument();
@@ -491,6 +492,7 @@ describe("BoardModals — validation and accurate copy", () => {
     expect(screen.getByRole("option", { name: /Bob/i })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: /Grace AdminViewer/i })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: /Vic Viewer/i })).toBeNull();
+    expect(screen.queryByRole("option", { name: /Dana Deactivated/i })).toBeNull();
   });
 
   it("suppresses stale onClose and onCreated callbacks when CreateBoardCardModal unmounts while a request is in flight", async () => {

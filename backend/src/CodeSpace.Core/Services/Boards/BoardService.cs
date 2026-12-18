@@ -1064,17 +1064,32 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
     public async Task<BoardCardDto?> GetCardAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken)
     {
-        var card = await (
+        // Project the card row AND its latest event sequence in ONE single SQL statement (one PostgreSQL MVCC
+        // snapshot) so board.wait_card can never observe an earlier status paired with a newer event sequence
+        // committed by a concurrent delivery between two separate queries.
+        var row = await (
                 from c in _db.BoardCard.AsNoTracking()
                 join b in _db.Board.AsNoTracking() on c.BoardId equals b.Id
                 join g in _db.BoardGroup.AsNoTracking() on b.GroupId equals g.Id
                 where c.Id == cardId && c.TeamId == teamId && c.DeletedDate == null && b.DeletedDate == null && g.DeletedDate == null
-                select c)
+                select new
+                {
+                    Card = c,
+                    LatestEventSequence = _db.BoardCardEvent.AsNoTracking()
+                        .Where(e => e.TeamId == c.TeamId && e.CardId == c.Id)
+                        .OrderByDescending(e => e.Sequence)
+                        .Select(e => (long?)e.Sequence)
+                        .FirstOrDefault() ?? 0L,
+                })
             .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        if (card == null) return null;
-        var hydrated = await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false);
+        if (row == null) return null;
+        var hydrated = await HydrateCardsAsync(
+            teamId,
+            [row.Card],
+            cancellationToken,
+            new Dictionary<Guid, long> { [row.Card.Id] = row.LatestEventSequence }).ConfigureAwait(false);
         return hydrated[0];
     }
 
@@ -1106,22 +1121,33 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
     public async Task<BoardCardWaitEvaluation?> GetCardForWaitEvaluationAsync(Guid teamId, Guid cardId, CancellationToken cancellationToken)
     {
-        var entity = await _db.BoardCard.AsNoTracking()
-            .FirstOrDefaultAsync(c => c.Id == cardId && c.TeamId == teamId && c.DeletedDate == null, cancellationToken)
-            .ConfigureAwait(false);
-        if (entity == null) return null;
-
-        var boardMeta = await (
-                from b in _db.Board.AsNoTracking()
-                join g in _db.BoardGroup.AsNoTracking() on b.GroupId equals g.Id
-                where b.Id == entity.BoardId && b.TeamId == teamId
-                select new { BoardDeletedAt = b.DeletedDate, GroupDeletedAt = g.DeletedDate })
+        var row = await (
+                from c in _db.BoardCard.AsNoTracking()
+                join b in _db.Board.AsNoTracking() on new { Id = c.BoardId, c.TeamId } equals new { b.Id, b.TeamId } into boards
+                from b in boards.DefaultIfEmpty()
+                join g in _db.BoardGroup.AsNoTracking() on (b != null ? (Guid?)b.GroupId : null) equals (Guid?)g.Id into groups
+                from g in groups.DefaultIfEmpty()
+                where c.Id == cardId && c.TeamId == teamId && c.DeletedDate == null
+                select new
+                {
+                    Card = c,
+                    HasBoard = b != null && g != null,
+                    BoardDeletedAt = b != null ? b.DeletedDate : (DateTimeOffset?)null,
+                    GroupDeletedAt = g != null ? g.DeletedDate : (DateTimeOffset?)null,
+                    LatestEventSequence = _db.BoardCardEvent.AsNoTracking()
+                        .Where(e => e.TeamId == c.TeamId && e.CardId == c.Id)
+                        .OrderByDescending(e => e.Sequence)
+                        .Select(e => (long?)e.Sequence)
+                        .FirstOrDefault() ?? 0L,
+                })
             .FirstOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false);
+        if (row == null) return null;
 
-        var boardDeletedAt = boardMeta?.BoardDeletedAt;
-        var groupDeletedAt = boardMeta?.GroupDeletedAt;
-        var boardLive = boardMeta != null && boardDeletedAt == null && groupDeletedAt == null;
+        var entity = row.Card;
+        var boardDeletedAt = row.BoardDeletedAt;
+        var groupDeletedAt = row.GroupDeletedAt;
+        var boardLive = row.HasBoard && boardDeletedAt == null && groupDeletedAt == null;
 
         DateTimeOffset? unavailableAt = entity.ArchivedAt;
         if (boardDeletedAt.HasValue && (!unavailableAt.HasValue || boardDeletedAt.Value < unavailableAt.Value))
@@ -1129,7 +1155,11 @@ public sealed class BoardService : IBoardService, IScopedDependency
         if (groupDeletedAt.HasValue && (!unavailableAt.HasValue || groupDeletedAt.Value < unavailableAt.Value))
             unavailableAt = groupDeletedAt.Value;
 
-        var hydrated = await HydrateCardsAsync(teamId, [entity], cancellationToken).ConfigureAwait(false);
+        var hydrated = await HydrateCardsAsync(
+            teamId,
+            [entity],
+            cancellationToken,
+            new Dictionary<Guid, long> { [entity.Id] = row.LatestEventSequence }).ConfigureAwait(false);
         var eventsByCard = await BoardCardWaitEvaluator.LoadTransitionEventsByCardAsync(_db, [cardId], cancellationToken).ConfigureAwait(false);
         var transitionEvents = eventsByCard.TryGetValue(cardId, out var evs)
             ? evs
@@ -1937,8 +1967,12 @@ public sealed class BoardService : IBoardService, IScopedDependency
         return true;
     }
 
-    internal Task<IReadOnlyList<BoardCardDto>> HydrateCardsAsync(Guid teamId, IReadOnlyList<BoardCard> cards, CancellationToken cancellationToken) =>
-        BoardCardHydrator.HydrateAsync(_db, teamId, cards, cancellationToken);
+    internal Task<IReadOnlyList<BoardCardDto>> HydrateCardsAsync(
+        Guid teamId,
+        IReadOnlyList<BoardCard> cards,
+        CancellationToken cancellationToken,
+        IReadOnlyDictionary<Guid, long>? precomputedLatestEventSeq = null) =>
+        BoardCardHydrator.HydrateAsync(_db, teamId, cards, cancellationToken, precomputedLatestEventSeq);
 
     private async Task ValidateOptionalRefsAsync(Guid teamId, Guid? repositoryId, Guid? assigneeUserId, CancellationToken cancellationToken)
     {
@@ -1952,6 +1986,15 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
         if (assigneeUserId.HasValue)
         {
+            var user = await _db.User.IgnoreQueryFilters().AsNoTracking()
+                .Where(u => u.Id == assigneeUserId.Value)
+                .Select(u => new { u.IsBot, u.DeletedDate, u.DeactivatedAt })
+                .FirstOrDefaultAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (user == null || user.IsBot || user.DeletedDate != null || user.DeactivatedAt != null)
+                throw BoardException.Invalid("Assigned user is not an active account.");
+
             var membership = await _db.TeamMembership.AsNoTracking()
                 .Where(m => m.TeamId == teamId && m.UserId == assigneeUserId.Value)
                 .Select(m => new { m.Role })

@@ -60,9 +60,7 @@ public sealed partial class StuckRunReconcilerService
 
                     var cardEvents = eventsByCard.TryGetValue(cardId, out var evs) ? evs : null;
                     var parkedAtSeq = BoardCardWaitPayload.ReadParkedAtEventSequence(wait.PayloadJson);
-                    var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
-                        cardDto.Status, cardDto.DeliveredAt, cardDto.CompletedAt, cardDto.LastModifiedDate, cardEvents, condition, wait.WakeAt, parkedAtSeq);
-                    if (!BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
+                    if (!BoardCardWaitEvaluator.TryResolveSatisfiedCard(cardDto, cardEvents, condition, wait.WakeAt, parkedAtSeq, out var matchedCard, out _))
                     {
                         // Safety belt: if a post-deadline wait slipped past the SQL pre-filter and is past grace,
                         // resolve it as timed out immediately so it can never starve subsequent Sweep 1 batches.
@@ -93,7 +91,7 @@ public sealed partial class StuckRunReconcilerService
 
                     try
                     {
-                        var payload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
+                        var payload = BoardCardWaitPayload.Serialize(matchedCard, timedOut: false);
                         if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, payload, cancellationToken).ConfigureAwait(false))
                         {
                             resolvedWaitIds.Add(wait.Id);
@@ -157,11 +155,9 @@ public sealed partial class StuckRunReconcilerService
                             if (cardDto != null)
                             {
                                 var cardEvents = eventsByCard.TryGetValue(cardId, out var evs) ? evs : null;
-                                var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
-                                    cardDto.Status, cardDto.DeliveredAt, cardDto.CompletedAt, cardDto.LastModifiedDate, cardEvents, condition, wait.WakeAt, parkedAtSeq);
-                                if (BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
+                                if (BoardCardWaitEvaluator.TryResolveSatisfiedCard(cardDto, cardEvents, condition, wait.WakeAt, parkedAtSeq, out var matchedCard, out _))
                                 {
-                                    var satisfiedPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
+                                    var satisfiedPayload = BoardCardWaitPayload.Serialize(matchedCard, timedOut: false);
                                     if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, satisfiedPayload, cancellationToken).ConfigureAwait(false))
                                     {
                                         resolvedWaitIds.Add(wait.Id);
@@ -256,11 +252,9 @@ public sealed partial class StuckRunReconcilerService
                             if (cardDto != null)
                             {
                                 var cardEvents = eventsByCard.TryGetValue(cardId, out var evs) ? evs : null;
-                                var satisfiedAt = BoardCardWaitEvaluator.ResolveSatisfiedAt(
-                                    cardDto.Status, cardDto.DeliveredAt, cardDto.CompletedAt, cardDto.LastModifiedDate, cardEvents, condition, wait.WakeAt, parkedAtSeq);
-                                if (BoardCardWaitEvaluator.IsSatisfiedBeforeDeadline(satisfiedAt, wait.WakeAt))
+                                if (BoardCardWaitEvaluator.TryResolveSatisfiedCard(cardDto, cardEvents, condition, wait.WakeAt, parkedAtSeq, out var matchedCard, out _))
                                 {
-                                    var satisfiedPayload = BoardCardWaitPayload.Serialize(cardDto, timedOut: false);
+                                    var satisfiedPayload = BoardCardWaitPayload.Serialize(matchedCard, timedOut: false);
                                     if (await _resumeService.ResumeWaitAsync(wait.RunId, wait.Id, satisfiedPayload, cancellationToken).ConfigureAwait(false))
                                         recovered++;
                                     continue;

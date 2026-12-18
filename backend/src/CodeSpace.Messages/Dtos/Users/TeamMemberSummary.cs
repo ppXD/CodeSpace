@@ -34,7 +34,7 @@ public sealed record TeamMemberSummary
 
     /// <summary>
     /// Effective team permissions granted to this member (expanding their <see cref="Role"/> and any active
-    /// global Admin elevation via <c>TeamPermissionMatrix.GrantedTo</c>). Null for bots.
+    /// global Admin elevation via <c>TeamPermissionMatrix.GrantedTo</c>). Empty for deactivated accounts; null for bots.
     /// </summary>
     public IReadOnlyList<string>? EffectivePermissions { get; init; }
 }
