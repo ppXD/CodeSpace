@@ -223,4 +223,39 @@ describe("useBoardCardActivity", () => {
     });
     expect(result.current.justClaimedIds.has("c1")).toBe(false);
   });
+
+  it("uses server board-level latestEventSequence watermark so historical page 2 cards with higher sequence are not marked unread", () => {
+    // First visit: page 1 max sequence is 500, while an older card on page 2 was already updated at 550.
+    const page1Cards = [
+      makeCard({ id: "c-new-1", boardId: "board-paged", latestEventSequence: 480 }),
+      makeCard({ id: "c-new-2", boardId: "board-paged", latestEventSequence: 500 }),
+    ];
+
+    const { result, rerender } = renderHook(
+      ({ cards, serverWatermark }: { cards: BoardCardDto[]; serverWatermark: number | null }) =>
+        useBoardCardActivity("team-1", "board-paged", cards, null, {
+          canSeedBaseline: true,
+          boardLatestEventSequence: serverWatermark,
+        }),
+      { initialProps: { cards: page1Cards, serverWatermark: 550 as number | null } },
+    );
+
+    expect(result.current.unreadCardIds.size).toBe(0);
+
+    // Load more appends page 2 containing the older historical card at sequence 550 -> must stay read!
+    const withPage2 = [
+      ...page1Cards,
+      makeCard({ id: "c-old-page2", boardId: "board-paged", latestEventSequence: 550 }),
+    ];
+    rerender({ cards: withPage2, serverWatermark: 550 });
+    expect(result.current.unreadCardIds.has("c-old-page2")).toBe(false);
+
+    // A genuine post-visit update at sequence 551 DOES light up as unread!
+    const afterLiveUpdate = [
+      ...page1Cards,
+      makeCard({ id: "c-old-page2", boardId: "board-paged", latestEventSequence: 551 }),
+    ];
+    rerender({ cards: afterLiveUpdate, serverWatermark: 551 });
+    expect(result.current.unreadCardIds.has("c-old-page2")).toBe(true);
+  });
 });

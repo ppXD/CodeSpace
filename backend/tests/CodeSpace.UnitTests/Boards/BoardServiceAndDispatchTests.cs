@@ -275,9 +275,14 @@ public class BoardServiceAndDispatchTests
         var teamId = Guid.NewGuid();
         var aliceId = Guid.NewGuid();
         var bobId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        db.Team.Add(new Team { Id = teamId, Name = "Dev Team", Slug = $"dev-{teamId:N}", CreatedDate = now, LastModifiedDate = now });
+        db.User.AddRange(
+            new User { Id = aliceId, Name = "Alice", Email = "alice@example.com", PasswordHash = "x", CreatedDate = now, LastModifiedDate = now },
+            new User { Id = bobId, Name = "Bob", Email = "bob@example.com", PasswordHash = "x", CreatedDate = now, LastModifiedDate = now });
         db.TeamMembership.AddRange(
-            new TeamMembership { Id = Guid.NewGuid(), TeamId = teamId, UserId = aliceId, Role = TeamRole.Member, CreatedDate = DateTimeOffset.UtcNow, LastModifiedDate = DateTimeOffset.UtcNow },
-            new TeamMembership { Id = Guid.NewGuid(), TeamId = teamId, UserId = bobId, Role = TeamRole.Member, CreatedDate = DateTimeOffset.UtcNow, LastModifiedDate = DateTimeOffset.UtcNow });
+            new TeamMembership { Id = Guid.NewGuid(), TeamId = teamId, UserId = aliceId, Role = TeamRole.Member, CreatedDate = now, LastModifiedDate = now },
+            new TeamMembership { Id = Guid.NewGuid(), TeamId = teamId, UserId = bobId, Role = TeamRole.Member, CreatedDate = now, LastModifiedDate = now });
         await db.SaveChangesAsync();
 
         var group = await boards.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "Dev" }, aliceId, CancellationToken.None);
@@ -1238,5 +1243,210 @@ public class BoardServiceAndDispatchTests
         var listed = await f.Boards.ListBoardsAsync(f.TeamId, group.Id, CancellationToken.None);
         listed.Select(x => x.Name).ShouldBe(["B1", "B2", "B3"]);
         listed.Select(x => x.SortOrder).ShouldBe([0, 1, 2]);
+    }
+
+    [Fact]
+    public async Task Card_assignment_requires_effective_board_write_permission_and_honors_global_admin_elevation()
+    {
+        var f = await CreateFixtureAsync();
+        await using var _ = f.Db;
+
+        var viewerId = Guid.NewGuid();
+        var globalAdminViewerId = Guid.NewGuid();
+        var adminRoleId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+
+        f.Db.User.AddRange(
+            new User { Id = viewerId, Name = "Viewer", Email = "viewer@example.com", PasswordHash = "x", CreatedDate = now, LastModifiedDate = now },
+            new User { Id = globalAdminViewerId, Name = "GlobalAdmin", Email = "gadmin@example.com", PasswordHash = "x", CreatedDate = now, LastModifiedDate = now });
+        f.Db.Role.Add(new Role { Id = adminRoleId, Name = CodeSpace.Messages.Constants.Roles.Admin, DisplayName = "Admin", Status = true, CreatedDate = now, LastModifiedDate = now });
+        f.Db.RoleUser.Add(new RoleUser { Id = Guid.NewGuid(), UserId = globalAdminViewerId, RoleId = adminRoleId, CreatedDate = now, LastModifiedDate = now });
+        f.Db.TeamMembership.AddRange(
+            new TeamMembership { Id = Guid.NewGuid(), TeamId = f.TeamId, UserId = viewerId, Role = TeamRole.Viewer, CreatedDate = now, LastModifiedDate = now },
+            new TeamMembership { Id = Guid.NewGuid(), TeamId = f.TeamId, UserId = globalAdminViewerId, Role = TeamRole.Viewer, CreatedDate = now, LastModifiedDate = now });
+        await f.Db.SaveChangesAsync();
+
+        // Creating a card assigned to a regular Viewer is rejected (Viewer cannot claim leases).
+        var createViewerEx = await Should.ThrowAsync<BoardException>(() => f.Boards.CreateCardAsync(f.TeamId, new CreateBoardCardInput
+        {
+            BoardId = f.Board.Id,
+            Title = "Unclaimable card",
+            AssigneeUserId = viewerId,
+        }, BoardActor.User(f.AliceId), CancellationToken.None));
+        createViewerEx.Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+
+        // Creating a card assigned to a Viewer who holds the active global Admin role succeeds.
+        var adminCard = await f.Boards.CreateCardAsync(f.TeamId, new CreateBoardCardInput
+        {
+            BoardId = f.Board.Id,
+            Title = "Admin-claimable card",
+            AssigneeUserId = globalAdminViewerId,
+        }, BoardActor.User(f.AliceId), CancellationToken.None);
+        adminCard.Card.AssigneeUserId.ShouldBe(globalAdminViewerId);
+
+        // Reassigning an existing card to a regular Viewer is rejected; reassigning to Member or global Admin succeeds.
+        var reassignViewerEx = await Should.ThrowAsync<BoardException>(() =>
+            f.Boards.AssignCardAsync(f.TeamId, adminCard.Card.Id, viewerId, BoardActor.Workflow(), CancellationToken.None));
+        reassignViewerEx.Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+
+        var reassignedMember = await f.Boards.AssignCardAsync(f.TeamId, adminCard.Card.Id, f.BobId, BoardActor.Workflow(), CancellationToken.None);
+        reassignedMember.AssigneeUserId.ShouldBe(f.BobId);
+
+        var reassignedGlobalAdmin = await f.Boards.AssignCardAsync(f.TeamId, adminCard.Card.Id, globalAdminViewerId, BoardActor.Workflow(), CancellationToken.None);
+        reassignedGlobalAdmin.AssigneeUserId.ShouldBe(globalAdminViewerId);
+    }
+
+    [Fact]
+    public async Task AssignCard_rejects_reassignment_or_unassignment_while_active_lease_is_held_by_another_owner()
+    {
+        var f = await CreateFixtureAsync();
+        await using var _ = f.Db;
+
+        var created = await f.Boards.CreateCardAsync(f.TeamId, new CreateBoardCardInput
+        {
+            BoardId = f.Board.Id,
+            Title = "Leased assignment test",
+            AssigneeUserId = f.AliceId,
+        }, BoardActor.User(f.AliceId), CancellationToken.None);
+
+        var claim = await ClaimAsync(f, f.AliceId, BoardDispatchScope.OwnerAssignedOnly);
+        claim.ShouldNotBeNull();
+
+        // Reassigning to Bob while Alice holds an active lease must fail with 409 Conflict.
+        var reassignConflict = await Should.ThrowAsync<BoardException>(() =>
+            f.Boards.AssignCardAsync(f.TeamId, created.Card.Id, f.BobId, BoardActor.User(f.AliceId), CancellationToken.None));
+        reassignConflict.Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Conflict);
+
+        // Clearing assignee (to null / team pool) while Alice holds an active lease must fail with 409 Conflict.
+        var unassignConflict = await Should.ThrowAsync<BoardException>(() =>
+            f.Boards.AssignCardAsync(f.TeamId, created.Card.Id, null, BoardActor.User(f.AliceId), CancellationToken.None));
+        unassignConflict.Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Conflict);
+
+        // Reassigning idempotently to the current lease owner (Alice) is allowed.
+        var sameOwner = await f.Boards.AssignCardAsync(f.TeamId, created.Card.Id, f.AliceId, BoardActor.User(f.AliceId), CancellationToken.None);
+        sameOwner.AssigneeUserId.ShouldBe(f.AliceId);
+
+        // Once the lease is released, reassigning to Bob succeeds and Bob can claim it.
+        await f.Dispatch.ReleaseLeaseAsync(f.TeamId, f.AliceId, claim!.Lease.Id, claim.LeaseToken, "Handing off", CancellationToken.None);
+        var handedOff = await f.Boards.AssignCardAsync(f.TeamId, created.Card.Id, f.BobId, BoardActor.User(f.AliceId), CancellationToken.None);
+        handedOff.AssigneeUserId.ShouldBe(f.BobId);
+
+        var bobClaim = await ClaimAsync(f, f.BobId, BoardDispatchScope.OwnerAssignedOnly);
+        bobClaim.ShouldNotBeNull();
+        bobClaim!.Card.Id.ShouldBe(created.Card.Id);
+    }
+
+    [Fact]
+    public async Task ListCardsPage_returns_board_level_latest_event_sequence_above_page_one_max()
+    {
+        var f = await CreateFixtureAsync();
+        await using var _ = f.Db;
+
+        // Create older card first, then newer card second so newer card lands on page 1 (limit=1)
+        // and older card lands on page 2.
+        var older = await f.Boards.CreateCardAsync(f.TeamId, new CreateBoardCardInput
+        {
+            BoardId = f.Board.Id,
+            Title = "Older card updated recently",
+        }, BoardActor.User(f.AliceId), CancellationToken.None);
+        await Task.Delay(15);
+        var newer = await f.Boards.CreateCardAsync(f.TeamId, new CreateBoardCardInput
+        {
+            BoardId = f.Board.Id,
+            Title = "Newer card on page 1",
+        }, BoardActor.User(f.AliceId), CancellationToken.None);
+
+        // Comment on the older (page 2) card so its latestEventSequence exceeds page 1's card.
+        var commentEvent = await f.Boards.CommentCardAsync(f.TeamId, older.Card.Id, "Recent comment on older card", BoardActor.User(f.AliceId), CancellationToken.None);
+
+        var page1 = await f.Boards.ListCardsPageAsync(f.TeamId, new ListBoardCardsFilter
+        {
+            BoardId = f.Board.Id,
+            Limit = 1,
+        }, CancellationToken.None);
+
+        page1.Items.Count.ShouldBe(1);
+        page1.Items[0].Id.ShouldBe(newer.Card.Id);
+        page1.HasMore.ShouldBeTrue();
+        page1.LatestEventSequence.ShouldNotBeNull();
+        page1.LatestEventSequence!.Value.ShouldBe(commentEvent.Sequence);
+        page1.LatestEventSequence!.Value.ShouldBeGreaterThan(page1.Items[0].LatestEventSequence);
+
+        var page2 = await f.Boards.ListCardsPageAsync(f.TeamId, new ListBoardCardsFilter
+        {
+            BoardId = f.Board.Id,
+            Cursor = page1.NextCursor,
+            Limit = 1,
+        }, CancellationToken.None);
+
+        page2.Items.Count.ShouldBe(1);
+        page2.Items[0].Id.ShouldBe(older.Card.Id);
+        page2.Items[0].LatestEventSequence.ShouldBe(commentEvent.Sequence);
+    }
+
+    [Fact]
+    public async Task CreateCard_AssignCard_and_ListTeamMembers_reject_deactivated_member_and_restore_eligibility_on_reactivation()
+    {
+        var f = await CreateFixtureAsync();
+        await using var _ = f.Db;
+
+        var userService = new CodeSpace.Core.Services.Users.UserService(f.Db, null!, null!, null!);
+
+        // Active Member can be assigned on create & reassign, and receives boards.write in ListTeamMembersAsync.
+        var activeMembers = await userService.ListTeamMembersAsync(f.TeamId, CancellationToken.None);
+        activeMembers.Single(m => m.UserId == f.BobId).EffectivePermissions
+            .ShouldContain(CodeSpace.Messages.Constants.TeamPermissions.BoardsWrite);
+
+        var initialCard = await f.Boards.CreateCardAsync(f.TeamId, new CreateBoardCardInput
+        {
+            BoardId = f.Board.Id,
+            Title = "Initial active member card",
+            AssigneeUserId = f.BobId,
+        }, BoardActor.User(f.AliceId), CancellationToken.None);
+        initialCard.Card.AssigneeUserId.ShouldBe(f.BobId);
+
+        // Deactivate Bob while keeping his TeamMembership (Role = Member) intact.
+        var bobUser = await f.Db.User.SingleAsync(u => u.Id == f.BobId);
+        bobUser.DeactivatedAt = DateTimeOffset.UtcNow;
+        await f.Db.SaveChangesAsync();
+
+        // ListTeamMembersAsync reports empty effectivePermissions so UI pickers exclude deactivated members.
+        var membersWhileDeactivated = await userService.ListTeamMembersAsync(f.TeamId, CancellationToken.None);
+        var deactivatedBob = membersWhileDeactivated.Single(m => m.UserId == f.BobId);
+        deactivatedBob.Role.ShouldBe(TeamRole.Member);
+        deactivatedBob.EffectivePermissions.ShouldNotBeNull();
+        deactivatedBob.EffectivePermissions.ShouldBeEmpty();
+
+        // Manual create & reassignment reject the deactivated Member.
+        var createEx = await Should.ThrowAsync<BoardException>(() => f.Boards.CreateCardAsync(f.TeamId, new CreateBoardCardInput
+        {
+            BoardId = f.Board.Id,
+            Title = "Assigned to deactivated member",
+            AssigneeUserId = f.BobId,
+        }, BoardActor.User(f.AliceId), CancellationToken.None));
+        createEx.Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+
+        var reassignEx = await Should.ThrowAsync<BoardException>(() =>
+            f.Boards.AssignCardAsync(f.TeamId, initialCard.Card.Id, f.BobId, BoardActor.Workflow(), CancellationToken.None));
+        reassignEx.Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+
+        // Reactivate Bob -> regains boards.write and card assignment eligibility immediately.
+        bobUser.DeactivatedAt = null;
+        await f.Db.SaveChangesAsync();
+
+        var membersAfterReactivation = await userService.ListTeamMembersAsync(f.TeamId, CancellationToken.None);
+        membersAfterReactivation.Single(m => m.UserId == f.BobId).EffectivePermissions
+            .ShouldContain(CodeSpace.Messages.Constants.TeamPermissions.BoardsWrite);
+
+        var recreated = await f.Boards.CreateCardAsync(f.TeamId, new CreateBoardCardInput
+        {
+            BoardId = f.Board.Id,
+            Title = "Assigned after reactivation",
+            AssigneeUserId = f.BobId,
+        }, BoardActor.User(f.AliceId), CancellationToken.None);
+        recreated.Card.AssigneeUserId.ShouldBe(f.BobId);
+
+        var reassigned = await f.Boards.AssignCardAsync(f.TeamId, initialCard.Card.Id, f.BobId, BoardActor.Workflow(), CancellationToken.None);
+        reassigned.AssigneeUserId.ShouldBe(f.BobId);
     }
 }

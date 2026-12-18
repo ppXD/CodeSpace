@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 
 import { useBoardGroups, useBoards } from "@/hooks/use-boards";
 
@@ -17,6 +17,8 @@ interface GroupBoardSelectorProps {
 export function GroupBoardSelector({ value, onChange }: GroupBoardSelectorProps) {
   const groups = useBoardGroups();
   const boards = useBoards();
+  const groupInputId = useId();
+  const boardInputId = useId();
 
   const boardRows = useMemo(() => boards.data ?? [], [boards.data]);
   const [groupId, setGroupId] = useState("");
@@ -39,27 +41,29 @@ export function GroupBoardSelector({ value, onChange }: GroupBoardSelectorProps)
 
   return (
     <div className="wf-repo-pick">
-      <label className="wf-repo-pick-field">
-        <span className="wf-repo-pick-label">Board group</span>
+      <div className="wf-repo-pick-field">
+        <label className="wf-repo-pick-label" htmlFor={groupInputId}>Board group</label>
         <SearchSelect
+          inputId={groupInputId}
           options={groupOptions}
           value={groupId ? [groupId] : []}
           onChange={(ids) => setGroupId(ids[0] ?? "")}
           loading={groups.isLoading}
           placeholder="All groups"
         />
-      </label>
+      </div>
 
-      <label className="wf-repo-pick-field">
-        <span className="wf-repo-pick-label">Board</span>
+      <div className="wf-repo-pick-field">
+        <label className="wf-repo-pick-label" htmlFor={boardInputId}>Board</label>
         <SearchSelect
+          inputId={boardInputId}
           options={boardOptions}
           value={value ? [value] : []}
           onChange={(ids) => onChange(ids[0] ?? "")}
           loading={boards.isLoading}
           placeholder="Pick a board…"
         />
-      </label>
+      </div>
     </div>
   );
 }

@@ -24,6 +24,8 @@ interface SearchSelectProps {
   placeholder?: string;
   /** Optional explicit aria-label for the search input (defaults to `placeholder`). */
   inputAriaLabel?: string;
+  /** Optional explicit id for the search input so an external `<label htmlFor>` targets the input directly. */
+  inputId?: string;
   /** Help line under the control (e.g. multi-select "empty = all"). Omit for none. */
   hint?: string;
   loadingText?: string;
@@ -50,6 +52,7 @@ export function SearchSelect({
   loading = false,
   placeholder = "Search…",
   inputAriaLabel,
+  inputId,
   hint,
   loadingText = "Loading…",
   emptyQueryText = "No match.",
@@ -109,6 +112,7 @@ export function SearchSelect({
         {/* The input is ALWAYS present — in single mode you click it to switch to another option without
             removing the current one first (picking replaces). Multi keeps it to add more. */}
         <input
+          id={inputId}
           type="text"
           className="wf-userpick-input"
           value={query}

@@ -9,6 +9,7 @@ using CodeSpace.Core.Settings.CorsPolicy;
 using CodeSpace.E2ETests.Infrastructure;
 using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Enums;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
@@ -804,6 +805,102 @@ public sealed class BoardsApiE2ETests : IClassFixture<TaskLaunchApiFactory>
             title = "Foreign assignee",
             assigneeUserId = outsider,
         })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        // Regular Viewer lacks boards.write and cannot claim leases, so manual card creation rejects them with 400.
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "Viewer assignee",
+            assigneeUserId = viewerA,
+        })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        // GET /api/teams/members reports effectivePermissions so the UI Assignee picker can exclude non-claimable Viewers.
+        var membersRes = await _tenants.SendAsync(HttpMethod.Get, "/api/teams/members", memberA, teamA);
+        membersRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using (var membersDoc = JsonDocument.Parse(await membersRes.Content.ReadAsStringAsync()))
+        {
+            var members = membersDoc.RootElement.EnumerateArray().ToList();
+            var memberEntry = members.Single(m => m.GetProperty("userId").GetGuid() == memberA);
+            var viewerEntry = members.Single(m => m.GetProperty("userId").GetGuid() == viewerA);
+            memberEntry.GetProperty("effectivePermissions").EnumerateArray().Select(p => p.GetString()).ShouldContain(CodeSpace.Messages.Constants.TeamPermissions.BoardsWrite);
+            viewerEntry.GetProperty("effectivePermissions").EnumerateArray().Select(p => p.GetString()).ShouldNotContain(CodeSpace.Messages.Constants.TeamPermissions.BoardsWrite);
+        }
+
+        // Deactivated regular Member (still holding TeamMembership.Role == Member) cannot be assigned and loses boards.write
+        // in GET /api/teams/members; reactivating restores both effectivePermissions and card assignment eligibility.
+        var tempMember = await _tenants.AccountAsync();
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
+            db.TeamMembership.Add(new TeamMembership
+            {
+                Id = Guid.NewGuid(),
+                TeamId = teamA,
+                UserId = tempMember,
+                Role = TeamRole.Member,
+                CreatedDate = DateTimeOffset.UtcNow,
+                LastModifiedDate = DateTimeOffset.UtcNow,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
+            var u = await db.User.SingleAsync(x => x.Id == tempMember);
+            u.DeactivatedAt = DateTimeOffset.UtcNow;
+            await db.SaveChangesAsync();
+        }
+
+        var membersDeactivatedRes = await _tenants.SendAsync(HttpMethod.Get, "/api/teams/members", memberA, teamA);
+        membersDeactivatedRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using (var membersDoc = JsonDocument.Parse(await membersDeactivatedRes.Content.ReadAsStringAsync()))
+        {
+            var deactivatedEntry = membersDoc.RootElement.EnumerateArray().Single(m => m.GetProperty("userId").GetGuid() == tempMember);
+            deactivatedEntry.GetProperty("effectivePermissions").GetArrayLength().ShouldBe(0);
+        }
+
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "Deactivated member assignee",
+            assigneeUserId = tempMember,
+        })).StatusCode.ShouldBe(HttpStatusCode.BadRequest);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var boards = scope.ServiceProvider.GetRequiredService<IBoardService>();
+            var reassignEx = await Should.ThrowAsync<BoardException>(() =>
+                boards.AssignCardAsync(teamA, cardId, tempMember, BoardActor.Workflow(), CancellationToken.None));
+            reassignEx.Kind.ShouldBe(CodeSpace.Messages.Failures.FailureKind.Invalid);
+        }
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
+            var u = await db.User.SingleAsync(x => x.Id == tempMember);
+            u.DeactivatedAt = null;
+            await db.SaveChangesAsync();
+        }
+
+        var membersReactivatedRes = await _tenants.SendAsync(HttpMethod.Get, "/api/teams/members", memberA, teamA);
+        membersReactivatedRes.StatusCode.ShouldBe(HttpStatusCode.OK);
+        using (var membersDoc = JsonDocument.Parse(await membersReactivatedRes.Content.ReadAsStringAsync()))
+        {
+            var reactivatedEntry = membersDoc.RootElement.EnumerateArray().Single(m => m.GetProperty("userId").GetGuid() == tempMember);
+            reactivatedEntry.GetProperty("effectivePermissions").EnumerateArray().Select(p => p.GetString()).ShouldContain(CodeSpace.Messages.Constants.TeamPermissions.BoardsWrite);
+        }
+
+        (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
+        {
+            title = "Reactivated member assignee",
+            assigneeUserId = tempMember,
+        })).StatusCode.ShouldBe(HttpStatusCode.Created);
+
+        using (var scope = _factory.Services.CreateScope())
+        {
+            var boards = scope.ServiceProvider.GetRequiredService<IBoardService>();
+            var reassigned = await boards.AssignCardAsync(teamA, cardId, tempMember, BoardActor.Workflow(), CancellationToken.None);
+            reassigned.AssigneeUserId.ShouldBe(tempMember);
+        }
 
         (await _tenants.SendAsync(HttpMethod.Post, $"/api/boards/{boardId}/cards", memberA, teamA, new
         {

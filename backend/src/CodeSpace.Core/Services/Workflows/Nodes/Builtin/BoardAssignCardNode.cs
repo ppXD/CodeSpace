@@ -73,9 +73,9 @@ public sealed class BoardAssignCardNode : INodeRuntime
             return NodeResult.Fail("This run has no team context.");
         if (!BoardNodeHelpers.TryReadGuid(context, "cardId", out var cardId))
             return NodeResult.Fail("Input 'cardId' is required and must be a UUID.");
-        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "assigneeUserId", out var assigneeUserId, out var assigneeError))
+        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "assigneeUserId", out var assigneeUserId, out var assigneeError, failOnBoundEmpty: true))
             return NodeResult.Fail(assigneeError!);
-        if (!BoardNodeHelpers.TryReadOptionalDispatchInput(context, assigneeUserId, out var dispatchInput, out var dispatchError))
+        if (!BoardDispatchInputReader.TryRead(context, assigneeUserId, out var dispatchInput, out var dispatchError))
             return NodeResult.Fail(dispatchError!);
 
         try

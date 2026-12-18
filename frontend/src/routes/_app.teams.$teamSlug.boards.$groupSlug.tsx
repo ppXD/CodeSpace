@@ -123,25 +123,40 @@ export function BoardGroupPage() {
 
   const [groupMenuOpen, setGroupMenuOpen] = useState(false);
   const groupMenuRef = useRef<HTMLDivElement>(null);
+  const modalSessionRef = useRef(0);
+  const nextModalSession = () => {
+    modalSessionRef.current += 1;
+    return modalSessionRef.current;
+  };
 
-  const [createGroupOpen, setCreateGroupOpen] = useState(false);
-  const [editingGroupTarget, setEditingGroupTarget] = useState<BoardGroupSummary | null>(null);
-  const [createBoardOpen, setCreateBoardOpen] = useState(false);
-  const [editingBoardTarget, setEditingBoardTarget] = useState<BoardSummary | null>(null);
-  const [createCardBoardTarget, setCreateCardBoardTarget] = useState<BoardSummary | null>(null);
+  const [createGroupSession, setCreateGroupSession] = useState<number | null>(null);
+  const [editingGroupTarget, setEditingGroupTarget] = useState<{ session: number; group: BoardGroupSummary } | null>(null);
+  const [createBoardSession, setCreateBoardSession] = useState<{ session: number; groupId: string } | null>(null);
+  const [editingBoardTarget, setEditingBoardTarget] = useState<{ session: number; board: BoardSummary } | null>(null);
+  const [createCardBoardTarget, setCreateCardBoardTarget] = useState<{ session: number; board: BoardSummary } | null>(null);
 
-  const [reorderError, setReorderError] = useState<{ message: string; boardIds: string[]; retryable: boolean } | null>(null);
+  const [reorderError, setReorderError] = useState<{
+    message: string;
+    boardIds: string[];
+    expectedBoardIds: string[];
+    retryable: boolean;
+  } | null>(null);
 
   // Close open settings/create modals whenever the route target changes (tab switch, group switch,
   // or browser back/forward) so a draft for one target can never linger onto another.
   const routeTargetScope = `${teamSlug}|${groupSlug}|${boardSlugParam ?? ""}`;
+  const routeTargetScopeRef = useRef(routeTargetScope);
+  useEffect(() => {
+    routeTargetScopeRef.current = routeTargetScope;
+  }, [routeTargetScope]);
+
   const [prevRouteTargetScope, setPrevRouteTargetScope] = useState(routeTargetScope);
   if (routeTargetScope !== prevRouteTargetScope) {
     setPrevRouteTargetScope(routeTargetScope);
     setEditingBoardTarget(null);
     setEditingGroupTarget(null);
-    setCreateBoardOpen(false);
-    setCreateGroupOpen(false);
+    setCreateBoardSession(null);
+    setCreateGroupSession(null);
     setCreateCardBoardTarget(null);
   }
 
@@ -210,16 +225,20 @@ export function BoardGroupPage() {
   }, [seenLabels, rawCards, selectedLabels]);
 
   const hasServerFilters = Boolean(activeSearchQuery || selectedLabels.length > 0 || selectedStatus || includeArchived);
+  const boardLatestEventSequence = cardsQuery.data?.pages[0]?.latestEventSequence ?? null;
   const { unreadCardIds, justClaimedIds, markCardSeen } = useBoardCardActivity(
     activeBoard?.teamId ?? group?.teamId,
     activeBoard?.id,
     rawCards,
     cardIdParam ?? null,
-    { canSeedBaseline: Boolean(cardsQuery.data && !cardsQuery.isLoading && !cardsQuery.isPlaceholderData && !hasServerFilters) },
+    {
+      canSeedBaseline: Boolean(cardsQuery.data && !cardsQuery.isLoading && !cardsQuery.isPlaceholderData && !hasServerFilters),
+      boardLatestEventSequence,
+    },
   );
-  const editingBoardDeleted = Boolean(editingBoardTarget && !boards.some((b) => b.id === editingBoardTarget.id));
-  const createCardBoardDeleted = Boolean(createCardBoardTarget && !boards.some((b) => b.id === createCardBoardTarget.id));
-  const editingGroupDeleted = Boolean(editingGroupTarget && (!group || group.id !== editingGroupTarget.id));
+  const editingBoardDeleted = Boolean(editingBoardTarget && !boards.some((b) => b.id === editingBoardTarget.board.id));
+  const createCardBoardDeleted = Boolean(createCardBoardTarget && !boards.some((b) => b.id === createCardBoardTarget.board.id));
+  const editingGroupDeleted = Boolean(editingGroupTarget && (!group || group.id !== editingGroupTarget.group.id));
 
   const setSearch = (
     patch: Partial<{ board?: string; card?: string; archived?: boolean }>,
@@ -236,7 +255,7 @@ export function BoardGroupPage() {
       replace: opts?.replace,
     });
 
-  const handleReorderBoards = (boardIds: string[]) => {
+  const handleReorderBoards = (boardIds: string[], expectedBoardIdsOverride?: string[]) => {
     if (!group) return;
     setReorderError(null);
     if (activeBoard && !boardSlugParam) {
@@ -244,7 +263,7 @@ export function BoardGroupPage() {
       setPinnedBoardId(activeBoard.id);
       setSearch({ board: activeBoard.slug }, { replace: true });
     }
-    const expectedBoardIds = boards.map((b) => b.id);
+    const expectedBoardIds = expectedBoardIdsOverride ?? boards.map((b) => b.id);
     reorderBoards.mutate(
       { groupId: group.id, boardIds, expectedBoardIds },
       {
@@ -253,6 +272,7 @@ export function BoardGroupPage() {
           setReorderError({
             message: err instanceof ApiError ? err.message : "Something went wrong while saving the board order.",
             boardIds,
+            expectedBoardIds,
             retryable: !isClientError,
           });
         },
@@ -392,7 +412,7 @@ export function BoardGroupPage() {
                       className="brd-group-pop-add"
                       onClick={() => {
                         setGroupMenuOpen(false);
-                        setCreateGroupOpen(true);
+                        setCreateGroupSession(nextModalSession());
                       }}
                     >
                       <Ic.Plus size={12} /> New group
@@ -411,12 +431,12 @@ export function BoardGroupPage() {
           </div>
           <div className="brd-head-actions">
             {canWrite && (
-              <button type="button" className="btn btn-ghost" onClick={() => setEditingGroupTarget(group)}>
+              <button type="button" className="btn btn-ghost" onClick={() => setEditingGroupTarget({ session: nextModalSession(), group })}>
                 <Ic.Settings size={13} /> Group settings
               </button>
             )}
             {canWrite && activeBoard && (
-              <button type="button" className="btn" onClick={() => setEditingBoardTarget(activeBoard)}>
+              <button type="button" className="btn" onClick={() => setEditingBoardTarget({ session: nextModalSession(), board: activeBoard })}>
                 <Ic.Settings size={13} /> Board settings
               </button>
             )}
@@ -429,7 +449,7 @@ export function BoardGroupPage() {
           activeBoardId={activeBoard?.id}
           canWrite={canWrite}
           onSelectBoard={(slug) => setSearch({ board: slug, card: undefined })}
-          onNewBoard={() => setCreateBoardOpen(true)}
+          onNewBoard={() => setCreateBoardSession({ session: nextModalSession(), groupId: group.id })}
           onReorderBoards={canWrite ? handleReorderBoards : undefined}
         />
       </header>
@@ -462,7 +482,7 @@ export function BoardGroupPage() {
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => handleReorderBoards(reorderError.boardIds)}
+                  onClick={() => handleReorderBoards(reorderError.boardIds, reorderError.expectedBoardIds)}
                   disabled={reorderBoards.isPending}
                 >
                   Retry
@@ -482,7 +502,7 @@ export function BoardGroupPage() {
           <div className="ct-empty-p">Create your first 4-column AI board to start tracking cards.</div>
           {canWrite && (
             <div style={{ marginTop: 12 }}>
-              <button type="button" className="btn btn-primary" onClick={() => setCreateBoardOpen(true)}>
+              <button type="button" className="btn btn-primary" onClick={() => setCreateBoardSession({ session: nextModalSession(), groupId: group.id })}>
                 <Ic.Plus size={13} /> New board
               </button>
             </div>
@@ -547,7 +567,7 @@ export function BoardGroupPage() {
               <button
                 type="button"
                 className="brd-policy-pill"
-                onClick={() => canWrite && setEditingBoardTarget(activeBoard)}
+                onClick={() => canWrite && setEditingBoardTarget({ session: nextModalSession(), board: activeBoard })}
                 disabled={!canWrite}
                 title="Default completion policy for new cards (status transitions are governed by the state machine; drag-and-drop is disabled)"
               >
@@ -558,7 +578,7 @@ export function BoardGroupPage() {
                 <button
                   type="button"
                   className="btn btn-primary brd-new-card-btn"
-                  onClick={() => setCreateCardBoardTarget(activeBoard)}
+                  onClick={() => setCreateCardBoardTarget({ session: nextModalSession(), board: activeBoard })}
                 >
                   <Ic.Plus size={13} />
                   <span>New card</span>
@@ -654,65 +674,94 @@ export function BoardGroupPage() {
         />
       )}
 
-      {createGroupOpen && (
-        <BoardGroupModal
-          mode="create"
-          onClose={() => setCreateGroupOpen(false)}
-          onSaved={(saved) =>
-            navigate({ to: "/teams/$teamSlug/boards/$groupSlug", params: { teamSlug, groupSlug: saved.slug } })
-          }
-        />
-      )}
+      {createGroupSession !== null && (() => {
+        const session = createGroupSession;
+        const capturedScope = routeTargetScope;
+        return (
+          <BoardGroupModal
+            key={session}
+            mode="create"
+            onClose={() => setCreateGroupSession((cur) => (cur === session ? null : cur))}
+            onSaved={(saved) => {
+              if (routeTargetScopeRef.current !== capturedScope) return;
+              navigate({ to: "/teams/$teamSlug/boards/$groupSlug", params: { teamSlug, groupSlug: saved.slug } });
+            }}
+          />
+        );
+      })()}
 
-      {editingGroupTarget && (
-        <BoardGroupModal
-          key={editingGroupTarget.id}
-          mode="edit"
-          group={group.id === editingGroupTarget.id ? group : editingGroupTarget}
-          targetDeleted={editingGroupDeleted}
-          onClose={() => setEditingGroupTarget(null)}
-          onDeleted={() => {
-            setGroupDeleted(true);
-            navigate({ to: "/teams/$teamSlug/boards", params: { teamSlug }, replace: true });
-          }}
-        />
-      )}
+      {editingGroupTarget && (() => {
+        const { session, group: targetGroup } = editingGroupTarget;
+        const capturedScope = routeTargetScope;
+        return (
+          <BoardGroupModal
+            key={session}
+            mode="edit"
+            group={group.id === targetGroup.id ? group : targetGroup}
+            targetDeleted={editingGroupDeleted}
+            onClose={() => setEditingGroupTarget((cur) => (cur?.session === session ? null : cur))}
+            onDeleted={() => {
+              if (routeTargetScopeRef.current !== capturedScope) return;
+              setGroupDeleted(true);
+              navigate({ to: "/teams/$teamSlug/boards", params: { teamSlug }, replace: true });
+            }}
+          />
+        );
+      })()}
 
-      {createBoardOpen && (
-        <BoardModal
-          mode="create"
-          groupId={group.id}
-          onClose={() => setCreateBoardOpen(false)}
-          onSaved={(saved) => setSearch({ board: saved.slug, card: undefined })}
-        />
-      )}
+      {createBoardSession && (() => {
+        const { session, groupId: targetGroupId } = createBoardSession;
+        const capturedScope = routeTargetScope;
+        return (
+          <BoardModal
+            key={session}
+            mode="create"
+            groupId={targetGroupId}
+            onClose={() => setCreateBoardSession((cur) => (cur?.session === session ? null : cur))}
+            onSaved={(saved) => {
+              if (routeTargetScopeRef.current !== capturedScope) return;
+              setSearch({ board: saved.slug, card: undefined });
+            }}
+          />
+        );
+      })()}
 
-      {editingBoardTarget && (
-        <BoardModal
-          key={editingBoardTarget.id}
-          mode="edit"
-          groupId={editingBoardTarget.groupId}
-          board={boards.find((b) => b.id === editingBoardTarget.id) ?? editingBoardTarget}
-          targetDeleted={editingBoardDeleted}
-          onClose={() => setEditingBoardTarget(null)}
-          onDeleted={() => setSearch({ board: undefined, card: undefined })}
-        />
-      )}
+      {editingBoardTarget && (() => {
+        const { session, board: targetBoard } = editingBoardTarget;
+        const capturedScope = routeTargetScope;
+        return (
+          <BoardModal
+            key={session}
+            mode="edit"
+            groupId={targetBoard.groupId}
+            board={boards.find((b) => b.id === targetBoard.id) ?? targetBoard}
+            targetDeleted={editingBoardDeleted}
+            onClose={() => setEditingBoardTarget((cur) => (cur?.session === session ? null : cur))}
+            onDeleted={() => {
+              if (routeTargetScopeRef.current !== capturedScope) return;
+              setSearch({ board: undefined, card: undefined });
+            }}
+          />
+        );
+      })()}
 
-      {createCardBoardTarget && (
-        <CreateBoardCardModal
-          key={createCardBoardTarget.id}
-          board={boards.find((b) => b.id === createCardBoardTarget.id) ?? createCardBoardTarget}
-          suggestedLabels={seenLabels}
-          targetDeleted={createCardBoardDeleted}
-          onClose={() => setCreateCardBoardTarget(null)}
-          onCreated={(created) => {
-            if ((created.latestEventSequence ?? 0) > 0) {
-              markCardSeen(created.id, created.latestEventSequence!);
-            }
-          }}
-        />
-      )}
+      {createCardBoardTarget && (() => {
+        const { session, board: targetBoard } = createCardBoardTarget;
+        return (
+          <CreateBoardCardModal
+            key={session}
+            board={boards.find((b) => b.id === targetBoard.id) ?? targetBoard}
+            suggestedLabels={seenLabels}
+            targetDeleted={createCardBoardDeleted}
+            onClose={() => setCreateCardBoardTarget((cur) => (cur?.session === session ? null : cur))}
+            onCreated={(created) => {
+              if ((created.latestEventSequence ?? 0) > 0) {
+                markCardSeen(created.id, created.latestEventSequence!);
+              }
+            }}
+          />
+        );
+      })()}
     </section>
   );
 }

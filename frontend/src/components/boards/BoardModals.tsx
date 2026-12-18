@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { Ic } from "@/_imported/ai-code-space/icons";
@@ -11,11 +11,40 @@ import type {
   UpdateBoardInput,
 } from "@/api/boards";
 import { ApiError } from "@/api/request";
+import type { TeamMemberSummary } from "@/api/teams";
 import { Combo, type Option } from "@/components/common/Combo";
 import { useConfirm } from "@/components/dialog";
 import { useBoardMutations } from "@/hooks/use-boards";
 import { useRepositories } from "@/hooks/use-repositories";
+import { TeamPermissions } from "@/hooks/use-team-management";
 import { useTeamMembers } from "@/hooks/use-team-members";
+
+function useModalInstanceGuard(targetIdentity?: string) {
+  const generationRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    generationRef.current += 1;
+    return () => {
+      mountedRef.current = false;
+      generationRef.current += 1;
+    };
+  }, [targetIdentity]);
+
+  return {
+    capture: () => generationRef.current,
+    isCurrent: (captured: number) => mountedRef.current && generationRef.current === captured,
+  };
+}
+
+function canClaimBoardCards(member: TeamMemberSummary): boolean {
+  if (member.isBot) return false;
+  if (member.effectivePermissions != null) {
+    return member.effectivePermissions.includes(TeamPermissions.BoardsWrite);
+  }
+  return member.role !== null && member.role !== "Viewer";
+}
 
 const MAX_LABELS_PER_CARD = 32;
 const MAX_LABEL_RUNES = 64;
@@ -120,6 +149,7 @@ export function BoardGroupModal({
 }) {
   const { createGroup, updateGroup, deleteGroup } = useBoardMutations();
   const confirm = useConfirm();
+  const modalGuard = useModalInstanceGuard(mode === "edit" ? group?.id : "create");
   const [syncedGroup, setSyncedGroup] = useState(group);
   const [name, setName] = useState(group?.name ?? "");
   const [description, setDescription] = useState(group?.description ?? "");
@@ -149,9 +179,11 @@ export function BoardGroupModal({
   async function handleSubmit() {
     if (blocked) return;
     setError(null);
+    const reqGen = modalGuard.capture();
     try {
       if (mode === "create") {
         const saved = await createGroup.mutateAsync({ name: name.trim(), description: description.trim() || null });
+        if (!modalGuard.isCurrent(reqGen)) return;
         onSaved?.(saved);
         onClose();
         return;
@@ -168,15 +200,19 @@ export function BoardGroupModal({
       }
 
       const saved = await updateGroup.mutateAsync({ groupId: group!.id, input: patch });
+      if (!modalGuard.isCurrent(reqGen)) return;
       onSaved?.(saved);
       onClose();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Couldn't save board group.");
+      if (modalGuard.isCurrent(reqGen)) {
+        setError(e instanceof ApiError ? e.message : "Couldn't save board group.");
+      }
     }
   }
 
   async function handleDelete() {
     if (!group || targetDeleted) return;
+    const reqGen = modalGuard.capture();
     setConfirming(true);
     const ok = await confirm({
       title: `Delete group "${group.name}"?`,
@@ -184,15 +220,19 @@ export function BoardGroupModal({
       confirmLabel: "Delete",
       destructive: true,
     });
+    if (!modalGuard.isCurrent(reqGen)) return;
     setConfirming(false);
     if (!ok) return;
 
     try {
       await deleteGroup.mutateAsync(group.id);
+      if (!modalGuard.isCurrent(reqGen)) return;
       onDeleted?.();
       onClose();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Couldn't delete board group.");
+      if (modalGuard.isCurrent(reqGen)) {
+        setError(e instanceof ApiError ? e.message : "Couldn't delete board group.");
+      }
     }
   }
 
@@ -274,6 +314,7 @@ export function BoardModal({
 }) {
   const { createBoard, updateBoard, deleteBoard } = useBoardMutations();
   const confirm = useConfirm();
+  const modalGuard = useModalInstanceGuard(mode === "edit" ? board?.id : `create:${groupId}`);
   const initialTtlSeconds = board?.defaultLeaseTtlSeconds ?? 1800;
   const initialTtl = initialTtlDraft(initialTtlSeconds);
 
@@ -361,6 +402,7 @@ export function BoardModal({
       }
     }
 
+    const reqGen = modalGuard.capture();
     try {
       if (mode === "create") {
         const saved = await createBoard.mutateAsync({
@@ -372,6 +414,7 @@ export function BoardModal({
             defaultLeaseTtlSeconds: ttlSeconds,
           },
         });
+        if (!modalGuard.isCurrent(reqGen)) return;
         onSaved?.(saved);
         onClose();
         return;
@@ -395,15 +438,19 @@ export function BoardModal({
         boardId: board!.id,
         input: patch,
       });
+      if (!modalGuard.isCurrent(reqGen)) return;
       onSaved?.(saved);
       onClose();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Couldn't save board.");
+      if (modalGuard.isCurrent(reqGen)) {
+        setError(e instanceof ApiError ? e.message : "Couldn't save board.");
+      }
     }
   }
 
   async function handleDelete() {
     if (!board || targetDeleted) return;
+    const reqGen = modalGuard.capture();
     setConfirming(true);
     const ok = await confirm({
       title: `Delete board "${board.name}"?`,
@@ -411,15 +458,19 @@ export function BoardModal({
       confirmLabel: "Delete",
       destructive: true,
     });
+    if (!modalGuard.isCurrent(reqGen)) return;
     setConfirming(false);
     if (!ok) return;
 
     try {
       await deleteBoard.mutateAsync(board.id);
+      if (!modalGuard.isCurrent(reqGen)) return;
       onDeleted?.();
       onClose();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Couldn't delete board.");
+      if (modalGuard.isCurrent(reqGen)) {
+        setError(e instanceof ApiError ? e.message : "Couldn't delete board.");
+      }
     }
   }
 
@@ -531,6 +582,7 @@ export function CreateBoardCardModal({
   const { createCard } = useBoardMutations();
   const reposQuery = useRepositories();
   const membersQuery = useTeamMembers();
+  const modalGuard = useModalInstanceGuard(board.id);
 
   const [title, setTitle] = useState("");
   const [descriptionMd, setDescriptionMd] = useState("");
@@ -557,12 +609,18 @@ export function CreateBoardCardModal({
     ];
   }, [reposQuery.data]);
 
-  const memberOptions = useMemo<Option[]>(() => {
-    const members = [...(membersQuery.data ?? [])].sort((a, b) => a.name.localeCompare(b.name));
-    return [
-      { value: "", label: "Unassigned" },
-      ...members.map((m) => ({ value: m.userId, label: m.name, desc: m.email })),
-    ];
+  const { memberOptions, hasIneligibleMembers } = useMemo(() => {
+    const allMembers = membersQuery.data ?? [];
+    const eligible = allMembers
+      .filter(canClaimBoardCards)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return {
+      memberOptions: [
+        { value: "", label: "Unassigned" },
+        ...eligible.map((m) => ({ value: m.userId, label: m.name, desc: m.email })),
+      ] as Option[],
+      hasIneligibleMembers: allMembers.some((m) => !m.isBot && !canClaimBoardCards(m)),
+    };
   }, [membersQuery.data]);
 
   const availableSuggestions = useMemo(() => {
@@ -635,6 +693,7 @@ export function CreateBoardCardModal({
       return;
     }
 
+    const reqGen = modalGuard.capture();
     try {
       const created = await createCard.mutateAsync({
         boardId: board.id,
@@ -647,10 +706,13 @@ export function CreateBoardCardModal({
           assigneeUserId: assigneeUserId || null,
         },
       });
+      if (!modalGuard.isCurrent(reqGen)) return;
       onCreated?.(created);
       onClose();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Couldn't create card.");
+      if (modalGuard.isCurrent(reqGen)) {
+        setError(e instanceof ApiError ? e.message : "Couldn't create card.");
+      }
     }
   }
 
@@ -806,6 +868,9 @@ export function CreateBoardCardModal({
               disabled={blocked}
               onChange={setAssigneeUserId}
             />
+            {hasIneligibleMembers && (
+              <span className="wf-form-help">Only members with board write access can be assigned.</span>
+            )}
           </div>
         </div>
 

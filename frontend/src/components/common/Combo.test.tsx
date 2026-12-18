@@ -157,4 +157,24 @@ describe("Combo & usePopover", () => {
       window.removeEventListener("keydown", onWindowKey);
     }
   });
+
+  it("ignores Enter during IME composition in searchable mode and selects normally after composition ends", () => {
+    const onChange = vi.fn();
+    render(<Combo ariaLabel="Member" searchable value="alpha" options={OPTIONS} onChange={onChange} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Member" }));
+    const search = screen.getByPlaceholderText("Search");
+    fireEvent.change(search, { target: { value: "be" } });
+
+    const composingEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    Object.defineProperty(composingEnter, "isComposing", { value: true });
+    search.dispatchEvent(composingEnter);
+
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.getByRole("listbox", { name: "Member" })).toBeInTheDocument();
+
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onChange).toHaveBeenCalledWith("beta");
+    expect(screen.queryByRole("listbox")).toBeNull();
+  });
 });

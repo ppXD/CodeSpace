@@ -122,6 +122,13 @@ public sealed record BoardCardPage
     public required IReadOnlyList<BoardCardDto> Items { get; init; }
     public string? NextCursor { get; init; }
     public bool HasMore => NextCursor != null;
+
+    /// <summary>
+    /// Highest <c>board_card_event.sequence</c> across all non-deleted cards on the queried board
+    /// when scoped to a specific <c>BoardId</c>. Seeds the first-visit unread watermark so historical
+    /// cards loaded on page 2+ never falsely show as unread.
+    /// </summary>
+    public long? LatestEventSequence { get; init; }
 }
 
 public sealed record CreateBoardCardResult
