@@ -6,9 +6,22 @@ import type { BoardCardEventDto } from "@/api/boards";
 import { ApiError } from "@/api/request";
 import { useBoardCardEventStream } from "@/hooks/use-board-card-stream";
 import { useBoardCardDetail } from "@/hooks/use-boards";
+import { TeamPermissions, useTeamPermissions } from "@/hooks/use-team-management";
 
 import { AgentAvatar } from "./AgentAvatar";
 import { statusLabel } from "./boardColumnsMeta";
+import { CloseCardDispatchModal, DispatchCardModal } from "./BoardDispatchModals";
+import {
+  formatBoardTimestamp,
+  formatDispatchMode,
+  hasActiveExecutionRequest,
+  hasOpenWp5Dispatch,
+  isCardDispatchExpired,
+  resolveActiveAgentName,
+  resolveHistoricalAgentName,
+  resolveQueuedTargetLabel,
+  useDispatchExpirationNow,
+} from "./boardDispatchUtils";
 import { CardMarkdown } from "./CardMarkdown";
 import { isHttpUrl, parseProgressMeta, parseStatusChange } from "./cardMarkdownUtils";
 
@@ -31,32 +44,48 @@ const CARD_MUTATION_EVENTS = new Set([
 
 const FRESH_EVENT_HIGHLIGHT_MS = 2600;
 const AUTO_SCROLL_THRESHOLD_PX = 110;
+const COPY_FEEDBACK_MS = 1800;
+
+type ActiveDispatchModal = "dispatch" | "close" | null;
 
 export function CardDetailDrawer({
   cardId,
+  teamSlug,
   onClose,
   onSeenSequence,
+  onNavigateToInstance,
+  onNavigateToInstances,
 }: {
   cardId: string;
+  teamSlug?: string;
   onClose: () => void;
   onSeenSequence?: (cardId: string, sequence: number) => void;
+  onNavigateToInstance?: (instanceId: string) => void;
+  onNavigateToInstances?: () => void;
 }) {
   const detailQuery = useBoardCardDetail(cardId);
+  const canWriteBoards = useTeamPermissions().can(TeamPermissions.BoardsWrite);
   const bodyRef = useRef<HTMLDivElement>(null);
   const timelineEndRef = useRef<HTMLDivElement>(null);
   const detailRefetchRef = useRef(detailQuery.refetch);
   const freshTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   const [streamScopeCardId, setStreamScopeCardId] = useState(cardId);
   const [liveEvents, setLiveEvents] = useState<BoardCardEventDto[]>([]);
   const [freshEventIds, setFreshEventIds] = useState<ReadonlySet<string>>(() => new Set());
   const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
+  const [activeModal, setActiveModal] = useState<ActiveDispatchModal>(null);
+  const [copyRunState, setCopyRunState] = useState<"idle" | "copied" | "failed">("idle");
 
   if (streamScopeCardId !== cardId) {
     setStreamScopeCardId(cardId);
     setLiveEvents([]);
     setFreshEventIds(new Set());
     setHasUnseenBelow(false);
+    setActiveModal(null);
+    setCopyRunState("idle");
   }
 
   useEffect(() => {
@@ -64,23 +93,32 @@ export function CardDetailDrawer({
   }, [detailQuery.refetch]);
 
   useEffect(() => {
+    mountedRef.current = true;
     const timers = freshTimersRef.current;
     return () => {
+      mountedRef.current = false;
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, [cardId]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && !activeModal) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, activeModal]);
 
   const card = detailQuery.data?.card;
   const serverTimeline = detailQuery.data?.timeline;
+  const watchedCards = useMemo(() => (card ? [card] : []), [card]);
+  const nowMs = useDispatchExpirationNow(watchedCards);
+
   const timeline = useMemo(
     () => mergeTimelineEvents(serverTimeline ?? [], liveEvents),
     [serverTimeline, liveEvents],
@@ -159,14 +197,81 @@ export function CardDetailDrawer({
   const loadNotFound = loadError instanceof ApiError && loadError.status === 404;
   const loadErrorMessage = loadError instanceof ApiError ? loadError.message : "Something went wrong. Please try again.";
 
-  const activeAgentName = card?.activeLease
-    ? (card.activeLease.agentName ?? card.activeLease.clientInstanceId)
-    : null;
+  const activeAgentName = card ? resolveActiveAgentName(card) : null;
   // Only attribute a historical agent on PendingReview / Done cards; cards back in PendingDispatch
   // (e.g. reworked or expired) should reflect their current queued target instead of a stale attempt.
   const displayAgentName = activeAgentName
-    ?? ((card?.status === "PendingReview" || card?.status === "Done") ? (card.lastAgentName ?? null) : null);
+    ?? (card && (card.status === "PendingReview" || card.status === "Done")
+      ? resolveHistoricalAgentName(card)
+      : null);
+  const queuedAgentName = card ? resolveQueuedTargetLabel(card) : null;
   const isWorking = Boolean(card?.status === "InProgress" && activeAgentName);
+
+  const dispatchExpired = Boolean(card && isCardDispatchExpired(card, nowMs));
+  const hasOpenDispatch = Boolean(card && hasOpenWp5Dispatch(card));
+  const hasActiveDispatchRequest = Boolean(card && hasActiveExecutionRequest(card));
+  const isActionableCard = Boolean(card && !card.archivedAt && card.status !== "Done");
+
+  const canDispatch = Boolean(
+    canWriteBoards
+    && isActionableCard
+    && card!.status === "PendingDispatch"
+    && !card!.activeLeaseId
+    && (!hasActiveDispatchRequest || dispatchExpired),
+  );
+  const canCloseDispatch = Boolean(
+    canWriteBoards
+    && isActionableCard
+    && hasActiveDispatchRequest,
+  );
+  const hasDispatchActions = canDispatch || canCloseDispatch;
+
+  const instanceHref = card?.targetAgentInstanceId && teamSlug
+    ? `/teams/${encodeURIComponent(teamSlug)}/agents/instances/${encodeURIComponent(card.targetAgentInstanceId)}`
+    : null;
+  const instancesHref = teamSlug
+    ? `/teams/${encodeURIComponent(teamSlug)}/agents/instances`
+    : null;
+
+  const wp5BannerState: "working" | "expired" | "pending" | "closed" = card?.status === "InProgress" && !card.activeLease
+    ? "working"
+    : dispatchExpired
+      ? "expired"
+      : hasOpenDispatch && card?.status === "PendingDispatch"
+        ? "pending"
+        : "closed";
+
+  const scheduleCopyReset = (ms: number) => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopyRunState("idle");
+    }, ms);
+  };
+
+  const handleCopyRunId = async (runId: string) => {
+    if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
+      setCopyRunState("failed");
+      scheduleCopyReset(COPY_FEEDBACK_MS * 2);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(runId);
+      if (!mountedRef.current) return;
+      setCopyRunState("copied");
+      scheduleCopyReset(COPY_FEEDBACK_MS);
+    } catch {
+      if (!mountedRef.current) return;
+      setCopyRunState("failed");
+      scheduleCopyReset(COPY_FEEDBACK_MS * 2);
+    }
+  };
+
+  const handleSpaLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, navigateFn?: () => void) => {
+    if (!navigateFn || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigateFn();
+  };
 
   return createPortal(
     <div className="acs-root">
@@ -179,6 +284,12 @@ export function CardDetailDrawer({
               {card && (
                 <span className="brd-status-pill" data-status={card.status}>
                   {statusLabel(card.status)}
+                </span>
+              )}
+              {card && dispatchExpired && (
+                <span className="brd-drawer-badge brd-drawer-badge-warn" role="status">
+                  <Ic.Clock size={11} />
+                  Dispatch expired
                 </span>
               )}
               {card && (
@@ -207,10 +318,35 @@ export function CardDetailDrawer({
           )}
 
           {card && (
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                Read-only · managed by workflows &amp; agents
+            <div className="brd-drawer-subrow">
+              <span className="brd-drawer-subtitle">
+                {hasDispatchActions
+                  ? "Status, archive & comments are managed by workflows & agents · dispatch controls available"
+                  : "Read-only · managed by workflows & agents"}
               </span>
+              {hasDispatchActions && (
+                <div className="brd-drawer-actions">
+                  {canDispatch && (
+                    <button
+                      type="button"
+                      className="btn btn-primary brd-btn-sm"
+                      onClick={() => setActiveModal("dispatch")}
+                    >
+                      <Ic.Zap size={12} />
+                      {dispatchExpired ? "Re-dispatch" : "Dispatch"}
+                    </button>
+                  )}
+                  {canCloseDispatch && (
+                    <button
+                      type="button"
+                      className="btn brd-btn-sm"
+                      onClick={() => setActiveModal("close")}
+                    >
+                      Close dispatch
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -265,10 +401,10 @@ export function CardDetailDrawer({
                         <AgentAvatar name={displayAgentName} working={isWorking} />
                         <span>{displayAgentName}</span>
                       </>
-                    ) : card.assigneeUserName ? (
+                    ) : queuedAgentName ? (
                       <>
-                        <AgentAvatar name={card.assigneeUserName} muted />
-                        <span>{card.assigneeUserName}&apos;s agent</span>
+                        <AgentAvatar name={queuedAgentName} muted />
+                        <span>{queuedAgentName}</span>
                       </>
                     ) : (
                       <span style={{ color: "var(--muted)" }}>—</span>
@@ -310,7 +446,7 @@ export function CardDetailDrawer({
                 </div>
               </div>
 
-              {/* Active Lease Banner */}
+              {/* Active Legacy Lease Banner */}
               {card.activeLease && activeAgentName && (
                 <div className="brd-lease-banner">
                   <div className="brd-lease-banner-h">
@@ -322,7 +458,159 @@ export function CardDetailDrawer({
                     </span>
                   </div>
                   <div className="brd-lease-banner-p">
-                    Host owner: {card.activeLease.ownerUserName ?? card.activeLease.ownerUserId} · Client: {card.activeLease.clientInstanceId} · Expires: {formatTime(card.activeLease.expiresAt)}
+                    Host owner: {card.activeLease.ownerUserName ?? card.activeLease.ownerUserId} · Client: {card.activeLease.clientInstanceId} · Expires: {formatBoardTimestamp(card.activeLease.expiresAt)}
+                  </div>
+                </div>
+              )}
+
+              {/* WP5 Dispatch Banner */}
+              {card.dispatchManaged && !card.activeLease && (
+                <div className="brd-dispatch-banner" data-state={wp5BannerState}>
+                  <div className="brd-dispatch-banner-h">
+                    {wp5BannerState === "working" && activeAgentName ? (
+                      <>
+                        <AgentAvatar name={activeAgentName} working size="md" />
+                        <span>Dispatched agent · {activeAgentName}</span>
+                        <span className="brd-working-pill">
+                          <span className="brd-working-dot" aria-hidden="true" />
+                          Working
+                        </span>
+                      </>
+                    ) : wp5BannerState === "expired" ? (
+                      <>
+                        <Ic.Triangle size={14} />
+                        <span>Dispatch expired</span>
+                      </>
+                    ) : wp5BannerState === "pending" ? (
+                      <>
+                        <Ic.Zap size={14} />
+                        <span>WP5 dispatch · Awaiting claim</span>
+                      </>
+                    ) : card.status === "PendingDispatch" && !hasOpenDispatch ? (
+                      <>
+                        <Ic.Zap size={14} />
+                        <span>WP5 dispatch · Closed</span>
+                      </>
+                    ) : (
+                      <>
+                        <Ic.Zap size={14} />
+                        <span>WP5 dispatch</span>
+                      </>
+                    )}
+                    {card.assignmentRevision != null && card.assignmentRevision > 0 && (
+                      <span className="brd-dispatch-rev">Rev #{card.assignmentRevision}</span>
+                    )}
+                  </div>
+
+                  {dispatchExpired && (
+                    <div className="brd-dispatch-expired-note" role="alert">
+                      Dispatch deadline expired without claim. Re-dispatch with a new window or close this dispatch.
+                    </div>
+                  )}
+
+                  <div className="brd-dispatch-facts">
+                    {card.dispatchMode && (
+                      <div className="brd-dispatch-fact">
+                        <span className="brd-dispatch-fact-k">Mode</span>
+                        <span className="brd-dispatch-fact-v">{formatDispatchMode(card.dispatchMode)}</span>
+                      </div>
+                    )}
+
+                    <div className="brd-dispatch-fact">
+                      <span className="brd-dispatch-fact-k">Target</span>
+                      <span className="brd-dispatch-fact-v">
+                        {card.dispatchMode === "Instance" ? (
+                          instanceHref ? (
+                            <a
+                              href={instanceHref}
+                              className="brd-dispatch-link"
+                              onClick={(e) =>
+                                handleSpaLinkClick(
+                                  e,
+                                  onNavigateToInstance && card.targetAgentInstanceId
+                                    ? () => onNavigateToInstance(card.targetAgentInstanceId!)
+                                    : undefined,
+                                )
+                              }
+                            >
+                              {card.targetAgentInstanceName ?? card.targetAgentInstanceId}
+                              <Ic.ArrowOut size={11} />
+                            </a>
+                          ) : (
+                            card.targetAgentInstanceName ?? card.targetAgentInstanceId ?? "Agent instance"
+                          )
+                        ) : card.dispatchMode === "Builtin" ? (
+                          "Builtin agent"
+                        ) : card.assigneeUserName ? (
+                          card.assigneeUserName
+                        ) : card.assigneeUserId ? (
+                          card.assigneeUserId
+                        ) : (
+                          "—"
+                        )}
+                      </span>
+                    </div>
+
+                    {card.dispatchDeadlineAt && hasOpenDispatch && (
+                      <div className="brd-dispatch-fact">
+                        <span className="brd-dispatch-fact-k">Deadline</span>
+                        <span className="brd-dispatch-fact-v" data-expired={dispatchExpired || undefined}>
+                          {formatBoardTimestamp(card.dispatchDeadlineAt)}
+                          {dispatchExpired ? " · Expired" : ""}
+                        </span>
+                      </div>
+                    )}
+
+                    {card.currentAgentRunId && (
+                      <div className="brd-dispatch-fact brd-dispatch-fact-full">
+                        <span className="brd-dispatch-fact-k">Agent run</span>
+                        <span className="brd-dispatch-fact-v brd-dispatch-run-row">
+                          <code className="brd-run-id-code" title={card.currentAgentRunId}>
+                            {card.currentAgentRunId}
+                          </code>
+                          <button
+                            type="button"
+                            className="brd-run-copy-btn"
+                            aria-label="Copy agent run ID"
+                            onClick={() => void handleCopyRunId(card.currentAgentRunId!)}
+                          >
+                            {copyRunState === "copied" ? <Ic.Check size={11} /> : <Ic.Copy size={11} />}
+                            <span>{copyRunState === "copied" ? "Copied" : "Copy"}</span>
+                          </button>
+                          {copyRunState === "failed" && (
+                            <span className="brd-run-copy-err" role="status">
+                              Clipboard unavailable — copy manually.
+                            </span>
+                          )}
+                          {instanceHref ? (
+                            <a
+                              href={instanceHref}
+                              className="brd-dispatch-link"
+                              onClick={(e) =>
+                                handleSpaLinkClick(
+                                  e,
+                                  onNavigateToInstance && card.targetAgentInstanceId
+                                    ? () => onNavigateToInstance(card.targetAgentInstanceId!)
+                                    : undefined,
+                                )
+                              }
+                            >
+                              View instance runs
+                              <Ic.ArrowOut size={11} />
+                            </a>
+                          ) : instancesHref && card.dispatchMode === "Member" ? (
+                            <a
+                              href={instancesHref}
+                              className="brd-dispatch-link"
+                              onClick={(e) => handleSpaLinkClick(e, onNavigateToInstances)}
+                            >
+                              View agent instances
+                              <Ic.ArrowOut size={11} />
+                            </a>
+                          ) : null}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}
@@ -377,7 +665,7 @@ export function CardDetailDrawer({
                                 <span className="brd-tl-meta-pill" data-tone="pct">{progressMeta.percent}%</span>
                               )}
                             </span>
-                            <span>{formatTime(ev.createdDate)}</span>
+                            <span>{formatBoardTimestamp(ev.createdDate)}</span>
                           </div>
                           {ev.bodyMd?.trim() && <div className="brd-tl-body"><CardMarkdown>{ev.bodyMd}</CardMarkdown></div>}
                         </div>
@@ -401,6 +689,27 @@ export function CardDetailDrawer({
           </button>
         )}
       </aside>
+
+      {card && activeModal === "dispatch" && (
+        <DispatchCardModal
+          card={card}
+          isRedispatch={dispatchExpired}
+          onClose={() => setActiveModal(null)}
+          onDispatched={() => {
+            void detailRefetchRef.current?.();
+          }}
+        />
+      )}
+
+      {card && activeModal === "close" && (
+        <CloseCardDispatchModal
+          card={card}
+          onClose={() => setActiveModal(null)}
+          onClosed={() => {
+            void detailRefetchRef.current?.();
+          }}
+        />
+      )}
     </div>,
     document.body,
   );
@@ -448,10 +757,4 @@ function formatEventType(type: string): string {
     case "Restored": return "restored the card";
     default: return type;
   }
-}
-
-function formatTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
