@@ -24,8 +24,22 @@ export function IntentLine({ configSchema, inputSchema, config, inputs }: Intent
   return <IntentLineResolved configSchema={configSchema} inputSchema={inputSchema} config={config} inputs={inputs} />;
 }
 
+function schemaHasSelector(schema: unknown, selector: string): boolean {
+  if (!schema || typeof schema !== "object") return false;
+  const props = (schema as { properties?: unknown }).properties;
+  if (!props || typeof props !== "object") return false;
+  for (const prop of Object.values(props as Record<string, unknown>)) {
+    if (prop && typeof prop === "object" && (prop as { "x-selector"?: unknown })["x-selector"] === selector) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function IntentLineResolved({ configSchema, inputSchema, config, inputs }: IntentLineProps) {
-  const resolver = useIntentEntityResolver();
+  const enableBoardGroups = schemaHasSelector(configSchema, "boardGroup") || schemaHasSelector(inputSchema, "boardGroup");
+  const enableBoards = schemaHasSelector(configSchema, "board") || schemaHasSelector(inputSchema, "board");
+  const resolver = useIntentEntityResolver({ enableBoardGroups, enableBoards });
   const segments = composeIntent(configSchema, inputSchema, config, inputs, resolver);
   if (!segments || segments.length === 0) return null;
 

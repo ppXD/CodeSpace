@@ -34,6 +34,7 @@ public sealed class PrMergedMatcher : IRunSourceMatcher
             number = merged.Number,
             mergedByName = merged.MergedByName,
             mergeCommitSha = merged.MergeCommitSha,
+            webUrl = merged.WebUrl,
             labels = merged.Labels
         };
 

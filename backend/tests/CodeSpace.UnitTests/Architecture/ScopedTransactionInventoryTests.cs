@@ -41,6 +41,8 @@ public class ScopedTransactionInventoryTests
     private static readonly string[] JoinsItsCaller =
     [
         "Agents/AgentRunSpoolReaper.cs",
+        "Boards/BoardDispatchService.cs",
+        "Boards/BoardService.cs",
         "Workflows/Budget/BudgetLedger.cs",
         "Workflows/Engine/RunGenerationFence.cs",
         "Workflows/ExternalTriggers/ExternalTriggerIngress.cs",

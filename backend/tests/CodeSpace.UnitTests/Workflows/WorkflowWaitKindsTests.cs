@@ -23,6 +23,7 @@ public class WorkflowWaitKindsTests
     [InlineData(WorkflowWaitKinds.AgentRun, "AgentRun")]
     [InlineData(WorkflowWaitKinds.SupervisorDecision, "SupervisorDecision")]
     [InlineData(WorkflowWaitKinds.Decision, "Decision")]
+    [InlineData(WorkflowWaitKinds.BoardCard, "BoardCard")]
     public void Wait_kind_literals_are_pinned(string actual, string expected)
     {
         actual.ShouldBe(expected);
@@ -37,6 +38,7 @@ public class WorkflowWaitKindsTests
     [InlineData(WorkflowWaitKinds.AgentRun)]
     [InlineData(WorkflowWaitKinds.SupervisorDecision)]
     [InlineData(WorkflowWaitKinds.Decision)]
+    [InlineData(WorkflowWaitKinds.BoardCard)]
     public void ValidateWaitKind_admits_every_known_kind(string kind)
     {
         WorkflowEngine.ValidateWaitKind("node-1", kind).ShouldBe(kind);
@@ -68,6 +70,7 @@ public class WorkflowWaitKindsTests
     [InlineData(WorkflowWaitKinds.AgentRun, false)]
     [InlineData(WorkflowWaitKinds.SupervisorDecision, false)]
     [InlineData(WorkflowWaitKinds.SupervisorAgentWaits, false)]
+    [InlineData(WorkflowWaitKinds.BoardCard, false)]
     public void IsOperatorReissuable_allows_only_the_signal_driven_stranding_kinds(string waitKind, bool expected) =>
         WorkflowWaitKinds.IsOperatorReissuable(waitKind).ShouldBe(expected);
 
@@ -91,6 +94,7 @@ public class WorkflowWaitKindsTests
     [InlineData(WorkflowWaitKinds.SupervisorDecision, false)]
     [InlineData(WorkflowWaitKinds.SupervisorAgentWaits, false)]
     [InlineData(WorkflowWaitKinds.SupervisorInfraPark, false)]
+    [InlineData(WorkflowWaitKinds.BoardCard, false)]
     public void HasBearerToken_is_true_only_for_the_anonymously_resumed_kind(string waitKind, bool expected) =>
         WorkflowWaitKinds.HasBearerToken(waitKind).ShouldBe(expected);
 
@@ -111,6 +115,7 @@ public class WorkflowWaitKindsTests
     [InlineData(WorkflowWaitKinds.SupervisorDecision, "0123456789abcdef0123456789abcdef")]
     [InlineData(WorkflowWaitKinds.SupervisorAgentWaits, "0123456789abcdef0123456789abcdef")]
     [InlineData(WorkflowWaitKinds.SupervisorInfraPark, "0123456789abcdef0123456789abcdef")]
+    [InlineData(WorkflowWaitKinds.BoardCard, "0123456789abcdef0123456789abcdef")]
     public void ProjectedToken_withholds_only_a_bearer_token(string waitKind, string expected) =>
         WorkflowWaitKinds.ProjectedToken(waitKind, "0123456789abcdef0123456789abcdef").ShouldBe(expected);
 

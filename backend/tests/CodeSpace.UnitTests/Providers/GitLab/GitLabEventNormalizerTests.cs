@@ -253,7 +253,7 @@ public class GitLabEventNormalizerTests
               "object_kind": "merge_request",
               "user": { "id": 2, "username": "merger" },
               "object_attributes": {
-                "id": 99, "iid": 5, "title": "x", "url": "x",
+                "id": 99, "iid": 5, "title": "x", "url": "https://gitlab.com/acme/repo/-/merge_requests/5",
                 "source_branch": "f", "target_branch": "main",
                 "action": "merge",
                 "merge_commit_sha": "merge-sha"
@@ -267,6 +267,7 @@ public class GitLabEventNormalizerTests
         result.MergedByExternalId.ShouldBe("2");
         result.MergedByName.ShouldBe("merger");
         result.MergeCommitSha.ShouldBe("merge-sha");
+        result.WebUrl.ShouldBe("https://gitlab.com/acme/repo/-/merge_requests/5");
         // Merged events carry the MR's label snapshot (top-level labels[].title) so the merged
         // trigger reuses the shared repository + AND-label filter.
         result.Labels.ShouldBe(new[] { "release", "approved" });

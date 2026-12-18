@@ -53,6 +53,7 @@ public class RequestAuthorizationInventoryTests
     {
         ["CleanupExpiredOAuthStatesCommand"] = "sweep",
         ["ExpireStaleDecisionsCommand"] = "sweep",
+        ["ReapExpiredBoardLeasesCommand"] = "sweep",
         ["ExpireStaleSupervisorDecisionsCommand"] = "sweep",
         ["ExpireStaleToolApprovalsCommand"] = "sweep",
         ["ExpireStaleToolCallsCommand"] = "sweep",

@@ -139,6 +139,7 @@ public sealed partial class StuckRunReconcilerService : IStuckRunReconcilerServi
         var recoveredInfraParkWaits = await RecoverStrandedSupervisorInfraParkWaitsAsync(cancellationToken).ConfigureAwait(false);
 
         var recoveredSubworkflowParents = await RecoverStrandedSubworkflowParentsAsync(cancellationToken).ConfigureAwait(false);
+        var recoveredBoardCardWaits = await RecoverStrandedBoardCardWaitsAsync(cancellationToken).ConfigureAwait(false);
 
         // LAST: every cancel is a full teardown (agent kill wave) — slow — and the wake sweeps above already skip, and the dispatcher
         // already refuses, a child whose parent has finished, so the cheap sweeps never wait on this one.
@@ -156,13 +157,14 @@ public sealed partial class StuckRunReconcilerService : IStuckRunReconcilerServi
             RecoveredStrandedTimerWait = recoveredTimerWaits,
             RecoveredStrandedSupervisorInfraParkWait = recoveredInfraParkWaits,
             RecoveredStrandedSubworkflowParent = recoveredSubworkflowParents,
+            RecoveredStrandedBoardCardWait = recoveredBoardCardWaits,
             CancelledUnwaitedChildRun = cancelledUnwaitedChildren,
         };
 
         if (summary.Total > 0)
             _logger.LogInformation(
-                "StuckRunReconciler: redispatched={Redispatched}, reverted={Reverted}, abandoned={Abandoned}, unstranded={Unstranded}, supervisorAdvances={SupervisorAdvances}, supervisorRunsRecovered={SupervisorRunsRecovered}, rerunLeasesReleased={RerunLeasesReleased}, timerWaitsRecovered={TimerWaitsRecovered}, infraParkWaitsRecovered={InfraParkWaitsRecovered}, subworkflowParentsRecovered={SubworkflowParentsRecovered}, unwaitedChildrenCancelled={UnwaitedChildrenCancelled}",
-                summary.RedispatchedFromPending, summary.RevertedFromEnqueued, summary.MarkedAbandonedFromRunning, summary.RedispatchedFromStrandedSuspended, summary.RecoveredSupervisorAdvance, summary.RecoveredAbandonedSupervisorRun, summary.ReleasedRerunLeases, summary.RecoveredStrandedTimerWait, summary.RecoveredStrandedSupervisorInfraParkWait, summary.RecoveredStrandedSubworkflowParent, summary.CancelledUnwaitedChildRun);
+                "StuckRunReconciler: redispatched={Redispatched}, reverted={Reverted}, abandoned={Abandoned}, unstranded={Unstranded}, supervisorAdvances={SupervisorAdvances}, supervisorRunsRecovered={SupervisorRunsRecovered}, rerunLeasesReleased={RerunLeasesReleased}, timerWaitsRecovered={TimerWaitsRecovered}, infraParkWaitsRecovered={InfraParkWaitsRecovered}, subworkflowParentsRecovered={SubworkflowParentsRecovered}, boardCardWaitsRecovered={BoardCardWaitsRecovered}, unwaitedChildrenCancelled={UnwaitedChildrenCancelled}",
+                summary.RedispatchedFromPending, summary.RevertedFromEnqueued, summary.MarkedAbandonedFromRunning, summary.RedispatchedFromStrandedSuspended, summary.RecoveredSupervisorAdvance, summary.RecoveredAbandonedSupervisorRun, summary.ReleasedRerunLeases, summary.RecoveredStrandedTimerWait, summary.RecoveredStrandedSupervisorInfraParkWait, summary.RecoveredStrandedSubworkflowParent, summary.RecoveredStrandedBoardCardWait, summary.CancelledUnwaitedChildRun);
 
         return summary;
     }

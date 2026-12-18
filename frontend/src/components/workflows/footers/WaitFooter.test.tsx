@@ -123,6 +123,16 @@ describe("WaitFooter — Suspended", () => {
     expect(container.querySelector(".wf-rf-status-spin")).toBeNull();
     expect(screen.getByText("Awaiting decision")).toBeTruthy();                    // decision kind label from typeKey
   });
+
+  it("renders board.wait_card with its calm boardCard label and optional deadline countdown", () => {
+    live.value = signals({ kind: "BoardCard", sinceMs: SINCE, deadlineAtMs: DEADLINE, payload: {} });
+
+    const { container } = renderFooter({ status: "Suspended", data: nodeData({ typeKey: "board.wait_card" }) });
+
+    expect(container.querySelector('[data-kind="boardCard"]')).not.toBeNull();
+    expect(screen.getByText("Awaiting board card")).toBeTruthy();
+    expect(screen.getByText("0:30")).toBeTruthy();
+  });
 });
 
 describe("WaitFooter — resolved", () => {

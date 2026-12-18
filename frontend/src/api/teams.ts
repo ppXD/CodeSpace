@@ -13,6 +13,8 @@ export interface TeamMemberSummary {
   role: TeamRole | null;
   /** Null for an owner seeded without a membership row. */
   joinedAt: string | null;
+  /** Effective team permissions (accounting for global Admin elevation); null for bots. */
+  effectivePermissions?: string[] | null;
 }
 
 /** A pending invitation as the members screen lists it. Never carries a token. */

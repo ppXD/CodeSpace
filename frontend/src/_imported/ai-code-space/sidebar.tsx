@@ -38,6 +38,7 @@ export function Sidebar() {
   const isLibraryActive = /^\/teams\/[^/]+\/library/.test(pathname);
   const isWorkflowsActive = /^\/teams\/[^/]+\/workflows/.test(pathname);
   const isRunsActive = /^\/teams\/[^/]+\/runs/.test(pathname);
+  const isBoardsActive = /^\/teams\/[^/]+\/boards/.test(pathname);
   const isMembersActive = /^\/teams\/[^/]+\/members/.test(pathname);
   const isSettingsActive = /^\/teams\/[^/]+\/settings/.test(pathname);
 
@@ -370,6 +371,19 @@ export function Sidebar() {
         >
           <span className="sb-nav-ic"><Ic.Play size={15} /></span>
           <span className="sb-nav-lbl">Runs</span>
+        </div>
+        <div
+          className="sb-nav-item"
+          data-active={isBoardsActive}
+          onClick={() => {
+            if (active) {
+              navigate({ to: "/teams/$teamSlug/boards", params: { teamSlug: teamToUrlSlug(active) } });
+            }
+          }}
+          title="AI Board"
+        >
+          <span className="sb-nav-ic"><Ic.Board size={15} /></span>
+          <span className="sb-nav-lbl">AI Board</span>
         </div>
         <div
           className="sb-nav-item"

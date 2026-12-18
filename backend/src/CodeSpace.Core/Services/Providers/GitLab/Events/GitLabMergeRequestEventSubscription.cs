@@ -178,6 +178,7 @@ public sealed class GitLabMergeRequestEventSubscription : IProviderEventSubscrip
             MergedByExternalId = user.GetProperty("id").GetRawText(),
             MergedByName = user.GetProperty("username").GetString()!,
             MergeCommitSha = attrs.TryGetProperty("merge_commit_sha", out var sha) && sha.ValueKind != JsonValueKind.Null ? sha.GetString() : null,
+            WebUrl = attrs.TryGetProperty("url", out var url) && url.ValueKind == JsonValueKind.String ? url.GetString() : null,
             Labels = ExtractLabels(root)
         };
     }

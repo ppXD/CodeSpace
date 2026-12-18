@@ -754,8 +754,9 @@ public sealed class UnwaitedChildRunFlowTests : IDisposable
         public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
         {
             var sql = command.CommandText;
+            var notExists = sql.IndexOf("NOT EXISTS", StringComparison.OrdinalIgnoreCase);
 
-            if (!sql.Contains("NOT EXISTS", StringComparison.OrdinalIgnoreCase) || !sql.Contains("token", StringComparison.OrdinalIgnoreCase)) return ValueTask.FromResult(result);
+            if (notExists < 0 || sql.IndexOf("token", notExists, StringComparison.OrdinalIgnoreCase) < 0) return ValueTask.FromResult(result);
 
             Fired = true;
             throw new InvalidOperationException("the unwaited-child find failed");
