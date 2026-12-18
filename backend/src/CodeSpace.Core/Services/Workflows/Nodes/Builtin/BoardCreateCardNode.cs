@@ -125,7 +125,7 @@ public sealed class BoardCreateCardNode : INodeRuntime
             return NodeResult.Fail(sourceIdError!);
         if (!BoardNodeHelpers.TryReadOptionalHttpUrl(context, "sourceUrl", out var sourceUrl, out var sourceUrlError, failOnBoundEmpty: true))
             return NodeResult.Fail(sourceUrlError!);
-        if (!BoardNodeHelpers.TryReadOptionalDispatchInput(context, assigneeUserId, out var dispatchInput, out var dispatchError))
+        if (!BoardDispatchInputReader.TryRead(context, assigneeUserId, out var dispatchInput, out var dispatchError))
             return NodeResult.Fail(dispatchError!);
 
         try

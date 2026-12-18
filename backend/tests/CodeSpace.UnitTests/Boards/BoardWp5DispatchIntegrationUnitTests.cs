@@ -19,7 +19,7 @@ using Shouldly;
 namespace CodeSpace.UnitTests.Boards;
 
 [Trait("Category", "Unit")]
-public sealed class BoardWp5DispatchIntegrationUnitTests
+public sealed partial class BoardWp5DispatchIntegrationUnitTests
 {
     private static CodeSpaceDbContext CreateDb()
     {
@@ -31,6 +31,14 @@ public sealed class BoardWp5DispatchIntegrationUnitTests
 
     private static async Task SeedMemberAsync(CodeSpaceDbContext db, Guid teamId, Guid userId)
     {
+        db.User.Add(new User
+        {
+            Id = userId,
+            Name = $"user-{userId:N}"[..16],
+            Email = $"{userId:N}@test.local",
+            PasswordHash = "hash",
+            IsBot = false,
+        });
         db.TeamMembership.Add(new TeamMembership
         {
             Id = Guid.NewGuid(),
