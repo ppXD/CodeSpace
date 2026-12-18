@@ -98,6 +98,25 @@ public class TriggerMatcherTests
     }
 
     [Fact]
+    public void PrMerged_payload_includes_webUrl()
+    {
+        var ev = new PullRequestMergedEvent
+        {
+            RepositoryId = RepoA,
+            ProviderEventId = "1",
+            OccurredAt = DateTimeOffset.UtcNow,
+            ExternalPullRequestId = "1",
+            Number = 99,
+            MergedByExternalId = "u",
+            MergedByName = "bob",
+            WebUrl = "https://github.com/acme/repo/pull/99",
+        };
+
+        new PrMergedMatcher().BuildPayload(ev).GetProperty("webUrl").GetString()
+            .ShouldBe("https://github.com/acme/repo/pull/99");
+    }
+
+    [Fact]
     public void PrMerged_payload_labels_default_to_empty_array()
     {
         var labelsEl = new PrMergedMatcher().BuildPayload(MergedEvent(RepoA)).GetProperty("labels");

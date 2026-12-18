@@ -1,7 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import { UserMultiSelector } from "./UserSelector";
+import { UserMultiSelector, UserSelector } from "./UserSelector";
 
 // A 20-member roster so the cap (MAX_VISIBLE = 8) and the filter are exercised on a realistically large team.
 const MANY = Array.from({ length: 20 }, (_, i) => ({ userId: `u${i}`, name: `User ${i}`, email: `u${i}@x`, avatarUrl: null, isBot: false, role: "Member" as const, joinedAt: null }));
@@ -87,5 +87,36 @@ describe("UserMultiSelector — searchable user combobox (scales past a flat chi
   it("switches the hint to a count once members are selected", () => {
     setup(["u0", "u1", "u2"]);
     expect(screen.getByText(/3 selected/)).toBeInTheDocument();
+  });
+});
+
+describe("UserSelector — single searchable user combobox", () => {
+  it("lists members with email meta, filters by name or email, and emits the chosen user UUID", () => {
+    const onChange = vi.fn();
+    render(<UserSelector value="" onChange={onChange} />);
+
+    const input = screen.getByRole("textbox", { name: "Pick a user…" });
+    fireEvent.focus(input);
+    expect(screen.getAllByRole("option")).toHaveLength(8);
+
+    fireEvent.change(input, { target: { value: "u14@x" } });
+    const matches = screen.getAllByRole("option");
+    expect(matches).toHaveLength(1);
+    expect(matches[0]).toHaveTextContent("User 14");
+
+    fireEvent.mouseDown(matches[0]);
+    expect(onChange).toHaveBeenCalledWith("u14");
+  });
+
+  it("renders selected member as removable chip, emits empty string on remove, and flags unknown userId", () => {
+    const onChange = vi.fn();
+    const { rerender } = render(<UserSelector value="u2" onChange={onChange} />);
+
+    expect(screen.getByText("User 2")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove User 2" }));
+    expect(onChange).toHaveBeenCalledWith("");
+
+    rerender(<UserSelector value="missing-user" onChange={onChange} />);
+    expect(screen.getByText("Unknown member")).toBeInTheDocument();
   });
 });

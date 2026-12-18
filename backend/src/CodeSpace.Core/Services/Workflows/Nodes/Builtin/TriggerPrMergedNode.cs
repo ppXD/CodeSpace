@@ -33,6 +33,7 @@ public sealed class TriggerPrMergedNode : INodeRuntime
                 "number": { "type": "integer" },
                 "mergedByName": { "type": "string" },
                 "mergeCommitSha": { "type": ["string","null"] },
+                "webUrl": { "type": ["string","null"] },
                 "labels": { "type": "array", "items": { "type": "string" } }
               }
             }

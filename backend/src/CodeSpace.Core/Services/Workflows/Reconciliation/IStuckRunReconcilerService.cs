@@ -97,5 +97,8 @@ public sealed record StuckRunReconcileSummary
     /// <summary>Sub-workflow children cancelled because no live run holds a Pending Subworkflow wait naming them — a parent that ended without reaching them, or moved on without them. 0 when every live child is waited for.</summary>
     public int CancelledUnwaitedChildRun { get; init; }
 
-    public int Total => RedispatchedFromPending + RevertedFromEnqueued + MarkedAbandonedFromRunning + RedispatchedFromStrandedSuspended + RecoveredSupervisorAdvance + RecoveredAbandonedSupervisorRun + ReleasedRerunLeases + RecoveredStrandedTimerWait + RecoveredStrandedSupervisorInfraParkWait + RecoveredStrandedSubworkflowParent + CancelledUnwaitedChildRun;
+    /// <summary>Stranded <c>board.wait_card</c> waits resolved because their card already met the wait condition but the post-commit wake was lost (or the card moved in the park window). 0 when no board-card wait is overdue.</summary>
+    public int RecoveredStrandedBoardCardWait { get; init; }
+
+    public int Total => RedispatchedFromPending + RevertedFromEnqueued + MarkedAbandonedFromRunning + RedispatchedFromStrandedSuspended + RecoveredSupervisorAdvance + RecoveredAbandonedSupervisorRun + ReleasedRerunLeases + RecoveredStrandedTimerWait + RecoveredStrandedSupervisorInfraParkWait + RecoveredStrandedSubworkflowParent + RecoveredStrandedBoardCardWait + CancelledUnwaitedChildRun;
 }

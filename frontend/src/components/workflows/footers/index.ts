@@ -37,7 +37,7 @@ const FOOTER_BY_TYPE: Record<string, NodeFooterKind> = {
   "git.integrate": "pipeline",
   "chat.post_message": "wait", "flow.sleep": "wait", "flow.decision": "wait",
   "flow.wait_action": "wait", "flow.wait_approval": "wait", "flow.wait_callback": "wait",
-  "plan.confirm": "wait", "flow.subworkflow": "wait",
+  "plan.confirm": "wait", "flow.subworkflow": "wait", "board.wait_card": "wait",
   "logic.if": "verdict", "logic.merge": "verdict", "flow.iterate": "verdict",
   "flow.try": "verdict", "builtin.terminal": "verdict",
   "http.request": "externalCall",
@@ -51,7 +51,7 @@ const FOOTER_BY_TYPE: Record<string, NodeFooterKind> = {
 /** Per-category fallback for a typeKey the registry doesn't name — a whole manifest category shares a footer language. */
 const FOOTER_BY_CATEGORY: Record<string, NodeFooterKind> = {
   Agent: "agentFeed", AI: "tokenStream", Planning: "tokenStream",
-  Git: "externalCall", Tools: "externalCall", Chat: "wait", Logic: "receipt", Triggers: "receipt",
+  Git: "externalCall", Tools: "externalCall", Chat: "wait", Board: "receipt", Logic: "receipt", Triggers: "receipt",
 };
 
 /** Last-resort fallback by NodeKind — covers a plugin node with an unknown type AND category. */

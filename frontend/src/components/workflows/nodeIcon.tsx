@@ -70,6 +70,14 @@ const ICON_BY_TYPE: Record<string, typeof Ic.Box> = {
   "plan.author": Ic.Milestone,
   "plan.confirm": Ic.Check,
   "chat.post_message": Ic.Chat,
+  "board.create_card": Ic.Plus,
+  "board.update_card": Ic.Edit,
+  "board.list_cards": Ic.Filter,
+  "board.comment_card": Ic.Chat,
+  "board.assign_card": Ic.Users,
+  "board.set_status": Ic.Check,
+  "board.archive_card": Ic.Archive,
+  "board.wait_card": Ic.Clock,
   "builtin.terminal": Ic.CircleStop,
 };
 
@@ -82,6 +90,7 @@ const ICON_BY_CATEGORY: Record<string, typeof Ic.Box> = {
   Git: Ic.Branch,
   Logic: Ic.Workflow,
   Chat: Ic.Chat,
+  Board: Ic.Board,
   Tools: Ic.Wrench,
 };
 
@@ -103,12 +112,14 @@ export function nodeIconFor(m: NodeVisual, size = 12) {
   return <Icon size={size} />;
 }
 
+export type NodeTone = "start" | "ai" | "flow" | "git" | "board" | "human" | "tool" | "end";
+
 /**
  * A node's colour "tone" — a small, stable set derived from its category/kind. Set as `data-tone` on a node
  * card / palette row so CSS can tint the left rail + icon chip, letting nodes read by colour at a glance.
  * Generic: an unknown category falls to the neutral "tool" tone, so a plugin node still paints sanely.
  */
-export function nodeToneFor(m: NodeVisual): string {
+export function nodeToneFor(m: NodeVisual): NodeTone {
   if (m.kind === "Terminal") return "end";
   if (m.kind === "Trigger" || m.category === "Triggers") return "start";
   switch (m.category) {
@@ -122,6 +133,8 @@ export function nodeToneFor(m: NodeVisual): string {
       return "flow";
     case "Chat":
       return "human";
+    case "Board":
+      return "board";
     default:
       return "tool";
   }

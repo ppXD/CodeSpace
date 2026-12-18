@@ -3,6 +3,7 @@ using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Auth;
 using CodeSpace.Messages.Authorization;
+using CodeSpace.Messages.Constants;
 using CodeSpace.Core.Services.Identity;
 using CodeSpace.Messages.Commands.Auth;
 using CodeSpace.Messages.Dtos.Users;
@@ -120,18 +121,40 @@ public sealed class UserService : IUserService, IScopedDependency
         var users = await _db.User.AsNoTracking()
             .Where(u => userIds.Contains(u.Id) && u.DeletedDate == null)
             .OrderBy(u => u.Name)
-            .Select(u => new { u.Id, u.Name, u.Email, u.AvatarUrl, u.IsBot })
+            .Select(u => new { u.Id, u.Name, u.Email, u.AvatarUrl, u.IsBot, u.DeactivatedAt })
             .ToListAsync(cancellationToken).ConfigureAwait(false);
 
-        return users.Select(u => new TeamMemberSummary
+        var humanIds = users.Where(u => !u.IsBot && u.DeactivatedAt == null).Select(u => u.Id).ToList();
+        var globalAdminIds = humanIds.Count == 0
+            ? new HashSet<Guid>()
+            : await (
+                    from ru in _db.RoleUser.AsNoTracking()
+                    join r in _db.Role.AsNoTracking() on ru.RoleId equals r.Id
+                    where humanIds.Contains(ru.UserId) && r.Name == Roles.Admin && r.Status
+                    select ru.UserId)
+                .ToHashSetAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+        return users.Select(u =>
         {
-            UserId = u.Id,
-            Name = u.Name,
-            Email = u.Email,
-            AvatarUrl = u.AvatarUrl,
-            IsBot = u.IsBot,
-            Role = u.IsBot ? null : memberships[u.Id].Role,
-            JoinedAt = memberships[u.Id].CreatedDate,
+            var membership = memberships[u.Id];
+            var effectivePermissions = u.IsBot
+                ? null
+                : u.DeactivatedAt != null
+                    ? Array.Empty<string>()
+                    : TeamPermissionMatrix.GrantedTo(globalAdminIds.Contains(u.Id) ? TeamRole.Owner : membership.Role);
+
+            return new TeamMemberSummary
+            {
+                UserId = u.Id,
+                Name = u.Name,
+                Email = u.Email,
+                AvatarUrl = u.AvatarUrl,
+                IsBot = u.IsBot,
+                Role = u.IsBot ? null : membership.Role,
+                JoinedAt = membership.CreatedDate,
+                EffectivePermissions = effectivePermissions,
+            };
         }).ToList();
     }
 

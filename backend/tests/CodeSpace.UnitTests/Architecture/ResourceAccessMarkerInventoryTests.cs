@@ -49,6 +49,7 @@ public class ResourceAccessMarkerInventoryTests
         ["PreviewTaskRouteCommand.RepositoryId"] = "optional; TaskRoutePreviewService runs the same LaunchRepositoryScopeGuard before any routing.",
         ["PlanWorkflowFromTaskCommand.RepositoryId"] = "optional; RepoGroundingProvider loads the repository by (id, header team) and a foreign id grounds nothing (PlannerGroundingFlowTests).",
         ["GetSessionRoomFileQuery.RepositoryId"] = "optional disambiguator; RoomFilePreviewService first requires the run to be the header team's and only matches manifests of that run.",
+        ["CreateBoardCardCommand.RepositoryId"] = "optional; BoardService.ValidateOptionalRefsAsync checks r.Id == repositoryId && r.TeamId == teamId && r.DeletedDate == null before creating a card.",
 
         // Storage credentials share the property name but are a different table the marker does not read.
         ["AppendStorageCredentialRevisionCommand.CredentialId"] = "a storage credential; StorageCredentialService loads it by (header team, id).",

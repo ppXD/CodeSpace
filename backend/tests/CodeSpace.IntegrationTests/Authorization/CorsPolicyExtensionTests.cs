@@ -27,10 +27,13 @@ public class CorsPolicyExtensionTests
         using var provider = services.BuildServiceProvider();
         var policy = provider.GetRequiredService<IOptions<CorsOptions>>().Value.GetPolicy(CorsPolicyExtension.PolicyName)!;
 
+        policy.Origins.ShouldBe(["https://app.example.com"]);
+        policy.SupportsCredentials.ShouldBeTrue();
         policy.ExposedHeaders.ShouldContain(HeaderCurrentTeam.HeaderName);
         foreach (var header in AgentRunLogHttpHeaders.RangeResponseHeaders) policy.ExposedHeaders.ShouldContain(header);
         foreach (var header in AgentRunEventDataHttpHeaders.RangeResponseHeaders) policy.ExposedHeaders.ShouldContain(header);
         foreach (var header in RunRecordPayloadHttpHeaders.RangeResponseHeaders) policy.ExposedHeaders.ShouldContain(header);
+        foreach (var header in BoardCardsHttpHeaders.PaginationResponseHeaders) policy.ExposedHeaders.ShouldContain(header);
     }
 
     private sealed class FakeHostEnvironment : IHostEnvironment

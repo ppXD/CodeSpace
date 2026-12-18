@@ -6,6 +6,7 @@ import { coerceNumberInput } from "@/lib/inputFieldSchema";
 import type { ScopeSuggestion } from "./scope-introspection";
 import { AgentMultiSelector, AgentSelector } from "./selectors/AgentSelector";
 import { ConversationSelector } from "./selectors/ConversationSelector";
+import { BoardGroupSelector, GroupBoardSelector } from "./selectors/GroupBoardSelector";
 import { CredentialedModelMultiSelector, CredentialedModelSelector } from "./selectors/CredentialedModelSelector";
 import { HarnessSelector } from "./selectors/HarnessSelector";
 import { ModelCredentialSelector } from "./selectors/ModelCredentialSelector";
@@ -713,6 +714,20 @@ function renderCustomSelector(key: string, schema: Schema, value: unknown, onCha
     case "repository":
       return (
         <ProjectRepositorySelector
+          value={typeof value === "string" ? value : ""}
+          onChange={(next) => onChange(next === "" ? undefined : next)}
+        />
+      );
+    case "board":
+      return (
+        <GroupBoardSelector
+          value={typeof value === "string" ? value : ""}
+          onChange={(next) => onChange(next === "" ? undefined : next)}
+        />
+      );
+    case "boardGroup":
+      return (
+        <BoardGroupSelector
           value={typeof value === "string" ? value : ""}
           onChange={(next) => onChange(next === "" ? undefined : next)}
         />

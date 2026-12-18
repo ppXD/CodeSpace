@@ -43,6 +43,8 @@ public class ScopedTransactionInventoryTests
         "Agents/AgentRunSpoolReaper.cs",
         "Agents/Dispatch/BoardDispatchLifecycleService.cs",
         "Agents/Dispatch/BoardEvents/BoardExecutionEventSink.cs",
+        "Boards/BoardDispatchService.cs",
+        "Boards/BoardService.cs",
         "Workflows/Budget/BudgetLedger.cs",
         "Workflows/Engine/RunGenerationFence.cs",
         "Workflows/ExternalTriggers/ExternalTriggerIngress.cs",

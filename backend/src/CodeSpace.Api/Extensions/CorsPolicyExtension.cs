@@ -24,9 +24,10 @@ public static class CorsPolicyExtension
             .AllowAnyHeader()      // the SPA sends X-CodeSpace-Csrf + X-Team-Id + Content-Type (+ Authorization while on a pre-cookie token)
             .AllowAnyMethod()      // GET/POST/PATCH/DELETE + the OPTIONS preflight
             // AllowAnyHeader governs REQUEST headers only; a custom RESPONSE header stays unreadable cross-origin
-            // unless it is exposed. The SPA reads the current-team, bounded log-range, and bounded event-data contracts, so expose them
-            // from the same constants the server emits — the readable names can never drift from the written names.
-            .WithExposedHeaders([HeaderCurrentTeam.HeaderName, .. AgentRunLogHttpHeaders.RangeResponseHeaders, .. AgentRunEventDataHttpHeaders.RangeResponseHeaders, .. RunRecordPayloadHttpHeaders.RangeResponseHeaders])
+            // unless it is exposed. The SPA reads the current-team, bounded log-range, bounded event-data, and
+            // board-card pagination contracts, so expose them from the same constants the server emits — the
+            // readable names can never drift from the written names.
+            .WithExposedHeaders([HeaderCurrentTeam.HeaderName, .. AgentRunLogHttpHeaders.RangeResponseHeaders, .. AgentRunEventDataHttpHeaders.RangeResponseHeaders, .. RunRecordPayloadHttpHeaders.RangeResponseHeaders, .. BoardCardsHttpHeaders.PaginationResponseHeaders])
             .AllowCredentials()));  // the browser session is a cookie (SessionCookie): without this a cross-origin SPA neither sends it nor keeps it
 
         return services;
