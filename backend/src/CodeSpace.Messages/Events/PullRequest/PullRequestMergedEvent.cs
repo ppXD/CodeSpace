@@ -9,6 +9,12 @@ public sealed class PullRequestMergedEvent : NormalizedEvent
     public string? MergeCommitSha { get; init; }
 
     /// <summary>
+    /// Browser URL of the merged pull/merge request. Provider source: GitHub <c>pull_request.html_url</c>;
+    /// GitLab <c>object_attributes.url</c>. Null when the provider payload omits it.
+    /// </summary>
+    public string? WebUrl { get; init; }
+
+    /// <summary>
     /// Label names attached to the PR at the moment it merged. Provider source:
     /// GitHub <c>pull_request.labels[].name</c>; GitLab top-level <c>labels[].title</c>.
     /// Empty when the PR had no labels OR the provider didn't include the field. Lets the

@@ -14,6 +14,21 @@ vi.mock("@/hooks/use-model-credentials", () => ({
 vi.mock("@/hooks/use-agents", () => ({ useAgentDefinitions: () => ({ data: [], isLoading: false }) }));
 vi.mock("@/hooks/use-chat", () => ({ useConversations: () => ({ data: [], isLoading: false }) }));
 vi.mock("@/hooks/use-team-members", () => ({ useTeamMemberIdentities: () => ({ data: [], isLoading: false }) }));
+const { useBoardGroupsMock, useBoardsMock } = vi.hoisted(() => ({
+  useBoardGroupsMock: vi.fn(),
+  useBoardsMock: vi.fn(),
+}));
+
+vi.mock("@/hooks/use-boards", () => ({
+  useBoardGroups: (opts?: { enabled?: boolean }) => {
+    useBoardGroupsMock(opts);
+    return { data: [], isLoading: false };
+  },
+  useBoards: (groupId?: string, opts?: { enabled?: boolean }) => {
+    useBoardsMock(groupId, opts);
+    return { data: [{ id: "board-1", groupName: "Eng", name: "Sprint 1" }], isLoading: false };
+  },
+}));
 
 const configSchema = {
   type: "object", properties: {},
@@ -50,5 +65,35 @@ describe("IntentLine", () => {
       <IntentLine configSchema={configSchema} inputSchema={inputSchema} config={{}} inputs={{ repositoryId: "repo-1" }} />,
     );
     expect(container.querySelector(".wf-intent-prompt")!.textContent).toBe("an untitled PR");
+  });
+
+  it("disables board catalog fetches for non-board nodes and enables them only for board selectors", () => {
+    useBoardGroupsMock.mockClear();
+    useBoardsMock.mockClear();
+
+    render(
+      <IntentLine configSchema={configSchema} inputSchema={inputSchema} config={{}} inputs={{ repositoryId: "repo-1", title: "PR" }} />,
+    );
+    expect(useBoardGroupsMock).toHaveBeenCalledWith({ enabled: false });
+    expect(useBoardsMock).toHaveBeenCalledWith(undefined, { enabled: false });
+
+    useBoardGroupsMock.mockClear();
+    useBoardsMock.mockClear();
+
+    const boardConfigSchema = {
+      type: "object",
+      properties: {},
+      "x-intent": "Create card on {boardId}.",
+    };
+    const boardInputSchema = {
+      type: "object",
+      properties: { boardId: { type: "string", "x-selector": "board" } },
+    };
+    const { container } = render(
+      <IntentLine configSchema={boardConfigSchema} inputSchema={boardInputSchema} config={{}} inputs={{ boardId: "board-1" }} />,
+    );
+    expect(useBoardGroupsMock).toHaveBeenCalledWith({ enabled: false });
+    expect(useBoardsMock).toHaveBeenCalledWith(undefined, { enabled: true });
+    expect(container.querySelector(".wf-intent-entity")!.textContent).toBe("Eng / Sprint 1");
   });
 });

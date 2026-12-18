@@ -56,6 +56,7 @@ public class TeamPermissionMatrixTests
         TeamPermissions.AgentsWrite.ShouldBe("agents.write");
         TeamPermissions.VariablesWrite.ShouldBe("variables.write");
         TeamPermissions.ChatWrite.ShouldBe("chat.write");
+        TeamPermissions.BoardsWrite.ShouldBe("boards.write");
         TeamPermissions.CredentialsUse.ShouldBe("credentials.use");
         TeamPermissions.ReposManage.ShouldBe("repos.manage");
         TeamPermissions.CredentialsManage.ShouldBe("credentials.manage");
@@ -74,6 +75,7 @@ public class TeamPermissionMatrixTests
     [InlineData(TeamPermissions.AgentsWrite, TeamRole.Member)]
     [InlineData(TeamPermissions.VariablesWrite, TeamRole.Member)]
     [InlineData(TeamPermissions.ChatWrite, TeamRole.Member)]
+    [InlineData(TeamPermissions.BoardsWrite, TeamRole.Member)]
     [InlineData(TeamPermissions.CredentialsUse, TeamRole.Member)]
     [InlineData(TeamPermissions.ReposManage, TeamRole.Admin)]
     [InlineData(TeamPermissions.CredentialsManage, TeamRole.Admin)]

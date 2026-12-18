@@ -37,6 +37,7 @@ export const TeamPermissions = {
   StorageManage: "storage.manage",
   // Resuming, continuing and cancelling a run and re-issuing its waits — and revealing a callback URL, which resumes it without a session.
   RunsControl: "runs.control",
+  BoardsWrite: "boards.write",
 } as const;
 
 /** Pending invitations. Only fetched when the caller may manage members — the endpoint refuses otherwise. */

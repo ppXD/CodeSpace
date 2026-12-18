@@ -26,12 +26,14 @@ import { Route as AppTeamsTeamSlugSettingsRouteImport } from './routes/_app.team
 import { Route as AppTeamsTeamSlugRepositoriesRouteImport } from './routes/_app.teams.$teamSlug.repositories'
 import { Route as AppTeamsTeamSlugMembersRouteImport } from './routes/_app.teams.$teamSlug.members'
 import { Route as AppTeamsTeamSlugLibraryRouteImport } from './routes/_app.teams.$teamSlug.library'
+import { Route as AppTeamsTeamSlugBoardsRouteImport } from './routes/_app.teams.$teamSlug.boards'
 import { Route as AppTeamsTeamSlugAgentsRouteImport } from './routes/_app.teams.$teamSlug.agents'
 import { Route as AppTeamsTeamSlugWorkflowsIndexRouteImport } from './routes/_app.teams.$teamSlug.workflows.index'
 import { Route as AppTeamsTeamSlugSettingsIndexRouteImport } from './routes/_app.teams.$teamSlug.settings.index'
 import { Route as AppTeamsTeamSlugRunsIndexRouteImport } from './routes/_app.teams.$teamSlug.runs.index'
 import { Route as AppTeamsTeamSlugRepositoriesIndexRouteImport } from './routes/_app.teams.$teamSlug.repositories.index'
 import { Route as AppTeamsTeamSlugProjectsIndexRouteImport } from './routes/_app.teams.$teamSlug.projects.index'
+import { Route as AppTeamsTeamSlugBoardsIndexRouteImport } from './routes/_app.teams.$teamSlug.boards.index'
 import { Route as AppTeamsTeamSlugAgentsIndexRouteImport } from './routes/_app.teams.$teamSlug.agents.index'
 import { Route as AppTeamsTeamSlugWorkflowsWorkflowSlugRouteImport } from './routes/_app.teams.$teamSlug.workflows.$workflowSlug'
 import { Route as AppTeamsTeamSlugSettingsStorageRouteImport } from './routes/_app.teams.$teamSlug.settings.storage'
@@ -40,6 +42,7 @@ import { Route as AppTeamsTeamSlugSettingsModelCredentialsRouteImport } from './
 import { Route as AppTeamsTeamSlugRunsRunNumberRouteImport } from './routes/_app.teams.$teamSlug.runs.$runNumber'
 import { Route as AppTeamsTeamSlugRepositoriesRepoFullPathRouteImport } from './routes/_app.teams.$teamSlug.repositories.$repoFullPath'
 import { Route as AppTeamsTeamSlugProjectsProjectSlugRouteImport } from './routes/_app.teams.$teamSlug.projects.$projectSlug'
+import { Route as AppTeamsTeamSlugBoardsGroupSlugRouteImport } from './routes/_app.teams.$teamSlug.boards.$groupSlug'
 import { Route as AppTeamsTeamSlugWorkflowsWorkflowSlugIndexRouteImport } from './routes/_app.teams.$teamSlug.workflows.$workflowSlug.index'
 import { Route as AppTeamsTeamSlugRepositoriesRepoFullPathIndexRouteImport } from './routes/_app.teams.$teamSlug.repositories.$repoFullPath.index'
 import { Route as AppTeamsTeamSlugWorkflowsRunsRunIdRouteImport } from './routes/_app.teams.$teamSlug.workflows.runs.$runId'
@@ -143,6 +146,11 @@ const AppTeamsTeamSlugLibraryRoute = AppTeamsTeamSlugLibraryRouteImport.update({
   path: '/library',
   getParentRoute: () => AppTeamsTeamSlugRoute,
 } as any)
+const AppTeamsTeamSlugBoardsRoute = AppTeamsTeamSlugBoardsRouteImport.update({
+  id: '/boards',
+  path: '/boards',
+  getParentRoute: () => AppTeamsTeamSlugRoute,
+} as any)
 const AppTeamsTeamSlugAgentsRoute = AppTeamsTeamSlugAgentsRouteImport.update({
   id: '/agents',
   path: '/agents',
@@ -177,6 +185,12 @@ const AppTeamsTeamSlugProjectsIndexRoute =
     id: '/projects/',
     path: '/projects/',
     getParentRoute: () => AppTeamsTeamSlugRoute,
+  } as any)
+const AppTeamsTeamSlugBoardsIndexRoute =
+  AppTeamsTeamSlugBoardsIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AppTeamsTeamSlugBoardsRoute,
   } as any)
 const AppTeamsTeamSlugAgentsIndexRoute =
   AppTeamsTeamSlugAgentsIndexRouteImport.update({
@@ -225,6 +239,12 @@ const AppTeamsTeamSlugProjectsProjectSlugRoute =
     id: '/projects/$projectSlug',
     path: '/projects/$projectSlug',
     getParentRoute: () => AppTeamsTeamSlugRoute,
+  } as any)
+const AppTeamsTeamSlugBoardsGroupSlugRoute =
+  AppTeamsTeamSlugBoardsGroupSlugRouteImport.update({
+    id: '/$groupSlug',
+    path: '/$groupSlug',
+    getParentRoute: () => AppTeamsTeamSlugBoardsRoute,
   } as any)
 const AppTeamsTeamSlugWorkflowsWorkflowSlugIndexRoute =
   AppTeamsTeamSlugWorkflowsWorkflowSlugIndexRouteImport.update({
@@ -329,12 +349,14 @@ export interface FileRoutesByFullPath {
   '/admin/storage': typeof AppAdminStorageRoute
   '/teams/$teamSlug': typeof AppTeamsTeamSlugRouteWithChildren
   '/teams/$teamSlug/agents': typeof AppTeamsTeamSlugAgentsRouteWithChildren
+  '/teams/$teamSlug/boards': typeof AppTeamsTeamSlugBoardsRouteWithChildren
   '/teams/$teamSlug/library': typeof AppTeamsTeamSlugLibraryRoute
   '/teams/$teamSlug/members': typeof AppTeamsTeamSlugMembersRoute
   '/teams/$teamSlug/repositories': typeof AppTeamsTeamSlugRepositoriesRouteWithChildren
   '/teams/$teamSlug/settings': typeof AppTeamsTeamSlugSettingsRouteWithChildren
   '/teams/$teamSlug/workflows': typeof AppTeamsTeamSlugWorkflowsRouteWithChildren
   '/teams/$teamSlug/': typeof AppTeamsTeamSlugIndexRoute
+  '/teams/$teamSlug/boards/$groupSlug': typeof AppTeamsTeamSlugBoardsGroupSlugRoute
   '/teams/$teamSlug/projects/$projectSlug': typeof AppTeamsTeamSlugProjectsProjectSlugRoute
   '/teams/$teamSlug/repositories/$repoFullPath': typeof AppTeamsTeamSlugRepositoriesRepoFullPathRouteWithChildren
   '/teams/$teamSlug/runs/$runNumber': typeof AppTeamsTeamSlugRunsRunNumberRoute
@@ -343,6 +365,7 @@ export interface FileRoutesByFullPath {
   '/teams/$teamSlug/settings/storage': typeof AppTeamsTeamSlugSettingsStorageRoute
   '/teams/$teamSlug/workflows/$workflowSlug': typeof AppTeamsTeamSlugWorkflowsWorkflowSlugRouteWithChildren
   '/teams/$teamSlug/agents/': typeof AppTeamsTeamSlugAgentsIndexRoute
+  '/teams/$teamSlug/boards/': typeof AppTeamsTeamSlugBoardsIndexRoute
   '/teams/$teamSlug/projects/': typeof AppTeamsTeamSlugProjectsIndexRoute
   '/teams/$teamSlug/repositories/': typeof AppTeamsTeamSlugRepositoriesIndexRoute
   '/teams/$teamSlug/runs/': typeof AppTeamsTeamSlugRunsIndexRoute
@@ -377,12 +400,14 @@ export interface FileRoutesByTo {
   '/teams/$teamSlug/library': typeof AppTeamsTeamSlugLibraryRoute
   '/teams/$teamSlug/members': typeof AppTeamsTeamSlugMembersRoute
   '/teams/$teamSlug': typeof AppTeamsTeamSlugIndexRoute
+  '/teams/$teamSlug/boards/$groupSlug': typeof AppTeamsTeamSlugBoardsGroupSlugRoute
   '/teams/$teamSlug/projects/$projectSlug': typeof AppTeamsTeamSlugProjectsProjectSlugRoute
   '/teams/$teamSlug/runs/$runNumber': typeof AppTeamsTeamSlugRunsRunNumberRoute
   '/teams/$teamSlug/settings/model-credentials': typeof AppTeamsTeamSlugSettingsModelCredentialsRoute
   '/teams/$teamSlug/settings/providers': typeof AppTeamsTeamSlugSettingsProvidersRoute
   '/teams/$teamSlug/settings/storage': typeof AppTeamsTeamSlugSettingsStorageRoute
   '/teams/$teamSlug/agents': typeof AppTeamsTeamSlugAgentsIndexRoute
+  '/teams/$teamSlug/boards': typeof AppTeamsTeamSlugBoardsIndexRoute
   '/teams/$teamSlug/projects': typeof AppTeamsTeamSlugProjectsIndexRoute
   '/teams/$teamSlug/repositories': typeof AppTeamsTeamSlugRepositoriesIndexRoute
   '/teams/$teamSlug/runs': typeof AppTeamsTeamSlugRunsIndexRoute
@@ -415,12 +440,14 @@ export interface FileRoutesById {
   '/_app/admin/storage': typeof AppAdminStorageRoute
   '/_app/teams/$teamSlug': typeof AppTeamsTeamSlugRouteWithChildren
   '/_app/teams/$teamSlug/agents': typeof AppTeamsTeamSlugAgentsRouteWithChildren
+  '/_app/teams/$teamSlug/boards': typeof AppTeamsTeamSlugBoardsRouteWithChildren
   '/_app/teams/$teamSlug/library': typeof AppTeamsTeamSlugLibraryRoute
   '/_app/teams/$teamSlug/members': typeof AppTeamsTeamSlugMembersRoute
   '/_app/teams/$teamSlug/repositories': typeof AppTeamsTeamSlugRepositoriesRouteWithChildren
   '/_app/teams/$teamSlug/settings': typeof AppTeamsTeamSlugSettingsRouteWithChildren
   '/_app/teams/$teamSlug/workflows': typeof AppTeamsTeamSlugWorkflowsRouteWithChildren
   '/_app/teams/$teamSlug/': typeof AppTeamsTeamSlugIndexRoute
+  '/_app/teams/$teamSlug/boards/$groupSlug': typeof AppTeamsTeamSlugBoardsGroupSlugRoute
   '/_app/teams/$teamSlug/projects/$projectSlug': typeof AppTeamsTeamSlugProjectsProjectSlugRoute
   '/_app/teams/$teamSlug/repositories/$repoFullPath': typeof AppTeamsTeamSlugRepositoriesRepoFullPathRouteWithChildren
   '/_app/teams/$teamSlug/runs/$runNumber': typeof AppTeamsTeamSlugRunsRunNumberRoute
@@ -429,6 +456,7 @@ export interface FileRoutesById {
   '/_app/teams/$teamSlug/settings/storage': typeof AppTeamsTeamSlugSettingsStorageRoute
   '/_app/teams/$teamSlug/workflows/$workflowSlug': typeof AppTeamsTeamSlugWorkflowsWorkflowSlugRouteWithChildren
   '/_app/teams/$teamSlug/agents/': typeof AppTeamsTeamSlugAgentsIndexRoute
+  '/_app/teams/$teamSlug/boards/': typeof AppTeamsTeamSlugBoardsIndexRoute
   '/_app/teams/$teamSlug/projects/': typeof AppTeamsTeamSlugProjectsIndexRoute
   '/_app/teams/$teamSlug/repositories/': typeof AppTeamsTeamSlugRepositoriesIndexRoute
   '/_app/teams/$teamSlug/runs/': typeof AppTeamsTeamSlugRunsIndexRoute
@@ -464,12 +492,14 @@ export interface FileRouteTypes {
     | '/admin/storage'
     | '/teams/$teamSlug'
     | '/teams/$teamSlug/agents'
+    | '/teams/$teamSlug/boards'
     | '/teams/$teamSlug/library'
     | '/teams/$teamSlug/members'
     | '/teams/$teamSlug/repositories'
     | '/teams/$teamSlug/settings'
     | '/teams/$teamSlug/workflows'
     | '/teams/$teamSlug/'
+    | '/teams/$teamSlug/boards/$groupSlug'
     | '/teams/$teamSlug/projects/$projectSlug'
     | '/teams/$teamSlug/repositories/$repoFullPath'
     | '/teams/$teamSlug/runs/$runNumber'
@@ -478,6 +508,7 @@ export interface FileRouteTypes {
     | '/teams/$teamSlug/settings/storage'
     | '/teams/$teamSlug/workflows/$workflowSlug'
     | '/teams/$teamSlug/agents/'
+    | '/teams/$teamSlug/boards/'
     | '/teams/$teamSlug/projects/'
     | '/teams/$teamSlug/repositories/'
     | '/teams/$teamSlug/runs/'
@@ -512,12 +543,14 @@ export interface FileRouteTypes {
     | '/teams/$teamSlug/library'
     | '/teams/$teamSlug/members'
     | '/teams/$teamSlug'
+    | '/teams/$teamSlug/boards/$groupSlug'
     | '/teams/$teamSlug/projects/$projectSlug'
     | '/teams/$teamSlug/runs/$runNumber'
     | '/teams/$teamSlug/settings/model-credentials'
     | '/teams/$teamSlug/settings/providers'
     | '/teams/$teamSlug/settings/storage'
     | '/teams/$teamSlug/agents'
+    | '/teams/$teamSlug/boards'
     | '/teams/$teamSlug/projects'
     | '/teams/$teamSlug/repositories'
     | '/teams/$teamSlug/runs'
@@ -549,12 +582,14 @@ export interface FileRouteTypes {
     | '/_app/admin/storage'
     | '/_app/teams/$teamSlug'
     | '/_app/teams/$teamSlug/agents'
+    | '/_app/teams/$teamSlug/boards'
     | '/_app/teams/$teamSlug/library'
     | '/_app/teams/$teamSlug/members'
     | '/_app/teams/$teamSlug/repositories'
     | '/_app/teams/$teamSlug/settings'
     | '/_app/teams/$teamSlug/workflows'
     | '/_app/teams/$teamSlug/'
+    | '/_app/teams/$teamSlug/boards/$groupSlug'
     | '/_app/teams/$teamSlug/projects/$projectSlug'
     | '/_app/teams/$teamSlug/repositories/$repoFullPath'
     | '/_app/teams/$teamSlug/runs/$runNumber'
@@ -563,6 +598,7 @@ export interface FileRouteTypes {
     | '/_app/teams/$teamSlug/settings/storage'
     | '/_app/teams/$teamSlug/workflows/$workflowSlug'
     | '/_app/teams/$teamSlug/agents/'
+    | '/_app/teams/$teamSlug/boards/'
     | '/_app/teams/$teamSlug/projects/'
     | '/_app/teams/$teamSlug/repositories/'
     | '/_app/teams/$teamSlug/runs/'
@@ -715,6 +751,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppTeamsTeamSlugLibraryRouteImport
       parentRoute: typeof AppTeamsTeamSlugRoute
     }
+    '/_app/teams/$teamSlug/boards': {
+      id: '/_app/teams/$teamSlug/boards'
+      path: '/boards'
+      fullPath: '/teams/$teamSlug/boards'
+      preLoaderRoute: typeof AppTeamsTeamSlugBoardsRouteImport
+      parentRoute: typeof AppTeamsTeamSlugRoute
+    }
     '/_app/teams/$teamSlug/agents': {
       id: '/_app/teams/$teamSlug/agents'
       path: '/agents'
@@ -756,6 +799,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/teams/$teamSlug/projects/'
       preLoaderRoute: typeof AppTeamsTeamSlugProjectsIndexRouteImport
       parentRoute: typeof AppTeamsTeamSlugRoute
+    }
+    '/_app/teams/$teamSlug/boards/': {
+      id: '/_app/teams/$teamSlug/boards/'
+      path: '/'
+      fullPath: '/teams/$teamSlug/boards/'
+      preLoaderRoute: typeof AppTeamsTeamSlugBoardsIndexRouteImport
+      parentRoute: typeof AppTeamsTeamSlugBoardsRoute
     }
     '/_app/teams/$teamSlug/agents/': {
       id: '/_app/teams/$teamSlug/agents/'
@@ -812,6 +862,13 @@ declare module '@tanstack/react-router' {
       fullPath: '/teams/$teamSlug/projects/$projectSlug'
       preLoaderRoute: typeof AppTeamsTeamSlugProjectsProjectSlugRouteImport
       parentRoute: typeof AppTeamsTeamSlugRoute
+    }
+    '/_app/teams/$teamSlug/boards/$groupSlug': {
+      id: '/_app/teams/$teamSlug/boards/$groupSlug'
+      path: '/$groupSlug'
+      fullPath: '/teams/$teamSlug/boards/$groupSlug'
+      preLoaderRoute: typeof AppTeamsTeamSlugBoardsGroupSlugRouteImport
+      parentRoute: typeof AppTeamsTeamSlugBoardsRoute
     }
     '/_app/teams/$teamSlug/workflows/$workflowSlug/': {
       id: '/_app/teams/$teamSlug/workflows/$workflowSlug/'
@@ -933,6 +990,22 @@ const AppTeamsTeamSlugAgentsRouteChildren: AppTeamsTeamSlugAgentsRouteChildren =
 const AppTeamsTeamSlugAgentsRouteWithChildren =
   AppTeamsTeamSlugAgentsRoute._addFileChildren(
     AppTeamsTeamSlugAgentsRouteChildren,
+  )
+
+interface AppTeamsTeamSlugBoardsRouteChildren {
+  AppTeamsTeamSlugBoardsGroupSlugRoute: typeof AppTeamsTeamSlugBoardsGroupSlugRoute
+  AppTeamsTeamSlugBoardsIndexRoute: typeof AppTeamsTeamSlugBoardsIndexRoute
+}
+
+const AppTeamsTeamSlugBoardsRouteChildren: AppTeamsTeamSlugBoardsRouteChildren =
+  {
+    AppTeamsTeamSlugBoardsGroupSlugRoute: AppTeamsTeamSlugBoardsGroupSlugRoute,
+    AppTeamsTeamSlugBoardsIndexRoute: AppTeamsTeamSlugBoardsIndexRoute,
+  }
+
+const AppTeamsTeamSlugBoardsRouteWithChildren =
+  AppTeamsTeamSlugBoardsRoute._addFileChildren(
+    AppTeamsTeamSlugBoardsRouteChildren,
   )
 
 interface AppTeamsTeamSlugRepositoriesRepoFullPathIssuesRouteChildren {
@@ -1099,6 +1172,7 @@ const AppTeamsTeamSlugWorkflowsRouteWithChildren =
 
 interface AppTeamsTeamSlugRouteChildren {
   AppTeamsTeamSlugAgentsRoute: typeof AppTeamsTeamSlugAgentsRouteWithChildren
+  AppTeamsTeamSlugBoardsRoute: typeof AppTeamsTeamSlugBoardsRouteWithChildren
   AppTeamsTeamSlugLibraryRoute: typeof AppTeamsTeamSlugLibraryRoute
   AppTeamsTeamSlugMembersRoute: typeof AppTeamsTeamSlugMembersRoute
   AppTeamsTeamSlugRepositoriesRoute: typeof AppTeamsTeamSlugRepositoriesRouteWithChildren
@@ -1113,6 +1187,7 @@ interface AppTeamsTeamSlugRouteChildren {
 
 const AppTeamsTeamSlugRouteChildren: AppTeamsTeamSlugRouteChildren = {
   AppTeamsTeamSlugAgentsRoute: AppTeamsTeamSlugAgentsRouteWithChildren,
+  AppTeamsTeamSlugBoardsRoute: AppTeamsTeamSlugBoardsRouteWithChildren,
   AppTeamsTeamSlugLibraryRoute: AppTeamsTeamSlugLibraryRoute,
   AppTeamsTeamSlugMembersRoute: AppTeamsTeamSlugMembersRoute,
   AppTeamsTeamSlugRepositoriesRoute:
