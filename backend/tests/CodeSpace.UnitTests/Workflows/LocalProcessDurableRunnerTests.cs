@@ -2211,6 +2211,126 @@ public sealed class LocalProcessDurableRunnerTests : IDisposable
         end.ShouldBe(readChunk + 2);
     }
 
+    [Fact]
+    public async Task DrainAllFramesAsync_drains_multi_chunk_output_marking_bounded_cut_incomplete()
+    {
+        const int readChunk = 8 * 1024 * 1024;
+        var prefix = new string('x', readChunk - 2);
+        var path = Path.Combine(TempDir(), "multi-chunk-drain.log");
+        var bytes = Encoding.UTF8.GetBytes(prefix + "你tail\nshort line\nfinal-partial");
+        File.WriteAllBytes(path, bytes);
+
+        var frames = new List<SandboxOutputFrame>();
+        var end = await LocalProcessRunner.DrainAllFramesAsync(path, 0, (frame, _) => { frames.Add(frame); return Task.CompletedTask; }, CancellationToken.None);
+
+        end.ShouldBe(bytes.Length);
+        frames.Count.ShouldBe(4);
+        frames[0].ShouldBe(new SandboxOutputFrame(prefix, 0, readChunk - 2, false));
+        frames[1].ShouldBe(new SandboxOutputFrame("你tail", readChunk - 2, readChunk + 6, true));
+        frames[2].ShouldBe(new SandboxOutputFrame("short line", readChunk + 6, readChunk + 17, true));
+        frames[3].ShouldBe(new SandboxOutputFrame("final-partial", readChunk + 17, bytes.Length, true));
+    }
+
+    [Fact]
+    public async Task DrainAllFramesAsync_stops_immediately_when_callback_cancels_token_without_throwing()
+    {
+        var path = Path.Combine(TempDir(), "cancel-drain.log");
+        File.WriteAllText(path, "line-0\nline-1\nline-2\nline-3\n");
+
+        using var cts = new CancellationTokenSource();
+        var delivered = new List<string>();
+        var checkpoints = new List<long>();
+
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            LocalProcessRunner.DrainAllFramesAsync(
+                path,
+                0,
+                (frame, _) =>
+                {
+                    delivered.Add(frame.Text);
+                    cts.Cancel(); // Return normally after cancelling token.
+                    return Task.CompletedTask;
+                },
+                cts.Token,
+                (offset, _) =>
+                {
+                    checkpoints.Add(offset);
+                    return Task.CompletedTask;
+                }));
+
+        delivered.ShouldBe(["line-0"], "frames after cancellation must never be delivered");
+        checkpoints.ShouldBeEmpty("cancelled batch must not advance checkpoint");
+    }
+
+    [Fact]
+    public async Task DrainAllFramesAsync_stops_and_skips_checkpoint_when_callback_cancels_on_last_frame()
+    {
+        var path = Path.Combine(TempDir(), "cancel-last-frame.log");
+        File.WriteAllText(path, "only-line\n");
+
+        using var cts = new CancellationTokenSource();
+        var delivered = new List<string>();
+        var checkpoints = new List<long>();
+
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            LocalProcessRunner.DrainAllFramesAsync(
+                path,
+                0,
+                (frame, _) =>
+                {
+                    delivered.Add(frame.Text);
+                    cts.Cancel(); // Cancel on the final frame without throwing.
+                    return Task.CompletedTask;
+                },
+                cts.Token,
+                (offset, _) =>
+                {
+                    checkpoints.Add(offset);
+                    return Task.CompletedTask;
+                }));
+
+        delivered.ShouldBe(["only-line"]);
+        checkpoints.ShouldBeEmpty("cancelling on the last frame must not checkpoint or return normally");
+    }
+
+    [Fact]
+    public async Task DrainAllFramesAsync_checkpoints_each_complete_batch_and_defers_across_mid_line_cut()
+    {
+        const int readChunk = 8 * 1024 * 1024;
+        var path = Path.Combine(TempDir(), "checkpoint-drain.log");
+        // Batch 1 (complete lines ending at ~5 MiB) + Batch 2 (long > 8 MiB line cut mid-line) + Batch 3 (continuation + tail).
+        var part1 = new string('a', 5 * 1024 * 1024) + "\n";
+        var part2 = new string('b', readChunk + 16) + "\n";
+        var part3 = "tail-line\n";
+        var bytes = Encoding.UTF8.GetBytes(part1 + part2 + part3);
+        File.WriteAllBytes(path, bytes);
+
+        var frames = new List<SandboxOutputFrame>();
+        var checkpoints = new List<long>();
+
+        var end = await LocalProcessRunner.DrainAllFramesAsync(
+            path,
+            0,
+            (frame, _) =>
+            {
+                frames.Add(frame);
+                return Task.CompletedTask;
+            },
+            CancellationToken.None,
+            (offset, _) =>
+            {
+                checkpoints.Add(offset);
+                return Task.CompletedTask;
+            });
+
+        end.ShouldBe(bytes.Length);
+        // Checkpoint 1 landed right after part1 (complete line), NOT mid-cut of part2, then final checkpoint at EOF.
+        checkpoints.Count.ShouldBe(2);
+        checkpoints[0].ShouldBe(Encoding.UTF8.GetByteCount(part1));
+        checkpoints[1].ShouldBe(bytes.Length);
+        frames.Count(f => !f.IsComplete).ShouldBe(1);
+    }
+
     /// <summary>
     /// The source positions handed to capture are the reader's own byte ranges, not a reconstruction from decoded text.
     /// CRLF is therefore two source bytes even though the delivered text trims CR, and the accumulated head remains a
