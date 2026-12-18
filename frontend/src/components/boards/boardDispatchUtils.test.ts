@@ -1,0 +1,230 @@
+import { describe, expect, it } from "vitest";
+
+import type { BoardCardDto } from "@/api/boards";
+
+import {
+  findSoonestPendingDispatchDeadlineMs,
+  isCardDispatchExpired,
+  resolveActiveAgentName,
+  resolveHistoricalAgentName,
+  resolveQueuedTargetLabel,
+} from "./boardDispatchUtils";
+
+function makeCard(overrides: Partial<BoardCardDto> = {}): BoardCardDto {
+  return {
+    id: "card-1",
+    teamId: "team-1",
+    boardId: "board-1",
+    cardNumber: 1,
+    title: "Sample",
+    descriptionMd: "",
+    status: "PendingDispatch",
+    completionPolicy: "ExternalConfirm",
+    labels: [],
+    sourceType: null,
+    sourceId: null,
+    sourceUrl: null,
+    splitBatchId: null,
+    repositoryId: null,
+    repositoryFullPath: null,
+    prUrl: null,
+    deliverySummary: null,
+    assigneeUserId: null,
+    assigneeUserName: null,
+    activeLeaseId: null,
+    activeLease: null,
+    deliveredAt: null,
+    completedAt: null,
+    archivedAt: null,
+    createdDate: "2026-12-18T00:00:00Z",
+    lastModifiedDate: "2026-12-18T00:00:00Z",
+    ...overrides,
+  };
+}
+
+describe("boardDispatchUtils", () => {
+  it("evaluates isCardDispatchExpired strictly for open WP5 PendingDispatch cards", () => {
+    const now = Date.parse("2026-12-18T12:00:00Z");
+
+    expect(
+      isCardDispatchExpired(
+        makeCard({
+          status: "PendingDispatch",
+          dispatchManaged: true,
+          currentExecutionRequestId: "req-1",
+          dispatchDeadlineAt: "2026-12-18T12:00:00Z",
+        }),
+        now,
+      ),
+    ).toBe(true);
+
+    expect(
+      isCardDispatchExpired(
+        makeCard({
+          status: "PendingDispatch",
+          dispatchManaged: true,
+          currentExecutionRequestId: "req-1",
+          dispatchDeadlineAt: "2026-12-18T12:00:01Z",
+        }),
+        now,
+      ),
+    ).toBe(false);
+
+    // Explicitly closed dispatch (currentExecutionRequestId: null) is NOT expired.
+    expect(
+      isCardDispatchExpired(
+        makeCard({
+          status: "PendingDispatch",
+          dispatchManaged: true,
+          currentExecutionRequestId: null,
+          dispatchDeadlineAt: "2026-12-18T11:00:00Z",
+        }),
+        now,
+      ),
+    ).toBe(false);
+
+    // Non-WP5 or non-PendingDispatch cards are never dispatch-expired.
+    expect(
+      isCardDispatchExpired(
+        makeCard({
+          status: "PendingDispatch",
+          dispatchManaged: false,
+          dispatchDeadlineAt: "2026-12-18T11:00:00Z",
+        }),
+        now,
+      ),
+    ).toBe(false);
+
+    expect(
+      isCardDispatchExpired(
+        makeCard({
+          status: "InProgress",
+          dispatchManaged: true,
+          currentExecutionRequestId: "req-1",
+          dispatchDeadlineAt: "2026-12-18T11:00:00Z",
+        }),
+        now,
+      ),
+    ).toBe(false);
+  });
+
+  it("finds the soonest future deadline only across unexpired WP5 PendingDispatch cards", () => {
+    const now = Date.parse("2026-12-18T12:00:00Z");
+    const soonest = findSoonestPendingDispatchDeadlineMs(
+      [
+        makeCard({
+          id: "expired",
+          dispatchManaged: true,
+          currentExecutionRequestId: "r0",
+          dispatchDeadlineAt: "2026-12-18T11:59:00Z",
+        }),
+        makeCard({
+          id: "closed",
+          dispatchManaged: true,
+          currentExecutionRequestId: null,
+          dispatchDeadlineAt: "2026-12-18T12:00:05Z",
+        }),
+        makeCard({
+          id: "later",
+          dispatchManaged: true,
+          currentExecutionRequestId: "r2",
+          dispatchDeadlineAt: "2026-12-18T12:10:00Z",
+        }),
+        makeCard({
+          id: "sooner",
+          dispatchManaged: true,
+          currentExecutionRequestId: "r1",
+          dispatchDeadlineAt: "2026-12-18T12:02:00Z",
+        }),
+      ],
+      now,
+    );
+    expect(soonest).toBe(Date.parse("2026-12-18T12:02:00Z"));
+  });
+
+  it("resolves WP5 active, queued, and historical agent labels cleanly", () => {
+    expect(
+      resolveActiveAgentName(
+        makeCard({
+          status: "InProgress",
+          dispatchManaged: true,
+          lastAgentName: "Codex Local",
+          targetAgentInstanceName: "Mac Mini",
+        }),
+      ),
+    ).toBe("Codex Local");
+
+    expect(
+      resolveActiveAgentName(
+        makeCard({
+          status: "InProgress",
+          dispatchManaged: true,
+          targetAgentInstanceName: "Mac Mini",
+        }),
+      ),
+    ).toBe("Mac Mini");
+
+    expect(
+      resolveActiveAgentName(
+        makeCard({
+          status: "InProgress",
+          dispatchManaged: true,
+          dispatchMode: "Builtin",
+        }),
+      ),
+    ).toBe("Builtin agent");
+
+    expect(
+      resolveActiveAgentName(
+        makeCard({
+          status: "InProgress",
+          dispatchManaged: true,
+          dispatchMode: "Member",
+          assigneeUserName: "Alice",
+        }),
+      ),
+    ).toBe("Alice's agent");
+
+    expect(
+      resolveActiveAgentName(
+        makeCard({
+          status: "InProgress",
+          dispatchManaged: true,
+        }),
+      ),
+    ).toBe("Dispatched agent");
+
+    expect(
+      resolveQueuedTargetLabel(
+        makeCard({
+          status: "PendingDispatch",
+          dispatchManaged: true,
+          currentExecutionRequestId: "req-1",
+          dispatchMode: "Instance",
+          targetAgentInstanceName: "Alice Mac",
+        }),
+      ),
+    ).toBe("Alice Mac");
+
+    expect(
+      resolveQueuedTargetLabel(
+        makeCard({
+          status: "PendingDispatch",
+          dispatchManaged: true,
+          currentExecutionRequestId: "req-1",
+          dispatchMode: "Builtin",
+        }),
+      ),
+    ).toBe("Builtin agent");
+
+    expect(
+      resolveHistoricalAgentName(
+        makeCard({
+          status: "PendingReview",
+          lastAgentName: null,
+          targetAgentInstanceName: "Studio Runner",
+        }),
+      ),
+    ).toBe("Studio Runner");
+  });
+});

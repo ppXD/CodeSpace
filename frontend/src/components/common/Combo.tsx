@@ -32,7 +32,12 @@ export function Combo({ label, value, options, onChange, placeholder, searchable
   const initialFocusIndexRef = useRef(0);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const sel = options.find(o => o.value === value);
-  const filtered = searchable && q.trim() ? options.filter(o => o.label.toLowerCase().includes(q.trim().toLowerCase())) : options;
+  const filtered = searchable && q.trim()
+    ? options.filter((o) => {
+        const needle = q.trim().toLowerCase();
+        return o.label.toLowerCase().includes(needle) || (o.desc?.toLowerCase().includes(needle) ?? false);
+      })
+    : options;
   const isRow = label !== undefined;
   const clampedActiveIndex = filtered.length === 0 ? 0 : Math.min(activeIndex, filtered.length - 1);
 
@@ -88,6 +93,7 @@ export function Combo({ label, value, options, onChange, placeholder, searchable
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     const count = filtered.length;
     if (e.key === "ArrowDown" && count > 0) {
       e.preventDefault();

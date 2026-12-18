@@ -1,0 +1,172 @@
+import { useEffect, useMemo, useState } from "react";
+
+import type { BoardCardDto } from "@/api/boards";
+
+export const DISPATCH_EXPIRY_POLL_MS = 30_000;
+const MIN_EXPIRY_TICK_MS = 250;
+
+export const DISPATCH_TIMEOUT_OPTIONS: ReadonlyArray<{ value: string; label: string; seconds: number }> = [
+  { value: "3600", label: "1 hour", seconds: 3600 },
+  { value: "21600", label: "6 hours", seconds: 21600 },
+  { value: "86400", label: "24 hours (default)", seconds: 86400 },
+  { value: "259200", label: "72 hours", seconds: 259200 },
+  { value: "604800", label: "7 days", seconds: 604800 },
+];
+
+function nonEmpty(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : null;
+}
+
+/**
+ * True when a card has an open (unclosed) WP5 dispatch context for display/expiry purposes.
+ * An explicitly `null` `currentExecutionRequestId` indicates a closed dispatch (e.g. after CloseAsync
+ * returned the card to PendingDispatch while keeping historical `dispatchDeadlineAt`).
+ */
+export function hasOpenWp5Dispatch(
+  card: Pick<BoardCardDto, "dispatchManaged" | "currentExecutionRequestId">,
+): boolean {
+  return (
+    card.dispatchManaged === true
+    && card.currentExecutionRequestId !== null
+    && card.currentExecutionRequestId !== ""
+  );
+}
+
+/**
+ * True when the server currently holds an active WP5 execution request ID on this card,
+ * meaning `POST /dispatch/close` has a live assignment to close.
+ */
+export function hasActiveExecutionRequest(
+  card: Pick<BoardCardDto, "dispatchManaged" | "currentExecutionRequestId">,
+): boolean {
+  return card.dispatchManaged === true && Boolean(nonEmpty(card.currentExecutionRequestId));
+}
+
+/**
+ * True when a WP5-managed PendingDispatch card has passed its `dispatchDeadlineAt` timestamp.
+ */
+export function isCardDispatchExpired(
+  card: Pick<BoardCardDto, "status" | "dispatchManaged" | "dispatchDeadlineAt" | "currentExecutionRequestId">,
+  nowMs: number = Date.now(),
+): boolean {
+  if (card.status !== "PendingDispatch" || !hasOpenWp5Dispatch(card) || !card.dispatchDeadlineAt) {
+    return false;
+  }
+  const deadlineMs = Date.parse(card.dispatchDeadlineAt);
+  return Number.isFinite(deadlineMs) && deadlineMs <= nowMs;
+}
+
+/**
+ * Returns the earliest future `dispatchDeadlineAt` epoch ms among pending WP5-managed cards,
+ * or `null` when no unexpired pending WP5 card exists.
+ */
+export function findSoonestPendingDispatchDeadlineMs(
+  cards: ReadonlyArray<Pick<BoardCardDto, "status" | "dispatchManaged" | "dispatchDeadlineAt" | "currentExecutionRequestId">>,
+  nowMs: number,
+): number | null {
+  let soonest: number | null = null;
+  for (const card of cards) {
+    if (card.status !== "PendingDispatch" || !hasOpenWp5Dispatch(card) || !card.dispatchDeadlineAt) {
+      continue;
+    }
+    const deadlineMs = Date.parse(card.dispatchDeadlineAt);
+    if (!Number.isFinite(deadlineMs) || deadlineMs <= nowMs) continue;
+    if (soonest === null || deadlineMs < soonest) {
+      soonest = deadlineMs;
+    }
+  }
+  return soonest;
+}
+
+/**
+ * Lightweight live clock for automatic "Dispatch expired" transitions without page reload.
+ * Schedules a single timer (capped at 30s) ONLY while at least one unexpired WP5 PendingDispatch
+ * card is visible, and cleans up completely once all pending dispatches are expired or gone.
+ */
+export function useDispatchExpirationNow(
+  cards: ReadonlyArray<Pick<BoardCardDto, "status" | "dispatchManaged" | "dispatchDeadlineAt" | "currentExecutionRequestId">>,
+): number {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const soonestDeadlineMs = useMemo(
+    () => findSoonestPendingDispatchDeadlineMs(cards, nowMs),
+    [cards, nowMs],
+  );
+
+  useEffect(() => {
+    if (soonestDeadlineMs === null) return;
+    const remaining = soonestDeadlineMs - Date.now();
+    const delay = remaining <= 0
+      ? 0
+      : Math.min(DISPATCH_EXPIRY_POLL_MS, Math.max(MIN_EXPIRY_TICK_MS, remaining));
+    const timer = window.setTimeout(() => {
+      const nextNow = Date.now();
+      setNowMs((prev) => (nextNow > prev ? nextNow : prev + 1));
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [soonestDeadlineMs, nowMs]);
+
+  return nowMs;
+}
+
+/**
+ * Resolves the currently active agent name for an InProgress card — covering both legacy leases
+ * and WP5 dispatch-managed executions.
+ */
+export function resolveActiveAgentName(card: BoardCardDto): string | null {
+  if (card.activeLease) {
+    return nonEmpty(card.activeLease.agentName) ?? nonEmpty(card.activeLease.clientInstanceId);
+  }
+  if (card.status === "InProgress" && card.dispatchManaged === true) {
+    return (
+      nonEmpty(card.lastAgentName)
+      ?? nonEmpty(card.targetAgentInstanceName)
+      ?? (card.dispatchMode === "Builtin"
+        ? "Builtin agent"
+        : nonEmpty(card.assigneeUserName)
+          ? `${card.assigneeUserName!.trim()}'s agent`
+          : "Dispatched agent")
+    );
+  }
+  return null;
+}
+
+/**
+ * Resolves target attribution shown on PendingDispatch cards (muted robot avatar).
+ */
+export function resolveQueuedTargetLabel(card: BoardCardDto): string | null {
+  if (card.status !== "PendingDispatch") return null;
+  if (hasOpenWp5Dispatch(card)) {
+    const instanceName = nonEmpty(card.targetAgentInstanceName);
+    if (instanceName) return instanceName;
+    if (card.dispatchMode === "Builtin") return "Builtin agent";
+    const assignee = nonEmpty(card.assigneeUserName);
+    if (assignee) return `${assignee}'s agent`;
+    if (card.dispatchMode === "Instance") return "Target instance";
+    return null;
+  }
+  const assignee = nonEmpty(card.assigneeUserName);
+  return assignee ? `${assignee}'s agent` : null;
+}
+
+/**
+ * Resolves historical agent attribution on PendingReview / Done cards.
+ */
+export function resolveHistoricalAgentName(card: BoardCardDto): string | null {
+  return nonEmpty(card.lastAgentName) ?? nonEmpty(card.targetAgentInstanceName);
+}
+
+export function formatDispatchMode(mode: string | null | undefined): string {
+  switch (mode) {
+    case "Member": return "Member";
+    case "Instance": return "Instance";
+    case "Builtin": return "Builtin";
+    default: return mode ? mode : "Unknown";
+  }
+}
+
+export function formatBoardTimestamp(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+}

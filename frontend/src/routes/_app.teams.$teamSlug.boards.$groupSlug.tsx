@@ -636,7 +636,20 @@ export function BoardGroupPage() {
         <CardDetailDrawer
           key={cardIdParam}
           cardId={cardIdParam}
+          teamSlug={teamSlug}
           onSeenSequence={markCardSeen}
+          onNavigateToInstance={(instanceId) =>
+            navigate({
+              to: "/teams/$teamSlug/agents/instances/$instanceId",
+              params: { teamSlug, instanceId },
+            })
+          }
+          onNavigateToInstances={() =>
+            navigate({
+              to: "/teams/$teamSlug/agents/instances",
+              params: { teamSlug },
+            })
+          }
           onClose={() => setSearch({ card: undefined })}
         />
       )}

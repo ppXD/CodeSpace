@@ -57,7 +57,7 @@ const LEASE_TTL_UNIT_OPTIONS: Option[] = [
   { value: "seconds", label: "seconds" },
 ];
 
-function ModalShell({
+export function ModalShell({
   title,
   sub,
   width = 520,
@@ -76,7 +76,7 @@ function ModalShell({
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !escapeDisabled) onClose();
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && !escapeDisabled) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
