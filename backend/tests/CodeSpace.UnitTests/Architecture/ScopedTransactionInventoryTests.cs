@@ -41,6 +41,8 @@ public class ScopedTransactionInventoryTests
     private static readonly string[] JoinsItsCaller =
     [
         "Agents/AgentRunSpoolReaper.cs",
+        "Agents/Dispatch/BoardDispatchLifecycleService.cs",
+        "Agents/Dispatch/BoardEvents/BoardExecutionEventSink.cs",
         "Boards/BoardDispatchService.cs",
         "Boards/BoardService.cs",
         "Workflows/Budget/BudgetLedger.cs",
@@ -66,6 +68,9 @@ public class ScopedTransactionInventoryTests
         ["Agents/AgentRunService.cs"] = (1, "a terminal write holds the run's decision locks from its contract check to its commit and must be durable before the executor notifies anyone — an ambient transaction is refused outright rather than joined."),
         ["Agents/AgentRunService.Ownership.cs"] = (1, "EnsureIndependentOwnershipTransaction refuses an ambient transaction outright — an execution claim must be durable before a worker acts on it."),
         ["Agents/AgentRunService.Review.cs"] = (1, "the same ownership guard, asserted two lines above this call."),
+        ["Agents/Dispatch/AgentDispatchClaimService.cs"] = (2, "private scopes: a failed claim rolls back before re-reading the winner, and locked transitions must commit before post-cancel cleanup or notification."),
+        ["Agents/Dispatch/AgentDispatchOutboxService.cs"] = (1, "each run commits its own delivery receipts and releases its event locks independently of failures on later runs."),
+        ["Agents/Dispatch/BuiltInDispatchBridge.cs"] = (1, "a private scope rolls back a conflicting submission before replay and commits a new run before the executor is enqueued."),
         ["Agents/Mcp/IToolCallLedgerService.cs"] = (1, "rolls back and CONTINUES on a lost claim race, then re-reads the winner; a joined rollback would take the caller's transaction with it."),
         ["Agents/Publish/ArtifactManifestStore.cs"] = (1, "already joins, but through a SAVEPOINT: a failed pointer replacement must discard only its own writes, which a plain join cannot do."),
         ["Agents/Publish/IPublishManifestStore.cs"] = (1, "rolls back and CONTINUES into the fenced-update fallback when the first insert loses its race."),

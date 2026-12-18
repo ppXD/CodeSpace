@@ -5,6 +5,7 @@ using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Persistence;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Core.Services.Agents.Mcp;
 using CodeSpace.Core.Services.Agents.Sandbox;
 using CodeSpace.Core.Services.Workflows.Artifacts;
@@ -187,7 +188,7 @@ public interface IAgentRunService
     Task<IReadOnlyList<AgentRunEvent>> GetEventsAsync(Guid runId, Guid teamId, long afterSequence, CancellationToken cancellationToken);
 }
 
-public sealed partial class AgentRunService : IAgentRunService, IRunningAgentCancellation, IScopedDependency
+public sealed partial class AgentRunService : IAgentRunService, IExternalAgentRunService, IRunningAgentCancellation, IScopedDependency
 {
     public const string EventDataHolderKind = "agent_run_event";
 
@@ -229,7 +230,47 @@ public sealed partial class AgentRunService : IAgentRunService, IRunningAgentCan
         _sealer = sealer;
     }
 
-    public async Task<AgentRun> CreateAsync(AgentTask task, Guid teamId, Guid? workflowRunId, string? nodeId, string iterationKey = "", CancellationToken cancellationToken = default)
+    public Task<AgentRun> CreateAsync(AgentTask task, Guid teamId, Guid? workflowRunId, string? nodeId, string iterationKey = "", CancellationToken cancellationToken = default)
+    {
+        if (!AgentHostTypes.IsBuiltIn(AgentHostTypes.NormalizeOrDefault(task.AgentHostType)))
+            throw new ArgumentException("外部运行必须指定执行端。", nameof(task));
+        return CreateCoreAsync(task, teamId, workflowRunId, nodeId, iterationKey, null, null, cancellationToken);
+    }
+
+    public async Task<AgentRun> CreateExternalAsync(AgentTask task, Guid teamId, AgentRunInstanceTarget target,
+        CancellationToken cancellationToken = default)
+    {
+        var host = AgentHostTypes.NormalizeOrDefault(task.AgentHostType);
+        if (host is not (AgentHostTypes.Client or AgentHostTypes.Cloud))
+            throw new ArgumentException("外部运行的宿主类型无效。", nameof(task));
+
+        var snapshot = await (from instance in _db.AgentInstance.AsNoTracking()
+            join user in _db.User on instance.OwnerUserId equals (Guid?)user.Id into users
+            from user in users.DefaultIfEmpty()
+            join presence in _db.AgentInstancePresence on instance.Id equals presence.AgentInstanceId into observations
+            from presence in observations.DefaultIfEmpty()
+            where instance.TeamId == teamId && instance.Id == target.AgentInstanceId
+                && instance.AgentHostType == host && instance.OwnerUserId == target.OwnerUserId
+                && instance.LifecycleStatus == "Active" && instance.Harness == task.Harness
+            select new
+            {
+                SchemaVersion = 1,
+                instance.AgentHostType, instance.Os, instance.Harness, instance.Model, instance.DriverKey,
+                DisplayName = instance.AgentHostType == AgentHostTypes.Client
+                    ? (user == null ? "成员" : user.Name) + "·" + instance.HostAppName
+                    : string.IsNullOrWhiteSpace(instance.DisplayName) ? "云端执行端" : instance.DisplayName,
+                ClientVersion = presence == null ? null : presence.ClientVersion,
+                ProtocolVersion = presence == null ? (int?)null : presence.ProtocolVersion,
+                instance.Version
+            }).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (snapshot == null) throw new AgentInstanceUnavailableException();
+
+        return await CreateCoreAsync(task, teamId, null, null, "", target.AgentInstanceId,
+            JsonSerializer.Serialize(snapshot, AgentJson.Options), cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<AgentRun> CreateCoreAsync(AgentTask task, Guid teamId, Guid? workflowRunId, string? nodeId,
+        string iterationKey, Guid? instanceId, string? snapshotJson, CancellationToken cancellationToken)
     {
         // Fail-closed admission gate (D4a): refuse the run BEFORE persisting if the team or the deployment is at
         // its in-flight cap. Throws AgentRunAdmissionException, which the engine wraps into a clean node failure
@@ -239,11 +280,18 @@ public sealed partial class AgentRunService : IAgentRunService, IRunningAgentCan
         var agentRunId = Guid.NewGuid();
         task = await _authority.AdmitAgentAsync(new AgentAuthorityAdmission(task, teamId, agentRunId, workflowRunId), cancellationToken).ConfigureAwait(false);
         task = await _lessonInjector.InjectAsync(new Learning.AgentLessonInjectionRequest(task, teamId, workflowRunId, nodeId, iterationKey), cancellationToken).ConfigureAwait(false);
-        return await PersistCreatedAsync(new AgentRunCreation { Task = task, TeamId = teamId, RunId = agentRunId, WorkflowRunId = workflowRunId, NodeId = nodeId, IterationKey = iterationKey }, cancellationToken).ConfigureAwait(false);
+        return await PersistCreatedAsync(new AgentRunCreation
+        {
+            Task = task, TeamId = teamId, RunId = agentRunId, WorkflowRunId = workflowRunId,
+            NodeId = nodeId, IterationKey = iterationKey, AgentInstanceId = instanceId,
+            AgentInstanceSnapshotJson = snapshotJson
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<AgentRun> PersistCreatedAsync(AgentRunCreation creation, CancellationToken cancellationToken)
     {
+        var hostType = AgentHostTypes.NormalizeOrDefault(creation.Task.AgentHostType);
+
         // A task staged while a workflow node executes (a supervisor's spawn, a plan reviewer) embeds that node scope's
         // secrets exactly like one the engine stages for agent.run — the node's ambient capture redactor IS its scope's
         // persistence redactor — so it is masked the same way whichever caller created it.
@@ -254,6 +302,9 @@ public sealed partial class AgentRunService : IAgentRunService, IRunningAgentCan
         {
             Id = creation.RunId,
             TeamId = creation.TeamId,
+            AgentHostType = hostType,
+            AgentInstanceId = creation.AgentInstanceId,
+            AgentInstanceSnapshotJson = creation.AgentInstanceSnapshotJson,
             WorkflowRunId = creation.WorkflowRunId,
             NodeId = creation.NodeId,
             IterationKey = creation.IterationKey,
@@ -289,6 +340,8 @@ public sealed partial class AgentRunService : IAgentRunService, IRunningAgentCan
         public required AgentTask Task { get; init; }
         public required Guid TeamId { get; init; }
         public required Guid RunId { get; init; }
+        public Guid? AgentInstanceId { get; init; }
+        public string? AgentInstanceSnapshotJson { get; init; }
         public Guid? WorkflowRunId { get; init; }
         public string? NodeId { get; init; }
         public required string IterationKey { get; init; }

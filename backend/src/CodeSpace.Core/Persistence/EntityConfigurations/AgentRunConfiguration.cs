@@ -1,4 +1,5 @@
 using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Messages.Agents;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Metadata.Builders;
 
@@ -13,6 +14,13 @@ public class AgentRunConfiguration : IEntityTypeConfiguration<AgentRun>
 
         // Stored as its string name (matches WorkflowRun); 16 chars covers the longest value ("Succeeded"/"Cancelled").
         builder.Property(r => r.Status).HasConversion<string>().HasMaxLength(16);
+        builder.Property(r => r.AgentHostType).HasColumnName("agent_host_type").HasMaxLength(64).HasDefaultValue(AgentHostTypes.BuiltIn);
+        builder.Property(r => r.AgentInstanceId).HasColumnName("agent_instance_id");
+        builder.Property(r => r.AgentInstanceSnapshotJson).HasColumnName("agent_instance_snapshot_jsonb").HasColumnType("jsonb");
+        builder.HasOne<AgentInstance>().WithMany()
+            .HasForeignKey(r => new { r.TeamId, r.AgentInstanceId })
+            .HasPrincipalKey(i => new { i.TeamId, i.Id })
+            .OnDelete(DeleteBehavior.Restrict);
 
         // D4 — the owning workflow cell's iteration key (matches workflow_run_node.iteration_key: TEXT NOT NULL
         // DEFAULT ''). Empty for a top-level / standalone / non-container run.

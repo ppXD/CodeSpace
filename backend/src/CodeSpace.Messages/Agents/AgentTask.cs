@@ -237,6 +237,9 @@ public sealed record AgentTask
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<AgentSkill>? Skills { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AgentHostType { get; init; }
+
     /// <summary>Sandbox runner to execute on — e.g. "local", "docker", "k8s". Null → the executor's default. The knob for choosing / overriding the execution backend per run.</summary>
     public string? RunnerKind { get; init; }
 
@@ -245,6 +248,28 @@ public sealed record AgentTask
 
     /// <summary>The authored multi-repo workspace (multi-repo PR1) — WHICH repos the agent works across + each repo's access + the cwd mode. Null (the default) derives a single-repo workspace from <see cref="RepositoryId"/>, so an existing run is byte-identical. When set, it is the canonical workspace intent and <see cref="RepositoryId"/> is ignored.</summary>
     public WorkspaceSpec? Workspace { get; init; }
+
+    /// <summary>看板任务来源的稳定请求号。普通内置和 Trial 任务保持为空。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? ExecutionRequestId { get; init; }
+
+    /// <summary>看板卡片标识；线上任务载荷统一使用 cardId。</summary>
+    [JsonPropertyName("cardId")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? BoardCardId { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? BoardId { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonNumberHandling(JsonNumberHandling.WriteAsString | JsonNumberHandling.AllowReadingFromString)]
+    public long? AssignmentRevision { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CommitSha { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AcceptanceCriteria { get; init; }
 
     /// <summary>Isolated working directory the agent runs in (the executor prepares it from <see cref="RepositoryId"/>). Null → the runner's default.</summary>
     public string? WorkspaceDirectory { get; init; }
