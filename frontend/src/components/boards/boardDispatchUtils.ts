@@ -1,6 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import type { BoardCardDto } from "@/api/boards";
+import type { TeamMemberSummary } from "@/api/teams";
+import { TeamPermissions } from "@/hooks/use-team-management";
 
 export const DISPATCH_EXPIRY_POLL_MS = 30_000;
 const MIN_EXPIRY_TICK_MS = 250;
@@ -169,4 +171,40 @@ export function formatBoardTimestamp(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString(undefined, { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+}
+
+/**
+ * Matches server board-dispatch member eligibility: excludes bots, deactivated accounts
+ * (`effectivePermissions: []`), and Viewers without `boards.write` (while honoring global
+ * Admin elevation reflected in `effectivePermissions`).
+ */
+export function isEligibleBoardDispatchMember(member: TeamMemberSummary): boolean {
+  if (member.isBot) return false;
+  if (member.effectivePermissions != null) {
+    return member.effectivePermissions.includes(TeamPermissions.BoardsWrite);
+  }
+  return member.role !== null && member.role !== "Viewer";
+}
+
+/**
+ * Guards async modal mutations against firing stale callbacks (`onClose`, `onDispatched`, `setError`)
+ * after the modal unmounts or switches to a different target entity ID.
+ */
+export function useModalInstanceGuard(targetIdentity?: string) {
+  const generationRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    generationRef.current += 1;
+    return () => {
+      mountedRef.current = false;
+      generationRef.current += 1;
+    };
+  }, [targetIdentity]);
+
+  return {
+    capture: () => generationRef.current,
+    isCurrent: (captured: number) => mountedRef.current && generationRef.current === captured,
+  };
 }

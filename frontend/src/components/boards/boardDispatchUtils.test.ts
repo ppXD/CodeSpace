@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 
 import type { BoardCardDto } from "@/api/boards";
+import type { TeamMemberSummary } from "@/api/teams";
+import { TeamPermissions } from "@/hooks/use-team-management";
 
 import {
   findSoonestPendingDispatchDeadlineMs,
   isCardDispatchExpired,
+  isEligibleBoardDispatchMember,
   resolveActiveAgentName,
   resolveHistoricalAgentName,
   resolveQueuedTargetLabel,
@@ -226,5 +229,56 @@ describe("boardDispatchUtils", () => {
         }),
       ),
     ).toBe("Studio Runner");
+  });
+
+  it("evaluates isEligibleBoardDispatchMember consistently with server effectivePermissions and role fallback", () => {
+    const baseMember: TeamMemberSummary = {
+      userId: "u-1",
+      name: "Alice",
+      email: "alice@example.com",
+      avatarUrl: null,
+      isBot: false,
+      role: "Member",
+      joinedAt: "2026-01-01T00:00:00Z",
+    };
+
+    // Active writer with boards.write permission.
+    expect(isEligibleBoardDispatchMember({
+      ...baseMember,
+      effectivePermissions: [TeamPermissions.BoardsWrite],
+    })).toBe(true);
+
+    // Global-Admin-elevated Viewer whose effectivePermissions includes boards.write.
+    expect(isEligibleBoardDispatchMember({
+      ...baseMember,
+      role: "Viewer",
+      effectivePermissions: [TeamPermissions.BoardsWrite],
+    })).toBe(true);
+
+    // Regular Viewer without boards.write.
+    expect(isEligibleBoardDispatchMember({
+      ...baseMember,
+      role: "Viewer",
+      effectivePermissions: [TeamPermissions.RunsControl],
+    })).toBe(false);
+
+    // Deactivated Member (server returns empty effectivePermissions array).
+    expect(isEligibleBoardDispatchMember({
+      ...baseMember,
+      role: "Member",
+      effectivePermissions: [],
+    })).toBe(false);
+
+    // Bot user is never eligible even if permissions were populated.
+    expect(isEligibleBoardDispatchMember({
+      ...baseMember,
+      isBot: true,
+      effectivePermissions: [TeamPermissions.BoardsWrite],
+    })).toBe(false);
+
+    // Legacy payload omitting effectivePermissions falls back to role check.
+    expect(isEligibleBoardDispatchMember({ ...baseMember, role: "Admin" })).toBe(true);
+    expect(isEligibleBoardDispatchMember({ ...baseMember, role: "Viewer" })).toBe(false);
+    expect(isEligibleBoardDispatchMember({ ...baseMember, role: null })).toBe(false);
   });
 });

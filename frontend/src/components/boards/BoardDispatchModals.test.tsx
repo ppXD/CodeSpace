@@ -7,6 +7,7 @@ import type { AgentInstanceDto, AgentInstancePage } from "@/api/agentInstances";
 import type { BoardCardDto } from "@/api/boards";
 import { ApiError } from "@/api/request";
 import type { TeamMemberSummary } from "@/api/teams";
+import { TeamPermissions } from "@/hooks/use-team-management";
 
 const {
   dispatchCardMutate,
@@ -387,6 +388,100 @@ describe("DispatchCardModal", () => {
     expect(screen.getByText(/Only cards in Pending dispatch can be dispatched/i)).toBeInTheDocument();
     expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("excludes deactivated members, bots, and regular Viewers from Target member picker while keeping global-admin Viewers and flagging stale assignees", () => {
+    membersState.data = [
+      {
+        userId: "u-alice",
+        name: "Alice Chen",
+        email: "alice@example.com",
+        avatarUrl: null,
+        isBot: false,
+        role: "Admin",
+        effectivePermissions: [TeamPermissions.BoardsWrite],
+        joinedAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        userId: "u-grace",
+        name: "Grace AdminViewer",
+        email: "grace@example.com",
+        avatarUrl: null,
+        isBot: false,
+        role: "Viewer",
+        effectivePermissions: [TeamPermissions.BoardsWrite],
+        joinedAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        userId: "u-vic",
+        name: "Vic Viewer",
+        email: "vic@example.com",
+        avatarUrl: null,
+        isBot: false,
+        role: "Viewer",
+        effectivePermissions: [],
+        joinedAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        userId: "u-dana",
+        name: "Dana Deactivated",
+        email: "dana@example.com",
+        avatarUrl: null,
+        isBot: false,
+        role: "Member",
+        effectivePermissions: [],
+        joinedAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        userId: "u-bot",
+        name: "CI Bot",
+        email: "bot@example.com",
+        avatarUrl: null,
+        isBot: true,
+        role: "Member",
+        effectivePermissions: null,
+        joinedAt: "2026-01-01T00:00:00Z",
+      },
+    ];
+
+    renderWithQuery(
+      <DispatchCardModal
+        card={makeCard({ assigneeUserId: "u-dana" })}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText(/Only active members with board write access can receive dispatches/i)).toBeInTheDocument();
+    expect(screen.getByText(/previous assignee is no longer an eligible team member/i)).toBeInTheDocument();
+    expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "Target member" }));
+    expect(screen.getByRole("option", { name: /Alice Chen/i })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Grace AdminViewer/i })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Vic Viewer/i })).toBeNull();
+    expect(screen.queryByRole("option", { name: /Dana Deactivated/i })).toBeNull();
+    expect(screen.queryByRole("option", { name: /CI Bot/i })).toBeNull();
+  });
+
+  it("suppresses stale onDispatched and onClose callbacks if DispatchCardModal unmounts while request is in flight", async () => {
+    let resolveDispatch!: (value: unknown) => void;
+    dispatchCardMutate.mockImplementationOnce(() => new Promise((resolve) => { resolveDispatch = resolve; }));
+
+    const onClose = vi.fn();
+    const onDispatched = vi.fn();
+    const { unmount } = renderWithQuery(
+      <DispatchCardModal card={makeCard()} onClose={onClose} onDispatched={onDispatched} />,
+    );
+
+    fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dispatch" }));
+    unmount();
+
+    resolveDispatch({ executionRequestId: "late-req" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onDispatched).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });
 
 describe("CloseCardDispatchModal", () => {
@@ -490,5 +585,30 @@ describe("CloseCardDispatchModal", () => {
       expect(closeCardDispatchMutate).toHaveBeenCalledTimes(1);
     });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("suppresses stale onClosed and onClose callbacks if CloseCardDispatchModal unmounts while request is in flight", async () => {
+    let resolveClose!: (value: unknown) => void;
+    closeCardDispatchMutate.mockImplementationOnce(() => new Promise((resolve) => { resolveClose = resolve; }));
+
+    const onClose = vi.fn();
+    const onClosed = vi.fn();
+    const { unmount } = renderWithQuery(
+      <CloseCardDispatchModal
+        card={makeCard({ dispatchManaged: true, currentExecutionRequestId: "req-1" })}
+        onClose={onClose}
+        onClosed={onClosed}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText(/Close reason/i), { target: { value: "Canceling" } });
+    fireEvent.click(screen.getByRole("button", { name: "Close dispatch" }));
+    unmount();
+
+    resolveClose({ executionRequestId: "req-1", closeReason: "Canceling" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(onClosed).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });

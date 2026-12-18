@@ -15,7 +15,11 @@ import { Combo, type Option } from "@/components/common/Combo";
 import { useBoardMutations } from "@/hooks/use-boards";
 import { useTeamMembers } from "@/hooks/use-team-members";
 
-import { DISPATCH_TIMEOUT_OPTIONS } from "./boardDispatchUtils";
+import {
+  DISPATCH_TIMEOUT_OPTIONS,
+  isEligibleBoardDispatchMember,
+  useModalInstanceGuard,
+} from "./boardDispatchUtils";
 import { ModalShell } from "./BoardModals";
 
 const MAX_INSTANCE_PAGES = 5;
@@ -92,6 +96,7 @@ export function DispatchCardModal({
   onDispatched?: (result: DispatchBoardCardResult) => void;
 }) {
   const { dispatchCard } = useBoardMutations();
+  const modalGuard = useModalInstanceGuard(card.id);
 
   const [scopeCardId, setScopeCardId] = useState(card.id);
   const [targetMode, setTargetMode] = useState<BoardDispatchTargetMode>(() => initialTargetMode(card));
@@ -135,15 +140,20 @@ export function DispatchCardModal({
     retry: false,
   });
 
-  const memberOptions: Option[] = useMemo(
-    () =>
-      (membersQuery.data ?? []).map((m) => ({
+  const { memberOptions, hasIneligibleMembers } = useMemo(() => {
+    const allMembers = membersQuery.data ?? [];
+    const eligible = allMembers
+      .filter(isEligibleBoardDispatchMember)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return {
+      memberOptions: eligible.map((m) => ({
         value: m.userId,
         label: m.name,
         desc: m.email,
-      })),
-    [membersQuery.data],
-  );
+      })) as Option[],
+      hasIneligibleMembers: allMembers.some((m) => !m.isBot && !isEligibleBoardDispatchMember(m)),
+    };
+  }, [membersQuery.data]);
 
   const instanceOptions: Option[] = useMemo(
     () =>
@@ -263,13 +273,16 @@ export function DispatchCardModal({
       ...(targetMode === "Builtin" && model.trim() ? { model: model.trim() } : {}),
     };
 
+    const reqGen = modalGuard.capture();
     submittingRef.current = true;
     try {
       const result = await dispatchCard.mutateAsync({ cardId: card.id, input });
+      if (!modalGuard.isCurrent(reqGen)) return;
       idempotencyRef.current = null;
       onDispatched?.(result);
       onClose();
     } catch (err) {
+      if (!modalGuard.isCurrent(reqGen)) return;
       if (err instanceof ApiError) {
         if (err.status === 409) {
           setError({
@@ -424,6 +437,11 @@ export function DispatchCardModal({
             )}
             {!membersQuery.isLoading && !membersQuery.isError && memberOptions.length === 0 && (
               <span className="wf-form-help">No eligible team members found in this team.</span>
+            )}
+            {hasIneligibleMembers && (
+              <span className="wf-form-help">
+                Only active members with board write access can receive dispatches.
+              </span>
             )}
           </div>
         )}
@@ -589,6 +607,7 @@ export function CloseCardDispatchModal({
   onClosed?: (result: CloseBoardCardDispatchResult) => void;
 }) {
   const { closeCardDispatch } = useBoardMutations();
+  const modalGuard = useModalInstanceGuard(card.id);
 
   const [scopeCardId, setScopeCardId] = useState(card.id);
   const [initialRequestId, setInitialRequestId] = useState(card.currentExecutionRequestId ?? null);
@@ -626,6 +645,7 @@ export function CloseCardDispatchModal({
       return;
     }
 
+    const reqGen = modalGuard.capture();
     submittingRef.current = true;
     try {
       const result = await closeCardDispatch.mutateAsync({
@@ -636,9 +656,11 @@ export function CloseCardDispatchModal({
           returnToPending,
         },
       });
+      if (!modalGuard.isCurrent(reqGen)) return;
       onClosed?.(result);
       onClose();
     } catch (err) {
+      if (!modalGuard.isCurrent(reqGen)) return;
       if (err instanceof ApiError) {
         setError({
           title: err.status === 409 ? "Cannot close dispatch" : "Couldn't close dispatch",
