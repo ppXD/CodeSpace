@@ -87,4 +87,24 @@ public class AgentRunExecutorMappingTests
         using var doc = System.Text.Json.JsonDocument.Parse($"{{\"session_id\":\"{sessionId}\"}}");
         return new AgentEvent { Kind = AgentEventKind.Started, Text = "Session started", Data = doc.RootElement.Clone() };
     }
+
+    [Theory]
+    [InlineData("plain line", true, false, true)]
+    [InlineData("{\"type\":\"turn.failed\"}", true, false, true)]
+    [InlineData("{\"type\":\"turn.failed\"}", false, false, true)]
+    [InlineData("{\"type\":\"turn.failed\"}\r", false, false, true)]
+    [InlineData("  {\"type\":\"turn.failed\"}  ", false, false, true)]
+    [InlineData("{\"type\":\"turn.failed\",\"pad\":\"cut-mid-field", false, false, false)]
+    [InlineData("{not valid json}", false, false, false)]
+    [InlineData("[1,2,3]", false, false, false)]
+    [InlineData("echoed key=sk-secret-head", false, false, false)]
+    [InlineData("{\"type\":\"turn.failed\"}", true, true, false)]
+    [InlineData("{\"type\":\"turn.failed\"}", false, true, false)]
+    [InlineData("", true, true, false)]
+    public void ShouldParseRawFrame_allows_complete_lines_and_complete_opening_json_objects_only(
+        string rawLine,
+        bool isComplete,
+        bool previousHadIncompleteLine,
+        bool expected) =>
+        AgentRunExecutor.ShouldParseRawFrame(rawLine, isComplete, previousHadIncompleteLine).ShouldBe(expected);
 }

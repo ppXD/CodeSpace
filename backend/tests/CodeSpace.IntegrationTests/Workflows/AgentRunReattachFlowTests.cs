@@ -1968,27 +1968,32 @@ public sealed class AgentRunReattachFlowTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task Exact_8mib_unterminated_turn_failed_with_protocol_colliding_secret_matches_across_live_and_reattach()
+    [Theory]
+    [InlineData(8 * 1024 * 1024, "")]       // exact 8 MiB JSON without trailing newline (EOF zero-byte completion)
+    [InlineData(8 * 1024 * 1024, "\n")]     // exact 8 MiB JSON + LF
+    [InlineData(8 * 1024 * 1024, "\r\n")]   // exact 8 MiB JSON + CRLF
+    [InlineData(8 * 1024 * 1024 - 1, "\r\n")] // 8 MiB - 1 JSON + CR at chunk boundary, LF in continuation frame
+    public async Task Exact_8mib_turn_failed_with_protocol_colliding_secret_matches_across_live_and_reattach_with_exact_provenance(int jsonByteLength, string trailingNewline)
     {
         if (OperatingSystem.IsWindows()) return;
 
-        // Combination boundary regression: a valid Codex turn.failed JSON padded via "pad" to EXACTLY 8 MiB with
-        // NO trailing newline, exit code 0, and workflow secret literally equal to "turn.failed".
-        // Both live execution and EOF-checkpoint re-attach must emit Error, conclude Failed, and redact every
+        // Combination boundary regression: a valid Codex turn.failed JSON padded via "pad" right up to the 8 MiB read
+        // boundary (with EOF, LF, CRLF, or split CRLF), exit code 0, and workflow secret literally equal to "turn.failed".
+        // Both live execution and EOF-checkpoint re-attach must emit Error, conclude Failed, keep exact semantic-event
+        // provenance pointing to Frame 1 (the record holding the JSON, not the terminator frame), and redact every
         // persisted artifact (events, offloaded event payload, transcript, native records, ResultJson).
-        const int exactChunk = 8 * 1024 * 1024;
+        const int readChunk = 8 * 1024 * 1024;
         const string collidingSecret = "turn.failed";
         const string jsonPrefix = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"provider aborted at turn.failed\"},\"pad\":\"";
         const string jsonSuffix = "\"}";
-        var padLength = exactChunk - System.Text.Encoding.UTF8.GetByteCount(jsonPrefix) - System.Text.Encoding.UTF8.GetByteCount(jsonSuffix);
-        var exact8MiBJson = jsonPrefix + new string('p', padLength) + jsonSuffix;
-        var exact8MiBBytes = System.Text.Encoding.UTF8.GetBytes(exact8MiBJson);
-        exact8MiBBytes.Length.ShouldBe(exactChunk);
+        var padLength = jsonByteLength - System.Text.Encoding.UTF8.GetByteCount(jsonPrefix) - System.Text.Encoding.UTF8.GetByteCount(jsonSuffix);
+        var exactJson = jsonPrefix + new string('p', padLength) + jsonSuffix;
+        var spoolBytes = System.Text.Encoding.UTF8.GetBytes(exactJson + trailingNewline);
+        System.Text.Encoding.UTF8.GetByteCount(exactJson).ShouldBe(jsonByteLength);
 
         var payloadDir = NewSpoolDir();
         var payloadPath = Path.Combine(payloadDir, "exact-8mib.json");
-        await File.WriteAllBytesAsync(payloadPath, exact8MiBBytes);
+        await File.WriteAllBytesAsync(payloadPath, spoolBytes);
 
         var teamId = await SeedTeamAsync();
         var harness = new ScriptedCodexHarness($"cat '{payloadPath}'; exit 0");
@@ -2005,7 +2010,7 @@ public sealed class AgentRunReattachFlowTests : IDisposable
             await BuildExecutor(scope, harness, nativeRecords: scope.Resolve<INativeRecordPlane>(), sealer: GatedSealer(scope, everyLiveWorkerReadsSealedPayloads: true))
                 .ExecuteAsync(liveRunId, CancellationToken.None);
 
-        // 2. Re-attach execution after the exact same 8 MiB unterminated spool was checkpointed at EOF.
+        // 2. Re-attach execution after the exact same spool was checkpointed at EOF.
         Guid reattachRunId;
         using (var scope = await WorkflowsTestSeed.BeginSeedOperatorScopeAsync(_fixture, teamId))
         {
@@ -2017,11 +2022,11 @@ public sealed class AgentRunReattachFlowTests : IDisposable
             await scope.Resolve<IAgentRunService>().MarkRunningAsync(reattachRunId, CancellationToken.None);
 
         var spoolDir = NewSpoolDir();
-        await File.WriteAllBytesAsync(Path.Combine(spoolDir, "out.log"), exact8MiBBytes);
+        await File.WriteAllBytesAsync(Path.Combine(spoolDir, "out.log"), spoolBytes);
         await File.WriteAllTextAsync(Path.Combine(spoolDir, "exit"), "0");
 
         var redactor = new SecretRedactor([collidingSecret]);
-        var prePersisted = harness.ParseEvents(exact8MiBJson)
+        var prePersisted = harness.ParseEvents(exactJson)
             .Select(ev => new AgentEvent
             {
                 Kind = ev.Kind,
@@ -2037,7 +2042,7 @@ public sealed class AgentRunReattachFlowTests : IDisposable
             ProcessId = 2147480094,
             SpoolDirectory = spoolDir,
             Deadline = DateTimeOffset.UtcNow.AddMinutes(10),
-            StdoutOffset = exactChunk,
+            StdoutOffset = spoolBytes.Length,
             InjectedKeyFingerprint = redactor.Fingerprint,
         };
 
@@ -2054,7 +2059,7 @@ public sealed class AgentRunReattachFlowTests : IDisposable
             await BuildExecutor(scope, harness, nativeRecords: scope.Resolve<INativeRecordPlane>(), sealer: GatedSealer(scope, everyLiveWorkerReadsSealedPayloads: true))
                 .ReattachAsync(_reservations[reattachRunId], CancellationToken.None);
 
-        // 3. Assert identical Error + Failed verdict and full redaction across both paths.
+        // 3. Assert identical Error + Failed verdict, exact provenance onto Frame 1, and full redaction across both paths.
         using (var scope = _fixture.BeginScope())
         {
             var svc = scope.Resolve<IAgentRunService>();
@@ -2064,7 +2069,7 @@ public sealed class AgentRunReattachFlowTests : IDisposable
             var liveRun = await svc.GetAsync(liveRunId, CancellationToken.None);
             var reattachRun = await svc.GetAsync(reattachRunId, CancellationToken.None);
 
-            liveRun.Status.ShouldBe(AgentRunStatus.Failed, "live execution must recognize exact 8 MiB unterminated turn.failed as Failed even when turn.failed is a workflow secret");
+            liveRun.Status.ShouldBe(AgentRunStatus.Failed, "live execution must recognize 8 MiB boundary turn.failed as Failed even when turn.failed is a workflow secret");
             reattachRun.Status.ShouldBe(AgentRunStatus.Failed, "re-attach must land on the exact same Failed status");
             liveRun.Error.ShouldBe("provider aborted at ***");
             reattachRun.Error.ShouldBe(liveRun.Error);
@@ -2083,14 +2088,31 @@ public sealed class AgentRunReattachFlowTests : IDisposable
                 ? System.Text.Encoding.UTF8.GetString((await artifacts.GetBytesAsync(teamId, liveTranscriptId, CancellationToken.None))!.Bytes)
                 : liveResult.Transcript;
             liveTranscript.ShouldContain(SecretRedactor.Placeholder);
-            liveTranscript.ShouldEndWith("p\"}\n", Case.Sensitive, "the terminal completion frame must flush the trailing bytes held in carry");
+            liveTranscript.TrimEnd('\r', '\n').ShouldEndWith("p\"}", Case.Sensitive, "the closing frame must flush the trailing bytes held in carry");
 
             var liveNative = await db.WorkflowRunNativeRecord.AsNoTracking()
                 .Where(r => r.AgentRunId == liveRunId)
                 .OrderBy(r => r.Ordinal)
                 .ToListAsync();
-            liveNative.ShouldNotBeEmpty();
-            liveNative[^1].IsFinal.ShouldBeTrue("the exact 8 MiB unterminated line must close with a final native record");
+            liveNative.Count.ShouldBe(2, "an 8 MiB boundary JSON line produces the opening JSON chunk followed by its closing terminator frame");
+            liveNative[0].SourceOffsetBytes.ShouldBe(0);
+            liveNative[0].SourceEndOffsetBytes.ShouldBe(readChunk);
+            liveNative[0].IsFinal.ShouldBeFalse();
+            liveNative[0].Normalization.ShouldBe(NativeRecordNormalization.Projected, "Frame 1 holds the JSON and must be normalized directly");
+            liveNative[0].Redaction.ShouldBe(NativeRecordRedaction.Masked);
+
+            liveNative[1].SourceOffsetBytes.ShouldBe(readChunk);
+            liveNative[1].SourceEndOffsetBytes.ShouldBe(spoolBytes.Length);
+            liveNative[1].IsFinal.ShouldBeTrue("the closing frame must finalize the native stream");
+            liveNative[1].Normalization.ShouldBe(NativeRecordNormalization.Unrecognized, "the empty/newline terminator frame must not be misattributed the opening JSON's event");
+
+            var liveSemantic = await db.WorkflowRunSemanticEvent.AsNoTracking()
+                .Where(e => e.AgentRunId == liveRunId)
+                .ToListAsync();
+            var errorProjection = liveSemantic.ShouldHaveSingleItem();
+            errorProjection.EventType.ShouldBe(AgentNativeRecordPump.EventTypeNamespace + "error");
+            errorProjection.ProjectionQuality.ShouldBe(SemanticProjectionQuality.Derived);
+            errorProjection.SourceNativeRecordIds.ShouldBe([liveNative[0].Id], "the derived Error projection must cite Frame 1 (holding the JSON), not the terminator frame");
 
             var persistedPayloads = new List<string> { liveRun.ResultJson ?? "", reattachRun.ResultJson ?? "", liveTranscript, reattachResult.Transcript };
             persistedPayloads.AddRange(liveNative.Select(r => r.InlinePayload ?? ""));
@@ -2105,6 +2127,165 @@ public sealed class AgentRunReattachFlowTests : IDisposable
             foreach (var payload in persistedPayloads)
                 payload.ShouldNotContain(collidingSecret, customMessage: "the protocol-colliding secret must be redacted in all persisted artifacts");
         }
+    }
+
+    [Fact]
+    public async Task Multi_chunk_split_line_preserves_opening_record_provenance_and_cross_chunk_redaction()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        // Genuine >8 MiB multi-chunk continuation (non-JSON opening chunk + secret straddling the 8 MiB boundary):
+        // Both live execution and resumed-tail re-attach must keep Frame 1's own RecordId intact (marking Frame 1
+        // Projected and citing Frame 1 in WorkflowRunSemanticEvent.SourceNativeRecordIds) rather than dropping the
+        // opening chunk's derived projection, while still redacting the split secret across the chunk boundary.
+        const int readChunk = 8 * 1024 * 1024;
+        const string secret = "sk-multichunk-provenance-secret-9a4e1c7b2d6f";
+        var redactor = new SecretRedactor([secret]);
+
+        var splitLine = new string('x', readChunk - 12) + secret + "\n";
+        const string followUpLine = "after-split-line\n";
+        var payloadDir = NewSpoolDir();
+        var livePayloadPath = Path.Combine(payloadDir, "split-live.log");
+        await File.WriteAllBytesAsync(livePayloadPath, System.Text.Encoding.UTF8.GetBytes(splitLine + followUpLine));
+
+        var teamId = await SeedTeamAsync();
+        var credId = await SeedModelCredentialAsync(teamId, "scripted-provider", secret);
+
+        // 1. Live execution through ExecuteAsync.
+        var liveRunId = await CreateRunWithCredentialAsync(teamId, credId);
+        var liveHarness = new ProjectingHarness("scripted-provider", "SCRIPTED_MODEL_KEY", script: $"cat '{livePayloadPath}'; exit 0");
+        using (var scope = _fixture.BeginScope())
+            await BuildExecutor(scope, liveHarness, nativeRecords: scope.Resolve<INativeRecordPlane>())
+                .ExecuteAsync(liveRunId, CancellationToken.None);
+
+        // 2. Resumed tail through ReattachAsync after a clean line-boundary checkpoint ("before-crash\n").
+        var reattachRunId = await CreateRunWithCredentialAsync(teamId, credId);
+        using (var scope = _fixture.BeginScope())
+            await scope.Resolve<IAgentRunService>().MarkRunningAsync(reattachRunId, CancellationToken.None);
+
+        const string preCrashLine = "before-crash\n";
+        var checkpointOffset = System.Text.Encoding.UTF8.GetByteCount(preCrashLine);
+        var spoolDir = NewSpoolDir();
+        await File.WriteAllBytesAsync(Path.Combine(spoolDir, "out.log"), System.Text.Encoding.UTF8.GetBytes(preCrashLine + splitLine + followUpLine));
+        await File.WriteAllTextAsync(Path.Combine(spoolDir, "exit"), "0");
+
+        var reattachHandle = new SandboxHandle
+        {
+            Kind = LocalProcessRunner.LocalKind,
+            ProcessId = 2147480095,
+            SpoolDirectory = spoolDir,
+            Deadline = DateTimeOffset.UtcNow.AddMinutes(10),
+            StdoutOffset = checkpointOffset,
+            InjectedKeyFingerprint = redactor.Fingerprint,
+        };
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var svc = scope.Resolve<IAgentRunService>();
+            var plane = scope.Resolve<INativeRecordPlane>();
+            await svc.SetRunnerHandleAsync(reattachRunId, JsonSerializer.Serialize(reattachHandle, AgentJson.Options), CancellationToken.None);
+
+            // Capture the pre-crash line onto the real native plane so ReattachAsync reopens the execution at checkpointOffset.
+            var pump = await AgentNativeRecordPump.OpenAsync(
+                plane,
+                new NativeRecordCaptureRequest
+                {
+                    TeamId = teamId,
+                    AgentRunId = reattachRunId,
+                    HarnessTypeKey = AgentNativeRecordPump.HarnessTypeKeyOf(liveHarness),
+                    ModelCallObservationCoverage = AgentNativeRecordPump.ModelCallObservationCoverageOf(liveHarness),
+                    RunnerKind = LocalProcessRunner.LocalKind,
+                    RunnerLocatorJson = JsonSerializer.Serialize(new { spoolDirectory = spoolDir }, AgentJson.Options),
+                    WorkerFenceEpoch = 1,
+                    Channel = NativeRecordChannel.Stdout,
+                },
+                redactor,
+                NullLogger.Instance,
+                CancellationToken.None);
+
+            var preFrames = new List<SandboxOutputFrame>();
+            LocalProcessRunner.ReplayFrames(spoolDir, checkpointOffset, preFrames.Add, CancellationToken.None);
+            foreach (var frame in preFrames)
+            {
+                var captured = await pump.CaptureAsync(frame, frame.Text, liveHarness, CancellationToken.None);
+                foreach (var ev in captured.Events) pump.Project(captured, ev);
+            }
+            await pump.FlushAsync(CancellationToken.None);
+
+            await scope.Resolve<CodeSpaceDbContext>().Database.ExecuteSqlInterpolatedAsync($"UPDATE agent_run SET lease_expires_at = clock_timestamp() - interval '1 hour' WHERE id = {reattachRunId}");
+            _reservations[reattachRunId] = (await svc.ReserveReattachAsync(reattachRunId, CancellationToken.None)).ShouldNotBeNull();
+        }
+
+        using (var scope = _fixture.BeginScope())
+            await BuildExecutor(scope, liveHarness, nativeRecords: scope.Resolve<INativeRecordPlane>())
+                .ReattachAsync(_reservations[reattachRunId], CancellationToken.None);
+
+        // 3. Verify opening-chunk provenance and cross-chunk secret redaction for BOTH live and re-attach.
+        async Task AssertSplitProvenanceAndRedactionAsync(Guid runId, long splitStartOffset, string label)
+        {
+            using var scope = _fixture.BeginScope();
+            var svc = scope.Resolve<IAgentRunService>();
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            var artifacts = scope.Resolve<CodeSpace.Core.Services.Workflows.Artifacts.IArtifactStore>();
+
+            var run = await svc.GetAsync(runId, CancellationToken.None);
+            run.Status.ShouldBe(AgentRunStatus.Succeeded, $"{label}: {run.Error}");
+
+            var nativeRecords = await db.WorkflowRunNativeRecord.AsNoTracking()
+                .Where(r => r.AgentRunId == runId)
+                .OrderBy(r => r.SourceOffsetBytes)
+                .ThenBy(r => r.Ordinal)
+                .ToListAsync();
+            var openingRecord = nativeRecords.Single(r => r.SourceOffsetBytes == splitStartOffset);
+            var continuationRecord = nativeRecords.Single(r => r.SourceOffsetBytes == splitStartOffset + readChunk);
+
+            openingRecord.IsFinal.ShouldBeFalse($"{label}: opening chunk of >8 MiB line is incomplete");
+            openingRecord.Normalization.ShouldBe(NativeRecordNormalization.Projected, $"{label}: opening chunk must be normalized immediately, not left Unrecognized");
+            continuationRecord.IsFinal.ShouldBeTrue($"{label}: continuation chunk closes the >8 MiB line");
+            continuationRecord.Normalization.ShouldBe(NativeRecordNormalization.Projected, $"{label}: continuation chunk must also be normalized");
+
+            var semanticEvents = await db.WorkflowRunSemanticEvent.AsNoTracking()
+                .Where(e => e.AgentRunId == runId)
+                .ToListAsync();
+            semanticEvents.ShouldContain(
+                e => e.EventType == AgentNativeRecordPump.EventTypeNamespace + "assistant-message"
+                    && e.ProjectionQuality == SemanticProjectionQuality.Derived
+                    && e.SourceNativeRecordIds.SequenceEqual(new[] { openingRecord.Id }),
+                $"{label}: opening chunk's derived semantic projection must cite Frame 1's RecordId instead of being dropped");
+            semanticEvents.ShouldContain(
+                e => e.EventType == AgentNativeRecordPump.EventTypeNamespace + "assistant-message"
+                    && e.ProjectionQuality == SemanticProjectionQuality.Derived
+                    && e.SourceNativeRecordIds.SequenceEqual(new[] { continuationRecord.Id }),
+                $"{label}: continuation chunk's derived semantic projection must cite Frame 2's RecordId");
+
+            var result = JsonSerializer.Deserialize<AgentRunResult>(run.ResultJson!, AgentJson.Options).ShouldNotBeNull();
+            var transcript = result.TranscriptArtifactId is { } transcriptId
+                ? System.Text.Encoding.UTF8.GetString((await artifacts.GetBytesAsync(teamId, transcriptId, CancellationToken.None))!.Bytes)
+                : result.Transcript;
+            transcript.ShouldContain(SecretRedactor.Placeholder);
+            transcript.ShouldContain("after-split-line");
+
+            var events = await svc.GetEventsAsync(runId, teamId, 0, CancellationToken.None);
+            events.ShouldContain(e => e.Text == "after-split-line");
+
+            var persistedTexts = new List<string> { transcript, run.ResultJson ?? "" };
+            persistedTexts.AddRange(nativeRecords.Select(r => r.InlinePayload ?? ""));
+            foreach (var ev in events)
+            {
+                persistedTexts.Add(ev.Text ?? "");
+                persistedTexts.Add(ev.DataJson ?? "");
+                if (ev.DataArtifactId is { } dataArtifactId)
+                    persistedTexts.Add(System.Text.Encoding.UTF8.GetString((await artifacts.GetBytesAsync(teamId, dataArtifactId, CancellationToken.None))!.Bytes));
+            }
+
+            foreach (var payload in persistedTexts)
+                for (var start = 0; start + 6 <= secret.Length; start++)
+                    payload.Contains(secret.Substring(start, 6), StringComparison.Ordinal)
+                        .ShouldBeFalse($"{label}: no fragment of the split secret ('{secret.Substring(start, 6)}') may leak into any persisted artifact");
+        }
+
+        await AssertSplitProvenanceAndRedactionAsync(liveRunId, splitStartOffset: 0, label: "live");
+        await AssertSplitProvenanceAndRedactionAsync(reattachRunId, splitStartOffset: checkpointOffset, label: "reattach");
     }
 
     private sealed class SingleRunnerRegistry(ISandboxRunner runner) : ISandboxRunnerRegistry
