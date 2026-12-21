@@ -68,7 +68,7 @@ public class Startup
         // widening all live in CorsPolicyExtension.
         services.AddCorsPolicy(Configuration, Environment);
 
-        services.AddOpenApi();
+        // services.AddOpenApi();
         services.AddHttpContextAccessor();
         // OAuth clients (GitHub / GitLab) and any future outbound HTTP consumer go through
         // IHttpClientFactory so we get proper socket lifecycle management + connection pool reuse.
@@ -163,7 +163,7 @@ public class Startup
             endpoints.MapHealthChecks("/health", new HealthCheckOptions { ResponseWriter = HealthResponseWriter.WriteAsync }).AllowAnonymous();
 
             endpoints.MapControllers();
-            if (env.IsDevelopment()) endpoints.MapOpenApi();
+            // if (env.IsDevelopment()) endpoints.MapOpenApi();
 
             // A path this server does not serve answers 404, not 401. The global FallbackPolicy
             // requires an authenticated user for any endpoint without an explicit [Authorize] --
