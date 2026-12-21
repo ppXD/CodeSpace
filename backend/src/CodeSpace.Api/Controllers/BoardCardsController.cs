@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using CodeSpace.Messages.Commands.Boards;
 using CodeSpace.Messages.Queries.Boards;
 using MediatR;
 using Microsoft.AspNetCore.Mvc;
@@ -29,6 +30,26 @@ public class BoardCardsController : ControllerBase
     {
         var result = await _mediator.Send(new GetBoardCardDetailQuery { CardId = cardId }, cancellationToken).ConfigureAwait(false);
         return result == null ? NotFound() : Ok(result);
+    }
+
+    [HttpPost("{cardId:guid}/dispatch")]
+    public async Task<IActionResult> Dispatch(
+        [FromRoute] Guid cardId,
+        [FromBody] DispatchBoardCardCommand command,
+        CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(command with { CardId = cardId }, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
+
+    [HttpPost("{cardId:guid}/dispatch/close")]
+    public async Task<IActionResult> CloseDispatch(
+        [FromRoute] Guid cardId,
+        [FromBody] CloseBoardCardDispatchCommand command,
+        CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(command with { CardId = cardId }, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
     }
 
     /// <summary>

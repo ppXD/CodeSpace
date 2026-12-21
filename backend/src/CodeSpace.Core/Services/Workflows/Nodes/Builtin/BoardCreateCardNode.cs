@@ -8,10 +8,12 @@ namespace CodeSpace.Core.Services.Workflows.Nodes.Builtin;
 public sealed class BoardCreateCardNode : INodeRuntime
 {
     private readonly IBoardService _boardService;
+    private readonly IBoardCardDispatchService? _dispatchService;
 
-    public BoardCreateCardNode(IBoardService boardService)
+    public BoardCreateCardNode(IBoardService boardService, IBoardCardDispatchService? dispatchService = null)
     {
         _boardService = boardService;
+        _dispatchService = dispatchService;
     }
 
     public string TypeKey => "board.create_card";
@@ -46,7 +48,17 @@ public sealed class BoardCreateCardNode : INodeRuntime
                 "sourceId": { "type": "string", "description": "Stable external event ID. Creating again with the same sourceType + sourceId returns the existing card(s) instead of duplicating them (deduplicated = true)." },
                 "sourceUrl": { "type": "string", "description": "Optional link back to the external item." },
                 "repositoryId": { "type": "string", "format": "uuid", "x-selector": "repository", "description": "Optional linked repository." },
-                "assigneeUserId": { "type": "string", "format": "uuid", "x-selector": "user", "description": "Optional assigned team member." }
+                "assigneeUserId": { "type": "string", "format": "uuid", "x-selector": "user", "description": "Optional assigned team member." },
+                "dispatchMode": { "type": "string", "enum": ["Member", "Instance", "Builtin"], "x-enumLabels": { "Member": "Member", "Instance": "Agent instance", "Builtin": "Built-in" }, "description": "Optional WP5 dispatch mode to atomically dispatch the created card(s)." },
+                "targetAgentInstanceId": { "type": "string", "format": "uuid", "description": "Optional target agent instance UUID (required for Instance mode)." },
+                "executionRequestId": { "type": "string", "format": "uuid", "description": "Optional stable execution request ID for idempotent WP5 dispatch (single card only)." },
+                "dispatchDeadlineAt": { "type": "string", "format": "date-time", "description": "Optional ISO-8601 dispatch deadline timestamp." },
+                "dispatchTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Optional WP5 dispatch window in seconds when dispatchDeadlineAt is omitted." },
+                "commitSha": { "type": "string", "description": "Optional pinned git commit SHA (requires repositoryId)." },
+                "acceptanceCriteria": { "type": "string", "x-long": true, "description": "Optional acceptance criteria forwarded to the WP5 executor." },
+                "agentDefinitionId": { "type": "string", "format": "uuid", "x-selector": "agent", "description": "Select a team Agent with dispatchMode set to Builtin. Leave harness and model empty to use the Agent's configuration." },
+                "harness": { "type": "string", "description": "Optional harness override for Builtin mode." },
+                "model": { "type": "string", "description": "Optional model override for Builtin mode." }
               },
               "required": ["boardId", "title"]
             }
@@ -60,7 +72,11 @@ public sealed class BoardCreateCardNode : INodeRuntime
                 "cardId": { "type": "string", "format": "uuid" },
                 "cardIds": { "type": "array", "items": { "type": "string", "format": "uuid" } },
                 "count": { "type": "integer" },
-                "deduplicated": { "type": "boolean", "description": "True when cards for the same sourceType + sourceId already existed and were returned instead of created." }
+                "deduplicated": { "type": "boolean", "description": "True when cards for the same sourceType + sourceId already existed and were returned instead of created." },
+                "dispatches": { "type": "array", "items": { "type": "object" } },
+                "executionRequestId": { "type": ["string", "null"], "format": "uuid" },
+                "assignmentRevision": { "type": ["integer", "null"] },
+                "agentRunId": { "type": ["string", "null"], "format": "uuid" }
               }
             }
             """),
@@ -110,10 +126,12 @@ public sealed class BoardCreateCardNode : INodeRuntime
             return NodeResult.Fail(sourceIdError!);
         if (!BoardNodeHelpers.TryReadOptionalHttpUrl(context, "sourceUrl", out var sourceUrl, out var sourceUrlError, failOnBoundEmpty: true))
             return NodeResult.Fail(sourceUrlError!);
+        if (!BoardDispatchInputReader.TryRead(context, assigneeUserId, out var dispatchInput, out var dispatchError))
+            return NodeResult.Fail(dispatchError!);
 
         try
         {
-            var result = await _boardService.CreateCardAsync(teamId, new CreateBoardCardInput
+            var createInput = new CreateBoardCardInput
             {
                 BoardId = boardId,
                 Title = title,
@@ -126,7 +144,36 @@ public sealed class BoardCreateCardNode : INodeRuntime
                 SourceUrl = sourceUrl,
                 RepositoryId = repositoryId,
                 AssigneeUserId = assigneeUserId,
-            }, BoardNodeHelpers.WorkflowActor(context), cancellationToken).ConfigureAwait(false);
+            };
+
+            if (dispatchInput != null)
+            {
+                if (_dispatchService == null)
+                    return NodeResult.Fail("WP5 board dispatch service is not configured.");
+
+                var combined = await _dispatchService.CreateAndDispatchCardsAsync(
+                    teamId,
+                    createInput,
+                    dispatchInput,
+                    BoardNodeHelpers.WorkflowActor(context),
+                    cancellationToken).ConfigureAwait(false);
+                var firstDispatch = combined.Dispatches.FirstOrDefault();
+                return NodeResult.Ok(new Dictionary<string, JsonElement>
+                {
+                    ["card"] = BoardNodeHelpers.ToElement(combined.Created.Card),
+                    ["cards"] = BoardNodeHelpers.ToElement(combined.Created.Cards),
+                    ["cardId"] = BoardNodeHelpers.ToElement(combined.Created.Card.Id),
+                    ["cardIds"] = BoardNodeHelpers.ToElement(combined.Created.Cards.Select(c => c.Id).ToList()),
+                    ["count"] = BoardNodeHelpers.ToElement(combined.Created.Cards.Count),
+                    ["deduplicated"] = BoardNodeHelpers.ToElement(combined.Created.Deduplicated),
+                    ["dispatches"] = BoardNodeHelpers.ToElement(combined.Dispatches),
+                    ["executionRequestId"] = BoardNodeHelpers.ToElement(firstDispatch?.ExecutionRequestId),
+                    ["assignmentRevision"] = BoardNodeHelpers.ToElement(firstDispatch?.AssignmentRevision),
+                    ["agentRunId"] = BoardNodeHelpers.ToElement(firstDispatch?.AgentRunId),
+                });
+            }
+
+            var result = await _boardService.CreateCardAsync(teamId, createInput, BoardNodeHelpers.WorkflowActor(context), cancellationToken).ConfigureAwait(false);
 
             return NodeResult.Ok(new Dictionary<string, JsonElement>
             {

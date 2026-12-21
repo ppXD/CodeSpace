@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { BoardCardDto } from "@/api/boards";
 
@@ -38,6 +38,18 @@ function makeCard(overrides: Partial<BoardCardDto>): BoardCardDto {
 }
 
 describe("BoardColumns", () => {
+  it.each(["PendingDispatch", "InProgress", "PendingReview", "Done"] as const)(
+    "shows the assigned Builtin snapshot instead of the old worker in %s", (status) => {
+      const card = makeCard({
+        status, dispatchManaged: true, dispatchMode: "Builtin", currentExecutionRequestId: "req-1",
+        agentDefinitionId: "a1", agentDefinitionName: "API Reviewer", lastAgentName: "Previous worker",
+      });
+      render(<BoardColumns cards={[card]} selectedCardId={null} onSelectCard={vi.fn()} />);
+      expect(screen.getByText("API Reviewer")).toBeInTheDocument();
+      expect(screen.queryByText("Previous worker")).not.toBeInTheDocument();
+    },
+  );
+
   it("renders all 4 fixed columns and places cards by status without drag-and-drop", () => {
     const onSelect = vi.fn();
     const cards: BoardCardDto[] = [
@@ -166,5 +178,162 @@ describe("BoardColumns", () => {
     // Done card still shows the agent that handled it.
     const doneCard = screen.getByText("Completed card").closest("button")!;
     expect(doneCard.textContent).toContain("Review Bot");
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("renders WP5 working animation, agent fallbacks, queued targets, expired badge, and live clock expiration flip", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-18T10:00:00Z"));
+
+    const cards: BoardCardDto[] = [
+      makeCard({
+        id: "wp5-pending-expiring",
+        cardNumber: 20,
+        title: "Expiring instance card",
+        status: "PendingDispatch",
+        dispatchManaged: true,
+        currentExecutionRequestId: "req-exp",
+        dispatchMode: "Instance",
+        targetAgentInstanceName: "Alice MacBook",
+        dispatchDeadlineAt: "2026-12-18T10:00:15Z",
+      }),
+      makeCard({
+        id: "wp5-pending-builtin",
+        cardNumber: 21,
+        title: "Already expired builtin",
+        status: "PendingDispatch",
+        dispatchManaged: true,
+        currentExecutionRequestId: "req-old",
+        dispatchMode: "Builtin",
+        dispatchDeadlineAt: "2026-12-18T09:59:00Z",
+      }),
+      makeCard({
+        id: "wp5-closed-past",
+        cardNumber: 22,
+        title: "Closed WP5 dispatch",
+        status: "PendingDispatch",
+        dispatchManaged: true,
+        currentExecutionRequestId: null,
+        dispatchMode: "Member",
+        assigneeUserName: "Alice",
+        dispatchDeadlineAt: "2026-12-18T09:00:00Z",
+      }),
+      makeCard({
+        id: "wp5-working-instance",
+        cardNumber: 23,
+        title: "Working WP5 instance",
+        status: "InProgress",
+        dispatchManaged: true,
+        activeLease: null,
+        dispatchMode: "Instance",
+        targetAgentInstanceName: "Studio Runner",
+      }),
+      makeCard({
+        id: "wp5-working-builtin",
+        cardNumber: 24,
+        title: "Working WP5 builtin",
+        status: "InProgress",
+        dispatchManaged: true,
+        activeLease: null,
+        dispatchMode: "Builtin",
+      }),
+      makeCard({
+        id: "wp5-working-fallback",
+        cardNumber: 25,
+        title: "Working WP5 generic",
+        status: "InProgress",
+        dispatchManaged: true,
+        activeLease: null,
+      }),
+      makeCard({
+        id: "wp5-review-fallback",
+        cardNumber: 26,
+        title: "Review fallback",
+        status: "PendingReview",
+        dispatchManaged: true,
+        lastAgentName: null,
+        targetAgentInstanceName: "Fallback Runner",
+      }),
+    ];
+
+    render(<BoardColumns cards={cards} selectedCardId={null} onSelectCard={vi.fn()} />);
+
+    // Unexpired WP5 pending card shows target instance name with muted avatar, no expired badge yet.
+    const expiringBtn = screen.getByText("Expiring instance card").closest("button")!;
+    expect(expiringBtn.textContent).toContain("Alice MacBook");
+    expect(expiringBtn).not.toHaveAttribute("data-dispatch-expired");
+    expect(expiringBtn.querySelector(".brd-agent-avatar[data-muted='true']")).not.toBeNull();
+
+    // Already expired builtin card shows Builtin agent + Dispatch expired badge.
+    const expiredBuiltinBtn = screen.getByText("Already expired builtin").closest("button")!;
+    expect(expiredBuiltinBtn.textContent).toContain("Builtin agent");
+    expect(expiredBuiltinBtn.textContent).toContain("Dispatch expired");
+    expect(expiredBuiltinBtn).toHaveAttribute("data-dispatch-expired", "true");
+
+    // Closed WP5 dispatch (currentExecutionRequestId: null) must NOT show Dispatch expired or Queued for Alice's agent.
+    const closedBtn = screen.getByText("Closed WP5 dispatch").closest("button")!;
+    expect(closedBtn).not.toHaveAttribute("data-dispatch-expired");
+    expect(closedBtn.textContent).not.toContain("Dispatch expired");
+    expect(closedBtn.textContent).not.toContain("Alice's agent");
+    expect(closedBtn.querySelector("[title^='Queued for']")).toBeNull();
+
+    // InProgress WP5 cards get working animation, activity bar, Working pill, and exact name resolution.
+    const workingInstanceBtn = screen.getByText("Working WP5 instance").closest("button")!;
+    expect(workingInstanceBtn).toHaveAttribute("data-working", "true");
+    expect(workingInstanceBtn.querySelector(".brd-card-activity")).not.toBeNull();
+    expect(workingInstanceBtn.querySelector(".brd-agent-avatar[data-working='true']")).not.toBeNull();
+    expect(workingInstanceBtn.textContent).toContain("Studio Runner");
+    expect(workingInstanceBtn.textContent).toContain("Working");
+
+    expect(screen.getByText("Working WP5 builtin").closest("button")!.textContent).toContain("Builtin agent");
+    expect(screen.getByText("Working WP5 generic").closest("button")!.textContent).toContain("Dispatched agent");
+
+    // PendingReview falls back to targetAgentInstanceName when lastAgentName is absent.
+    expect(screen.getByText("Review fallback").closest("button")!.textContent).toContain("Fallback Runner");
+
+    // Advance clock past 10:00:15Z -> expiring card flips automatically to Dispatch expired without reload!
+    act(() => {
+      vi.advanceTimersByTime(16_000);
+    });
+    expect(expiringBtn).toHaveAttribute("data-dispatch-expired", "true");
+    expect(expiringBtn.textContent).toContain("Dispatch expired");
+  });
+
+  it("triggers justClaimed pulse when a WP5 card transitions from PendingDispatch into InProgress", () => {
+    vi.useFakeTimers();
+    const pendingCard = makeCard({
+      id: "wp5-claim",
+      cardNumber: 30,
+      title: "Claimed by WP5",
+      status: "PendingDispatch",
+      dispatchManaged: true,
+      dispatchMode: "Instance",
+      targetAgentInstanceName: "Alice Mac",
+    });
+
+    const { rerender } = render(
+      <BoardColumns cards={[pendingCard]} selectedCardId={null} onSelectCard={vi.fn()} />,
+    );
+    expect(screen.getByText("Claimed by WP5").closest("button")).not.toHaveAttribute("data-just-claimed");
+
+    rerender(
+      <BoardColumns
+        cards={[{ ...pendingCard, status: "InProgress", currentAgentRunId: "run-1" }]}
+        selectedCardId={null}
+        onSelectCard={vi.fn()}
+      />,
+    );
+
+    const tile = screen.getByText("Claimed by WP5").closest("button")!;
+    expect(tile).toHaveAttribute("data-working", "true");
+    expect(tile).toHaveAttribute("data-just-claimed", "true");
+
+    act(() => {
+      vi.advanceTimersByTime(1000);
+    });
+    expect(tile).not.toHaveAttribute("data-just-claimed");
   });
 });

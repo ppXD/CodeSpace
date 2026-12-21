@@ -255,6 +255,7 @@ public static class BoardCardWaitEvaluator
         foreach (var ev in events)
         {
             if (ev.CreatedDate <= deadlineAt) continue;
+            if (IsHistoryOnlyEvent(ev.PayloadJson)) continue;
 
             if (string.Equals(ev.EventType, "Delivered", StringComparison.OrdinalIgnoreCase))
                 return true;
@@ -297,6 +298,7 @@ public static class BoardCardWaitEvaluator
 
         foreach (var ev in ordered)
         {
+            if (IsHistoryOnlyEvent(ev.PayloadJson)) continue;
             if (string.Equals(ev.EventType, "StatusChanged", StringComparison.OrdinalIgnoreCase))
             {
                 var target = TryReadStringProperty(ev.PayloadJson, "to");
@@ -488,6 +490,22 @@ public static class BoardCardWaitEvaluator
                 return true;
             }
             return false;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsHistoryOnlyEvent(string? payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            return doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("historyOnly", out var prop)
+                && prop.ValueKind == JsonValueKind.True;
         }
         catch (JsonException)
         {

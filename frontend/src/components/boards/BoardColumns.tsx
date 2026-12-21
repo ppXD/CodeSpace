@@ -1,8 +1,34 @@
+import { useEffect, useRef, useState } from "react";
+
 import { Ic } from "@/_imported/ai-code-space/icons";
 import type { BoardCardDto, BoardCardStatus } from "@/api/boards";
 
 import { AgentAvatar } from "./AgentAvatar";
 import { BOARD_COLUMNS } from "./boardColumnsMeta";
+import {
+  formatBoardTimestamp,
+  isCardDispatchExpired,
+  resolveActiveAgentName,
+  resolveHistoricalAgentName,
+  resolveQueuedTargetLabel,
+  useDispatchExpirationNow,
+} from "./boardDispatchUtils";
+
+const CLAIM_PULSE_DURATION_MS = 900;
+
+function buildStatusSnapshot(cards: readonly BoardCardDto[]): Record<string, BoardCardStatus> {
+  const snapshot: Record<string, BoardCardStatus> = {};
+  for (const card of cards) snapshot[card.id] = card.status;
+  return snapshot;
+}
+
+function statusSnapshotEquals(prev: Record<string, BoardCardStatus>, cards: readonly BoardCardDto[]): boolean {
+  if (Object.keys(prev).length !== cards.length) return false;
+  for (const card of cards) {
+    if (prev[card.id] !== card.status) return false;
+  }
+  return true;
+}
 
 export function BoardColumns({
   cards,
@@ -17,6 +43,64 @@ export function BoardColumns({
   unreadCardIds?: ReadonlySet<string>;
   justClaimedIds?: ReadonlySet<string>;
 }) {
+  const nowMs = useDispatchExpirationNow(cards);
+
+  // When a parent does not pass `justClaimedIds` (e.g. standalone BoardColumns), still detect live
+  // PendingDispatch -> InProgress transitions locally so both legacy and WP5 claims pulse smoothly.
+  const [prevStatuses, setPrevStatuses] = useState<Record<string, BoardCardStatus>>(() => buildStatusSnapshot(cards));
+  const [localJustClaimedIds, setLocalJustClaimedIds] = useState<ReadonlySet<string>>(() => new Set());
+  const claimTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+
+  if (justClaimedIds === undefined && !statusSnapshotEquals(prevStatuses, cards)) {
+    const newlyClaimed: string[] = [];
+    for (const card of cards) {
+      if (prevStatuses[card.id] === "PendingDispatch" && card.status === "InProgress") {
+        newlyClaimed.push(card.id);
+      }
+    }
+    setPrevStatuses(buildStatusSnapshot(cards));
+    if (newlyClaimed.length > 0) {
+      setLocalJustClaimedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of newlyClaimed) next.add(id);
+        return next;
+      });
+    }
+  }
+
+  useEffect(() => {
+    const timers = claimTimersRef.current;
+    for (const [id, timer] of timers.entries()) {
+      if (!localJustClaimedIds.has(id)) {
+        clearTimeout(timer);
+        timers.delete(id);
+      }
+    }
+    for (const id of localJustClaimedIds) {
+      if (timers.has(id)) continue;
+      const timer = setTimeout(() => {
+        timers.delete(id);
+        setLocalJustClaimedIds((prev) => {
+          if (!prev.has(id)) return prev;
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      }, CLAIM_PULSE_DURATION_MS);
+      timers.set(id, timer);
+    }
+  }, [localJustClaimedIds]);
+
+  useEffect(() => {
+    const timers = claimTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+
+  const effectiveJustClaimedIds = justClaimedIds ?? localJustClaimedIds;
+
   const grouped = new Map<BoardCardStatus, BoardCardDto[]>();
   for (const col of BOARD_COLUMNS) grouped.set(col.status, []);
   for (const card of cards) {
@@ -45,9 +129,10 @@ export function BoardColumns({
                   <BoardCardTile
                     key={card.id}
                     card={card}
+                    nowMs={nowMs}
                     selected={selectedCardId === card.id}
                     unread={Boolean(unreadCardIds?.has(card.id)) && selectedCardId !== card.id}
-                    justClaimed={Boolean(justClaimedIds?.has(card.id))}
+                    justClaimed={Boolean(effectiveJustClaimedIds.has(card.id))}
                     onClick={() => onSelectCard(card)}
                   />
                 ))
@@ -62,43 +147,46 @@ export function BoardColumns({
 
 function BoardCardTile({
   card,
+  nowMs,
   selected,
   unread,
   justClaimed,
   onClick,
 }: {
   card: BoardCardDto;
+  nowMs: number;
   selected: boolean;
   unread: boolean;
   justClaimed: boolean;
   onClick: () => void;
 }) {
   const prTag = extractPrTag(card.prUrl);
-  const activeAgentName = card.activeLease
-    ? (card.activeLease.agentName ?? card.activeLease.clientInstanceId)
-    : null;
-  const historicalAgentName = !activeAgentName ? (card.lastAgentName ?? null) : null;
+  const activeAgentName = resolveActiveAgentName(card);
+  const historicalAgentName = !activeAgentName ? resolveHistoricalAgentName(card) : null;
+  const queuedAgentName = resolveQueuedTargetLabel(card);
+  const dispatchExpired = isCardDispatchExpired(card, nowMs);
 
-  const showActiveLease = card.status === "InProgress" && Boolean(activeAgentName);
-  const showHistoricalAgent = !showActiveLease && (card.status === "PendingReview" || card.status === "Done") && Boolean(historicalAgentName);
+  const showActiveAgent = card.status === "InProgress" && Boolean(activeAgentName);
+  const showHistoricalAgent = !showActiveAgent && (card.status === "PendingReview" || card.status === "Done") && Boolean(historicalAgentName);
   const showPrTag = card.status === "PendingReview" && Boolean(prTag);
   const showDone = card.status === "Done";
-  const showQueuedAgent = card.status === "PendingDispatch" && Boolean(card.assigneeUserName);
+  const showQueuedAgent = card.status === "PendingDispatch" && Boolean(queuedAgentName);
   const showArchived = Boolean(card.archivedAt);
-  const hasFooter = showActiveLease || showHistoricalAgent || showPrTag || showDone || showQueuedAgent || showArchived;
+  const hasFooter = showActiveAgent || showHistoricalAgent || showPrTag || showDone || showQueuedAgent || dispatchExpired || showArchived;
 
   return (
     <button
       type="button"
       className="brd-card"
       data-selected={selected || undefined}
-      data-working={showActiveLease || undefined}
+      data-working={showActiveAgent || undefined}
+      data-dispatch-expired={dispatchExpired || undefined}
       data-just-claimed={justClaimed || undefined}
       data-unread={unread || undefined}
       data-archived={card.archivedAt != null || undefined}
       onClick={onClick}
     >
-      {showActiveLease && <span className="brd-card-activity" aria-hidden="true" />}
+      {showActiveAgent && <span className="brd-card-activity" aria-hidden="true" />}
       {unread && (
         <>
           <span className="brd-unread-dot" aria-hidden="true" title="New updates" />
@@ -121,11 +209,11 @@ function BoardCardTile({
 
       {hasFooter && (
         <div className="brd-card-foot">
-          {showActiveLease && activeAgentName && (
+          {showActiveAgent && activeAgentName && (
             <span
               className="brd-card-chip brd-card-agent-chip"
               data-tone="live"
-              title={`Active local agent: ${activeAgentName}`}
+              title={card.activeLease ? `Active local agent: ${activeAgentName}` : `Active dispatched agent: ${activeAgentName}`}
             >
               <AgentAvatar name={activeAgentName} working />
               <span className="brd-card-agent-name">{activeAgentName}</span>
@@ -160,13 +248,28 @@ function BoardCardTile({
             </span>
           )}
 
-          {showQueuedAgent && card.assigneeUserName && (
+          {showQueuedAgent && queuedAgentName && (
             <span
               className="brd-card-chip brd-card-agent-chip"
-              title={`Queued for ${card.assigneeUserName}'s local agent`}
+              title={`Queued for ${queuedAgentName}`}
             >
-              <AgentAvatar name={card.assigneeUserName} muted />
-              <span className="brd-card-agent-name">{card.assigneeUserName}&apos;s agent</span>
+              <AgentAvatar name={queuedAgentName} muted />
+              <span className="brd-card-agent-name">{queuedAgentName}</span>
+            </span>
+          )}
+
+          {dispatchExpired && (
+            <span
+              className="brd-card-chip brd-dispatch-expired-chip"
+              data-tone="warn"
+              title={
+                card.dispatchDeadlineAt
+                  ? `Dispatch deadline expired at ${formatBoardTimestamp(card.dispatchDeadlineAt)}`
+                  : "Dispatch deadline expired"
+              }
+            >
+              <Ic.Clock size={11} />
+              Dispatch expired
             </span>
           )}
 

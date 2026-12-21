@@ -7,9 +7,11 @@ import {
   type BoardCardStatus,
   type BoardGroupDetail,
   type BoardSummary,
+  type CloseBoardCardDispatchInput,
   type CreateBoardCardInput,
   type CreateBoardGroupInput,
   type CreateBoardInput,
+  type DispatchBoardCardInput,
   type UpdateBoardGroupInput,
   type UpdateBoardInput,
 } from "@/api/boards";
@@ -470,6 +472,8 @@ export function useBoardMutations() {
   };
   const onGroupChanged = () => invalidate("board-groups", "board-group", "boards");
   const onBoardChanged = () => invalidate("board-group", "boards", "board-groups");
+  const onCardDispatchChanged = () =>
+    invalidate("board-card-detail", "board-cards", "board-cards-page", "board-group", "boards", "board-groups");
 
   return {
     createGroup: useMutation({
@@ -621,6 +625,16 @@ export function useBoardMutations() {
           void runLoop();
         });
       },
+    }),
+    dispatchCard: useMutation({
+      mutationFn: ({ cardId, input }: { cardId: string; input: DispatchBoardCardInput }) =>
+        boardsApi.dispatchCard(cardId, input),
+      onSuccess: () => onCardDispatchChanged(),
+    }),
+    closeCardDispatch: useMutation({
+      mutationFn: ({ cardId, input }: { cardId: string; input: CloseBoardCardDispatchInput }) =>
+        boardsApi.closeCardDispatch(cardId, input),
+      onSuccess: () => onCardDispatchChanged(),
     }),
   };
 }

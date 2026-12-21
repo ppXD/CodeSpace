@@ -10,6 +10,7 @@ using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Dtos.AgentInstances;
 using CodeSpace.Messages.Enums;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 
 namespace CodeSpace.Core.Services.Agents.Dispatch;
@@ -24,10 +25,13 @@ public sealed record CreateBoardDispatchCommand(
     DateTimeOffset? DispatchDeadlineAt,
     string? CommitSha,
     string? AcceptanceCriteria,
-    Guid ActorUserId);
+    Guid ActorUserId,
+    string ActorType = "User",
+    Guid? ActorId = null,
+    string? ActorName = null);
 
 public sealed record BindBoardDispatchCommand(Guid TeamId, Guid ExecutionRequestId, Guid AgentRunId, long AssignmentRevision);
-public sealed record CloseBoardDispatchCommand(Guid TeamId, Guid ExecutionRequestId, string Reason, bool ReturnToPending);
+public sealed record CloseBoardDispatchCommand(Guid TeamId, Guid ExecutionRequestId, string Reason, bool ReturnToPending, Guid? ExpectedCardId = null);
 
 public sealed record BoardDispatchView(
     Guid ExecutionRequestId,
@@ -52,18 +56,20 @@ public sealed record BoardDispatchMutationResult(string? Error, BoardDispatchVie
 /// </summary>
 public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
     AgentDispatchRequestIdentityStore identities,
-    TransactionCompletionCallbacks completion,
-    IAgentInstanceConnectionRegistry connections) : IScopedDependency
+    IPostCommitActions postCommit,
+    IAgentInstanceConnectionRegistry connections,
+    ILogger<BoardDispatchLifecycleService> logger) : IScopedDependency
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-    private static readonly TimeSpan DefaultDispatchWindow = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan DefaultDispatchWindow = TimeSpan.FromHours(24);
     private const string PendingDispatchStatus = "PendingDispatch";
 
     public async Task<BoardDispatchMutationResult> CreateAsync(CreateBoardDispatchCommand command,
         CancellationToken cancellationToken)
     {
         if (command.TeamId == Guid.Empty || command.CardId == Guid.Empty || command.ActorUserId == Guid.Empty
-            || !AgentDispatchTargetModes.IsDefined(command.TargetMode))
+            || !AgentDispatchTargetModes.IsDefined(command.TargetMode)
+            || command.ActorType is not ("User" or "Workflow" or "System"))
             return new("Invalid");
         if (!await IsAvailableAsync(cancellationToken)) return new("BoardUnavailable");
 
@@ -78,7 +84,6 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             ? supplied
             : Guid.NewGuid();
 
-        var ownsTransaction = db.Database.CurrentTransaction == null;
         await using var transaction = await ScopedTransaction.OwnOrJoinAsync(db.Database, cancellationToken);
         var card = await LockCardAsync(command.TeamId, command.CardId, cancellationToken);
         if (card == null) return new("NotFound");
@@ -218,14 +223,16 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                 commitSha,
                 acceptanceCriteria = acceptance.Value
             }, JsonOptions);
+            var eventActorId = command.ActorType == "User" ? command.ActorUserId : command.ActorId;
+            var eventActorName = string.IsNullOrWhiteSpace(command.ActorName) ? "WP5" : command.ActorName.Trim();
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO board_card_event (
                     id, team_id, card_id, event_type, actor_type, actor_id,
                     actor_name_snapshot, payload_jsonb, created_date
                 )
                 VALUES (
-                    {Guid.NewGuid()}, {command.TeamId}, {command.CardId}, 'Dispatched', 'User',
-                    {command.ActorUserId}, 'WP5', CAST({payload} AS jsonb), {now}
+                    {Guid.NewGuid()}, {command.TeamId}, {command.CardId}, 'Dispatched', {command.ActorType},
+                    {eventActorId}, {eventActorName}, CAST({payload} AS jsonb), {now}
                 )
                 """, cancellationToken);
             if (savepoint != null)
@@ -248,10 +255,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         var result = await RequireViewAsync(command.TeamId, requestId, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         await transaction.DisposeAsync();
-        if (ownsTransaction)
-            await NotifyPendingAsync(command.TeamId, requestId, cancellationToken);
-        else
-            completion.RegisterAfterCommit(ct => NotifyPendingAsync(command.TeamId, requestId, ct));
+        if (command.TargetMode != AgentDispatchTargetModes.Builtin)
+            await postCommit.RunAfterCommitAsync(ct => NotifyPendingAsync(command.TeamId, requestId, ct), cancellationToken);
         return new((string?)null, result);
     }
 
@@ -332,6 +337,7 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             .SingleOrDefaultAsync(row => row.TeamId == command.TeamId
                 && row.ExecutionRequestId == command.ExecutionRequestId, cancellationToken);
         if (snapshot == null) return new("NotFound");
+        if (command.ExpectedCardId is { } expectedCardId && snapshot.CardId != expectedCardId) return new("Stale");
 
         var card = await LockCardAsync(command.TeamId, snapshot.CardId, cancellationToken);
         if (card == null || card.CurrentExecutionRequestId != command.ExecutionRequestId) return new("Stale");
@@ -353,11 +359,16 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                 || status is not (AgentRunStatus.Succeeded or AgentRunStatus.Failed or AgentRunStatus.Cancelled
                     or AgentRunStatus.TimedOut or AgentRunStatus.NeedsReview))
                 return new("Conflict");
+            if (!command.ReturnToPending
+                && string.Equals(card.Status, "InProgress", StringComparison.Ordinal)
+                && status != AgentRunStatus.Succeeded)
+                return new("Conflict");
         }
 
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             UPDATE board_card
             SET current_execution_request_id = NULL,
+                current_agent_run_id = CASE WHEN {command.ReturnToPending} THEN NULL ELSE current_agent_run_id END,
                 dispatch_closed_at = {now},
                 dispatch_closed_reason = {reason.Value},
                 status = CASE WHEN {command.ReturnToPending} THEN 'PendingDispatch' ELSE status END,
@@ -616,6 +627,124 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                 rows[pageSize - 1].CardCreatedDate, rows[pageSize - 1].CardId)
             : null;
         return (ids, next);
+    }
+
+    /// <summary>
+    /// 扫描已超过 <c>dispatch_deadline_at</c> 但仍停留在 <c>PendingDispatch</c> 的 WP5 派工记录，
+    /// 按 <c>executionRequestId</c> 幂等补写 <c>DispatchExpired</c> 时间线事件，保持卡片状态与派工字段不变以支持一键重派。
+    /// </summary>
+    public async Task<int> RecordExpiredDispatchesAsync(CancellationToken cancellationToken = default)
+    {
+        const int batchSize = 100;
+        if (!db.Database.IsNpgsql() || !await IsAvailableAsync(cancellationToken))
+            return 0;
+
+        var now = await NowAsync(cancellationToken);
+        var candidateJsons = await db.Database.SqlQuery<string>($"""
+            SELECT jsonb_build_object(
+                'executionRequestId', a.execution_request_id,
+                'teamId', a.team_id,
+                'cardId', a.card_id
+            )::text AS "Value"
+            FROM agent_dispatch_board_assignment a
+            JOIN board_card c ON c.id = a.card_id AND c.team_id = a.team_id
+            JOIN board b ON b.id = c.board_id
+            JOIN board_group g ON g.id = b.group_id
+            WHERE a.closed_at IS NULL
+              AND a.current_agent_run_id IS NULL
+              AND a.dispatch_deadline_at <= {now}
+              AND c.deleted_date IS NULL
+              AND c.archived_at IS NULL
+              AND b.deleted_date IS NULL
+              AND g.deleted_date IS NULL
+              AND c.status = {PendingDispatchStatus}
+              AND c.dispatch_managed = TRUE
+              AND c.current_execution_request_id = a.execution_request_id
+              AND c.current_agent_run_id IS NULL
+              AND c.dispatch_deadline_at <= {now}
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM board_card_event e
+                  WHERE e.team_id = a.team_id
+                    AND e.card_id = a.card_id
+                    AND e.event_type = 'DispatchExpired'
+                    AND e.payload_jsonb->>'executionRequestId' = a.execution_request_id::text
+              )
+            ORDER BY a.dispatch_deadline_at, a.execution_request_id
+            LIMIT {batchSize}
+            """).ToListAsync(cancellationToken);
+        var candidates = candidateJsons
+            .Select(json => JsonSerializer.Deserialize<ExpiredDispatchCandidate>(json, JsonOptions))
+            .Where(item => item != null)
+            .Cast<ExpiredDispatchCandidate>()
+            .ToList();
+
+        var recorded = 0;
+        foreach (var candidate in candidates)
+        {
+            try
+            {
+                await using var transaction = await ScopedTransaction.OwnOrJoinAsync(db.Database, cancellationToken);
+                var card = await LockCardAsync(candidate.TeamId, candidate.CardId, cancellationToken);
+                if (card == null || !card.BoardLive || card.DeletedDate != null || card.ArchivedAt != null)
+                    continue;
+                if (!card.DispatchManaged || card.Status != PendingDispatchStatus
+                    || card.CurrentExecutionRequestId != candidate.ExecutionRequestId
+                    || card.CurrentAgentRunId != null)
+                    continue;
+
+                var assignment = await LockAssignmentAsync(candidate.TeamId, candidate.ExecutionRequestId, cancellationToken);
+                if (assignment == null || assignment.ClosedAt != null || assignment.CurrentAgentRunId != null)
+                    continue;
+
+                var currentNow = await NowAsync(cancellationToken);
+                if (assignment.DispatchDeadlineAt > currentNow || card.DispatchDeadlineAt == null || card.DispatchDeadlineAt > currentNow)
+                    continue;
+
+                var requestIdText = candidate.ExecutionRequestId.ToString("D");
+                var alreadyRecorded = await db.Database.SqlQuery<bool>($"""
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM board_card_event e
+                        WHERE e.team_id = {candidate.TeamId}
+                          AND e.card_id = {candidate.CardId}
+                          AND e.event_type = 'DispatchExpired'
+                          AND e.payload_jsonb->>'executionRequestId' = {requestIdText}
+                    ) AS "Value"
+                    """).SingleAsync(cancellationToken);
+                if (alreadyRecorded)
+                    continue;
+
+                var payload = JsonSerializer.Serialize(new
+                {
+                    executionRequestId = assignment.ExecutionRequestId,
+                    assignmentRevision = assignment.AssignmentRevision,
+                    dispatchMode = assignment.DispatchMode,
+                    dispatchDeadlineAt = assignment.DispatchDeadlineAt
+                }, JsonOptions);
+                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO board_card_event (
+                        id, team_id, card_id, event_type, actor_type, actor_id,
+                        actor_name_snapshot, body_md, payload_jsonb, created_date
+                    )
+                    VALUES (
+                        {Guid.NewGuid()}, {candidate.TeamId}, {candidate.CardId}, 'DispatchExpired', 'System',
+                        {(Guid?)null}, 'DispatchReaper', 'Dispatch deadline expired; awaiting re-dispatch.',
+                        CAST({payload} AS jsonb), {currentNow}
+                    )
+                    """, cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                recorded++;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex,
+                    "记录过期看板派工失败，跳过并继续处理其余候选：team {TeamId} card {CardId} request {ExecutionRequestId}",
+                    candidate.TeamId, candidate.CardId, candidate.ExecutionRequestId);
+            }
+        }
+
+        return recorded;
     }
 
     public async Task<bool> IsAvailableAsync(CancellationToken cancellationToken) =>
@@ -1017,4 +1146,9 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
     {
         public BoardEligibilityCard ToCard() => new(RepositoryId, LabelsJson, Title, DescriptionMd, RepositoryVisible);
     }
+
+    private sealed record ExpiredDispatchCandidate(
+        Guid ExecutionRequestId,
+        Guid TeamId,
+        Guid CardId);
 }

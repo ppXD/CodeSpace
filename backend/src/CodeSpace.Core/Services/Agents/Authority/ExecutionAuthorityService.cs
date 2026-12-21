@@ -3,8 +3,11 @@ using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Agents.Authority.Exceptions;
+using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Identity;
 using CodeSpace.Core.Services.Workflows;
+using CodeSpace.Core.Services.Workflows.Dispatch;
+using CodeSpace.Core.Services.Workflows.Engine;
 using CodeSpace.Core.Services.Workflows.RunSources;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Authorization;
@@ -41,11 +44,16 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
     public async Task<AgentTask> AdmitAgentAsync(AgentAuthorityAdmission admission, CancellationToken cancellationToken)
     {
         AgentExecutionAuthority receipt;
-        if (admission.WorkflowRunId is { } workflowRunId)
+        int? boardGeneration = null;
+        List<BoardWorkflowAncestor>? boardAncestors = admission.BoardWorkflowSourceId.HasValue ? [] : null;
+        if ((admission.WorkflowRunId ?? admission.BoardWorkflowSourceId) is { } workflowRunId)
         {
+            if (admission.BoardWorkflowSourceId.HasValue)
+                await RunGenerationFence.EnterAsync(_db, workflowRunId, cancellationToken).ConfigureAwait(false);
             var run = await LoadWorkflowAsync(workflowRunId, admission.TeamId, cancellationToken).ConfigureAwait(false);
             receipt = await ReadWorkflowReceiptAsync(run, new HashSet<Guid>(), cancellationToken).ConfigureAwait(false);
-            await ValidateWorkflowAsync(run, receipt, cancellationToken).ConfigureAwait(false);
+            await ValidateWorkflowAsync(run, receipt, cancellationToken, boardAncestors).ConfigureAwait(false);
+            if (admission.BoardWorkflowSourceId.HasValue) boardGeneration = run.Generation;
         }
         else
         {
@@ -68,7 +76,12 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
             WriteScope = maximum.WriteScope == AgentWriteScope.ReadOnly ? AgentWriteScope.ReadOnly : admission.Task.Permissions.WriteScope,
         };
         // Never trust an incoming receipt, including when retrying a task supplied by a model or caller.
-        return admission.Task with { Autonomy = effective, Permissions = permissions, ExecutionAuthority = receipt };
+        return admission.Task with
+        {
+            Autonomy = effective, Permissions = permissions, ExecutionAuthority = receipt,
+            BoardWorkflowGeneration = boardGeneration,
+            BoardWorkflowAncestors = boardAncestors is { Count: > 0 } ? boardAncestors : null,
+        };
     }
 
     public async Task EnsureAgentActionAsync(Guid agentRunId, Guid teamId, CancellationToken cancellationToken)
@@ -83,19 +96,27 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
         if (agent.Status is not (AgentRunStatus.Queued or AgentRunStatus.Running)) throw Denied("agent-terminal");
         var task = JsonSerializer.Deserialize<AgentTask>(agent.TaskJson, AgentJson.Options) ?? throw Denied("unreadable-task");
         var receipt = task.ExecutionAuthority;
+        var boardSource = agent.WorkflowRunId == null
+            && task.BoardCardId is { } cardId && task.ExecutionRequestId is { } requestId
+            ? await BoardWorkflowSource.FindAsync(_db, teamId, cardId, requestId, agentRunId, cancellationToken).ConfigureAwait(false)
+            : null;
+        if (boardSource.HasValue && receipt == null) throw Denied("missing-board-authority");
 
-        if (receipt?.SourceKind == ReviewSourceKind)
+        if (!boardSource.HasValue && receipt?.SourceKind == ReviewSourceKind)
         {
             await ValidateReviewDelegationAsync(agent, task, receipt, lineage, cancellationToken).ConfigureAwait(false);
         }
-        else if (agent.WorkflowRunId is { } workflowRunId)
+        else if ((agent.WorkflowRunId ?? boardSource) is { } workflowRunId)
         {
             var run = await LoadWorkflowAsync(workflowRunId, teamId, cancellationToken).ConfigureAwait(false);
+            if (boardSource.HasValue && task.BoardWorkflowGeneration != run.Generation) throw Denied("workflow-generation-mismatch");
             var canonical = await ReadWorkflowReceiptAsync(run, new HashSet<Guid>(), cancellationToken).ConfigureAwait(false);
             // Pre-receipt agent rows may use their verified workflow source, bounded by their own frozen task.
             if (receipt != null && !JsonElement.DeepEquals(JsonSerializer.SerializeToElement(receipt, AgentJson.Options), JsonSerializer.SerializeToElement(canonical, AgentJson.Options))) throw Denied("receipt-mismatch");
             receipt = canonical;
-            await ValidateWorkflowAsync(run, receipt, cancellationToken).ConfigureAwait(false);
+            List<BoardWorkflowAncestor>? ancestors = boardSource.HasValue ? [] : null;
+            await ValidateWorkflowAsync(run, receipt, cancellationToken, ancestors, allowSuccessfulBoardSource: boardSource.HasValue).ConfigureAwait(false);
+            if (ancestors != null && !ancestors.SequenceEqual(task.BoardWorkflowAncestors ?? [])) throw Denied("workflow-generation-mismatch");
         }
         else
         {
@@ -139,6 +160,7 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
         ceiling = AgentAutonomyPolicy.Clamp(ceiling, DefinitionCeiling(definitionJson));
 
         Guid? activationRevision = null;
+        int? parentGeneration = null;
         if (request.ActorType == WorkflowRunActorTypes.User)
         {
             subjects.Add(await ResolveSubjectAsync(new SubjectRequest(run.TeamId, request.ActorId, "launcher", TeamPermissions.RunsLaunch), cancellationToken).ConfigureAwait(false));
@@ -157,6 +179,7 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
             var parent = await LoadWorkflowAsync(parentId, run.TeamId, cancellationToken).ConfigureAwait(false);
             var parentReceipt = await ReadWorkflowReceiptAsync(parent, lineage, cancellationToken).ConfigureAwait(false);
             await ValidateWorkflowAsync(parent, parentReceipt, cancellationToken).ConfigureAwait(false);
+            parentGeneration = parent.Generation;
             subjects.AddRange(parentReceipt.Subjects);
             ceiling = AgentAutonomyPolicy.Clamp(ceiling, parentReceipt.GrantedCeiling);
         }
@@ -174,7 +197,7 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
         {
             Version = ReceiptVersion, PolicyVersion = PolicyVersion, TeamId = run.TeamId, LogicalRunId = run.Id,
             SourceKind = run.SourceType, DefinitionHash = definitionHash, ActivationId = request.ActivationId,
-            ActivationRevision = activationRevision, ParentRunId = run.ParentRunId, GrantedCeiling = ceiling,
+            ActivationRevision = activationRevision, ParentRunId = run.ParentRunId, ParentGeneration = parentGeneration, GrantedCeiling = ceiling,
             IssuedAt = DateTimeOffset.UtcNow, Subjects = subjects.Distinct().ToArray(),
         };
     }
@@ -210,18 +233,56 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
         return written == 1 ? receipt : Deserialize(await _db.WorkflowRunExecutionAuthority.AsNoTracking().Where(r => r.WorkflowRunId == run.Id && r.TeamId == run.TeamId).Select(r => r.ReceiptJson).SingleAsync(cancellationToken).ConfigureAwait(false));
     }
 
-    private async Task ValidateWorkflowAsync(WorkflowRun run, AgentExecutionAuthority receipt, CancellationToken cancellationToken)
+    private async Task ValidateWorkflowAsync(WorkflowRun run, AgentExecutionAuthority receipt, CancellationToken cancellationToken,
+        List<BoardWorkflowAncestor>? boardAncestors = null, bool allowSuccessfulBoardSource = false)
     {
-        if (receipt.TeamId != run.TeamId || receipt.LogicalRunId != run.Id || receipt.SourceKind != run.SourceType) throw Denied("receipt-scope-mismatch");
-        if (run.Status is WorkflowRunStatus.Cancelled or WorkflowRunStatus.Failure or WorkflowRunStatus.Success) throw Denied("workflow-terminal");
+        ValidateReceiptScope(run, receipt);
+        if (BlocksExecution(run.Status)) throw Denied("workflow-terminal");
         await ValidateSubjectsAsync(receipt, cancellationToken).ConfigureAwait(false);
         var lineage = new HashSet<Guid> { run.Id };
-        while (run.SourceType == WorkflowRunSourceTypes.ChildWorkflow && run.ParentRunId is { } parentId)
+        while (run.SourceType == WorkflowRunSourceTypes.ChildWorkflow)
         {
+            if (boardAncestors != null && (boardAncestors.Count >= RunAncestry.MaxChildHops
+                || run.ParentRunId == null || run.ParentRunId != receipt.ParentRunId)) throw Denied("invalid-board-ancestry");
+            if (run.ParentRunId is not { } parentId) break;
             if (!lineage.Add(parentId)) throw Denied("cyclic-parent-authority");
-            run = await LoadWorkflowAsync(parentId, run.TeamId, cancellationToken).ConfigureAwait(false);
-            if (run.Status is WorkflowRunStatus.Cancelled or WorkflowRunStatus.Failure or WorkflowRunStatus.Success) throw Denied("parent-terminal");
+            if (boardAncestors == null)
+            {
+                run = await LoadWorkflowAsync(parentId, run.TeamId, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                if (receipt.ParentGeneration is not { } expectedParentGeneration || expectedParentGeneration < 0)
+                    throw Denied("invalid-board-ancestry");
+                if (!allowSuccessfulBoardSource && _db.Database.CurrentTransaction != null && _db.Database.IsNpgsql()
+                    && !await RunGenerationFence.TryLockAsync(_db, parentId, expectedParentGeneration, cancellationToken).ConfigureAwait(false))
+                    throw Denied("workflow-generation-mismatch");
+                (run, receipt) = await LoadBoardAncestorAsync(parentId, run.TeamId, cancellationToken).ConfigureAwait(false);
+                if (run.Generation != expectedParentGeneration) throw Denied("workflow-generation-mismatch");
+                boardAncestors.Add(new(run.TeamId, run.Id, run.Generation));
+            }
+            if (BlocksExecution(run.Status)) throw Denied("parent-terminal");
         }
+
+        bool BlocksExecution(WorkflowRunStatus status) => status is WorkflowRunStatus.Cancelled or WorkflowRunStatus.Failure
+            || (status == WorkflowRunStatus.Success && !allowSuccessfulBoardSource);
+    }
+
+    private async Task<(WorkflowRun Run, AgentExecutionAuthority Receipt)> LoadBoardAncestorAsync(Guid parentId, Guid teamId, CancellationToken cancellationToken)
+    {
+        var ancestor = await (from run in _db.WorkflowRun.AsNoTracking()
+            join authority in _db.WorkflowRunExecutionAuthority on run.Id equals authority.WorkflowRunId
+            where run.Id == parentId && run.TeamId == teamId && authority.TeamId == teamId
+            select new { Run = run, authority.ReceiptJson }).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+        if (ancestor == null || ancestor.Run.Generation < 0 || !Enum.IsDefined(ancestor.Run.Status)) throw Denied("invalid-board-ancestry");
+        var receipt = Deserialize(ancestor.ReceiptJson);
+        ValidateReceiptScope(ancestor.Run, receipt);
+        return (ancestor.Run, receipt);
+    }
+
+    private static void ValidateReceiptScope(WorkflowRun run, AgentExecutionAuthority receipt)
+    {
+        if (receipt.TeamId != run.TeamId || receipt.LogicalRunId != run.Id || receipt.SourceKind != run.SourceType) throw Denied("receipt-scope-mismatch");
     }
 
     private async Task ValidateSubjectsAsync(AgentExecutionAuthority receipt, CancellationToken cancellationToken)

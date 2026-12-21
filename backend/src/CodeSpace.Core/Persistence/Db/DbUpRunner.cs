@@ -110,6 +110,8 @@ public class DbUpRunner
                 WHERE to_regclass('board_card') IS NOT NULL
                   AND (NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('board_card')
                                    AND attname = 'dispatch_managed' AND NOT attisdropped)
+                       OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = to_regclass('board_card')
+                                      AND conname = 'ck_board_card_dispatch_lease_exclusive')
                        OR (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('board_card')
                            AND tgname IN ('trg_board_card_dispatch_guard', 'trg_board_card_dispatch_sync')) < 2)
                 """, new SqlScriptOptions { ScriptType = ScriptType.RunAlways, RunGroupOrder = int.MaxValue })

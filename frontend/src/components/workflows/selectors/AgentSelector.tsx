@@ -12,17 +12,26 @@ function toOption(a: AgentDefinitionSummary): SearchOption {
   return { id: a.id, label: a.name || `@${a.slug}`, meta: a.name ? `@${a.slug}` : undefined };
 }
 
-/** Single-persona picker. */
-export function AgentSelector({ value, onChange }: { value: string; onChange: (next: string) => void }) {
-  const agents = useAgentDefinitions();
-  const options = (agents.data ?? []).map(toOption);
+interface IAgentSelectorProps {
+  value: string;
+  onChange: (next: string) => void;
+}
 
+export function AgentSelector(props: IAgentSelectorProps) {
+  const agents = useAgentDefinitions();
+  return <AgentPicker {...props} agents={agents.data ?? []} loading={agents.isLoading} />;
+}
+
+export function AgentPicker({ value, onChange, agents, loading }: IAgentSelectorProps & {
+  agents: AgentDefinitionSummary[];
+  loading?: boolean;
+}) {
   return (
     <SearchSelect
-      options={options}
+      options={agents.map(toOption)}
       value={value ? [value] : []}
       onChange={(ids) => onChange(ids[0] ?? "")}
-      loading={agents.isLoading}
+      loading={loading}
       placeholder="Pick an agent…"
     />
   );

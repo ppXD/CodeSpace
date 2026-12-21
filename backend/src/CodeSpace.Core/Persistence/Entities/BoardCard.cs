@@ -34,6 +34,19 @@ public class BoardCard : IEntity<Guid>, IAuditable
     public Guid? AssigneeUserId { get; set; }
     public Guid? ActiveLeaseId { get; set; }
 
+    public bool DispatchManaged { get; set; }
+    public Guid? CurrentExecutionRequestId { get; set; }
+    public long AssignmentRevision { get; set; }
+    public string? DispatchMode { get; set; }
+    public Guid? TargetAssigneeUserId { get; set; }
+    public Guid? TargetAgentInstanceId { get; set; }
+    public DateTimeOffset? DispatchDeadlineAt { get; set; }
+    public string? DispatchCommitSha { get; set; }
+    public string? DispatchAcceptanceCriteria { get; set; }
+    public Guid? CurrentAgentRunId { get; set; }
+    public DateTimeOffset? DispatchClosedAt { get; set; }
+    public string? DispatchClosedReason { get; set; }
+
     public DateTimeOffset? DeliveredAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     public DateTimeOffset? ArchivedAt { get; set; }

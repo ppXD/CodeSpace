@@ -189,6 +189,9 @@ public sealed record AgentTask
     /// </summary>
     public Guid? AgentDefinitionId { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AgentDefinitionName { get; init; }
+
     /// <summary>
     /// Optional <c>ModelCredential</c> this run authenticates with — a REFERENCE (id), never the key, so it's safe to
     /// freeze into the persisted task. Resolved by the dispatch-time <c>IAgentDefinitionResolver</c> with the precedence
@@ -257,6 +260,12 @@ public sealed record AgentTask
     [JsonPropertyName("cardId")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? BoardCardId { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? BoardWorkflowGeneration { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<BoardWorkflowAncestor>? BoardWorkflowAncestors { get; init; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? BoardId { get; init; }

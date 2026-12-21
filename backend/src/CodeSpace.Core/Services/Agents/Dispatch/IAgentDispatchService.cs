@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Enums;
@@ -33,7 +34,11 @@ public sealed record ReconcileReconnectCommand(Guid AgentRunId, string? External
 public sealed record ReconcileReconnectResult(string? Error, DispatchLease? Lease = null) : ReconcileAck(Error, Lease);
 public sealed record CancelDispatchResult(string? Error = null, Guid? NotifyInstanceId = null);
 public sealed record ForceReleaseResult(string? Error = null);
-public sealed record SubmitBuiltInDispatchCommand(Guid TeamId, Guid ExecutionRequestId, DispatchAssignment Assignment);
+public sealed record SubmitBuiltInDispatchCommand(Guid TeamId, Guid ExecutionRequestId, DispatchAssignment Assignment)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? WorkflowRunId { get; internal init; }
+}
 public sealed record SubmitBuiltInDispatchResult(string? Error, Guid? AgentRunId = null);
 
 public interface IAgentDispatchService
@@ -50,4 +55,5 @@ public interface IAgentDispatchService
     Task<ForceReleaseResult> ForceReleaseAsync(Guid teamId, Guid agentRunId, string reason, CancellationToken cancellationToken = default);
     Task<SubmitBuiltInDispatchResult> SubmitBuiltInDispatchAsync(SubmitBuiltInDispatchCommand command, CancellationToken cancellationToken = default);
     Task<int> SyncBuiltInDispatchesAsync(CancellationToken cancellationToken = default);
+    Task<int> SyncBuiltInDispatchAsync(Guid agentRunId, CancellationToken cancellationToken = default);
 }

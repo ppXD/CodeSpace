@@ -68,7 +68,8 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         dispatch.LeaseId = Guid.NewGuid();
         dispatch.LeaseGeneration = 1;
         dispatch.LeaseExpiresAt = now + AgentRunLiveness.LeaseDuration;
-        await new LockedRun(scope, db, dispatch, run, now).AppendAsync(Events.Claimed, cancellationToken);
+        var lockedClaim = new LockedRun(scope, db, dispatch, run, now);
+        await lockedClaim.AppendAsync(Events.Claimed, cancellationToken);
         try
         {
             if (boardAssignment != null)
@@ -86,6 +87,8 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
                     && row.ExecutionRequestId == command.ExecutionRequestId).ExecuteDeleteAsync(cancellationToken);
             await db.SaveChangesAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            if (lockedClaim.HasBoardOutboxEvent)
+                scope.Resolve<AgentDispatchOutboxTrigger>().TryTriggerAfterCommit(run.Id, !lockedClaim.HasNonProgressBoardEvent);
             return Claimed(dispatch, run);
         }
         catch (Exception error) when (IsUniqueViolation(error))
@@ -351,10 +354,12 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
     }
 
     private static async Task<(AgentRun? Run, string? Error)> CreateRunAsync(ILifetimeScope scope, AgentTask task,
-        Guid teamId, CancellationToken cancellationToken, AgentRunInstanceTarget? target = null)
+        Guid teamId, CancellationToken cancellationToken, AgentRunInstanceTarget? target = null, Guid? workflowRunId = null)
     {
         try
         {
+            if (workflowRunId is { } sourceId)
+                return (await scope.Resolve<AgentRunService>().CreateWorkflowBoardRunAsync(task, teamId, sourceId, cancellationToken), null);
             var run = target == null
                 ? await scope.Resolve<IAgentRunService>().CreateAsync(task, teamId, null, null, cancellationToken: cancellationToken)
                 : await scope.Resolve<IExternalAgentRunService>().CreateExternalAsync(task, teamId, target, cancellationToken);
@@ -415,9 +420,12 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
             ? await db.AgentRun.FromSql($"SELECT agent_run.*, xmin FROM agent_run WHERE team_id = {teamId} AND id = {runId} FOR UPDATE")
                 .SingleAsync(cancellationToken)
             : await db.AgentRun.SingleAsync(row => row.Id == runId, cancellationToken);
-        var result = await action(new(scope, db, dispatch, run, await NowAsync(db, cancellationToken)));
+        var locked = new LockedRun(scope, db, dispatch, run, await NowAsync(db, cancellationToken));
+        var result = await action(locked);
         await db.SaveChangesAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        if (locked.HasBoardOutboxEvent)
+            scope.Resolve<AgentDispatchOutboxTrigger>().TryTriggerAfterCommit(run.Id, !locked.HasNonProgressBoardEvent);
         return result;
     }
 
@@ -425,6 +433,9 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
 
     private sealed record LockedRun(ILifetimeScope Scope, CodeSpaceDbContext Db, AgentRunDispatch Dispatch, AgentRun Run, DateTimeOffset Now)
     {
+        public bool HasBoardOutboxEvent { get; private set; }
+        public bool HasNonProgressBoardEvent { get; private set; }
+
         public bool Matches(AuthenticatedAgentInstance instance, LeaseReference lease) =>
             instance.CanMaintainLease && Dispatch.AgentInstanceId == instance.AgentInstanceId
             && Dispatch.LeaseId == lease.LeaseId && Dispatch.LeaseGeneration == lease.LeaseGeneration;
@@ -452,12 +463,19 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
             if (result == null && Dispatch.DispatchState == States.Settled && Run.ResultJson != null)
                 result = JsonSerializer.Deserialize<JsonElement>(Run.ResultJson);
             var snapshot = new EventSnapshot(Dispatch.DispatchState, Run.Status, progress, result);
+            var requiresDelivery = Dispatch.SourceKind == AgentDispatchSourceKinds.BoardCard;
             Db.AgentRunDispatchEvent.Add(new()
             {
                 AgentRunId = Run.Id, EventSeq = seq, EventKind = kind, CreatedAt = Now, ReportId = reportId,
-                RequiresDelivery = Dispatch.SourceKind == AgentDispatchSourceKinds.BoardCard,
+                RequiresDelivery = requiresDelivery,
                 PayloadJson = JsonSerializer.Serialize(snapshot, AgentJson.Options)
             });
+            if (requiresDelivery)
+            {
+                HasBoardOutboxEvent = true;
+                if (kind != Events.ProgressReported)
+                    HasNonProgressBoardEvent = true;
+            }
             return seq;
         }
     }
