@@ -4,16 +4,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { agentsApi, InvalidAgentRunEventPageError, InvalidToolCallPageError, isAgentRunActive, type AgentDefinitionInput, type AgentRunEventDto, type AgentRunEventPageMode, type AgentRunEventPageRequest, type ScorecardFilters, type ToolCallView } from "@/api/agents";
 import { ApiError } from "@/api/request";
 
-/**
- * Agent-persona data hooks. The library list backs the editor's persona picker + (later) the Agents
- * library surface. Not keyed by team id — switching team invalidates the whole cache (see useActiveTeam),
- * so the X-Team-Id header change is enough.
- */
-
-export function useAgentDefinitions() {
+export function useAgentDefinitions(scope?: { teamId: string; enabled: boolean }) {
   return useQuery({
-    queryKey: ["agents"],
+    queryKey: scope ? ["agents", scope.teamId] : ["agents"],
     queryFn: () => agentsApi.listAgentDefinitions(),
+    ...(scope && { enabled: scope.enabled, staleTime: 0, retry: false }),
+    select: scope ? (agents) => agents.filter((agent) => agent.teamId === scope.teamId) : undefined,
   });
 }
 

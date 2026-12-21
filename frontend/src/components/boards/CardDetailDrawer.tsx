@@ -540,13 +540,9 @@ export function CardDetailDrawer({
                             card.targetAgentInstanceName ?? card.targetAgentInstanceId ?? "Agent instance"
                           )
                         ) : card.dispatchMode === "Builtin" ? (
-                          "Builtin agent"
-                        ) : card.assigneeUserName ? (
-                          card.assigneeUserName
-                        ) : card.assigneeUserId ? (
-                          card.assigneeUserId
+                          card.agentDefinitionName?.trim() || "Builtin agent"
                         ) : (
-                          "—"
+                          card.assigneeUserName || card.assigneeUserId || "—"
                         )}
                       </span>
                     </div>

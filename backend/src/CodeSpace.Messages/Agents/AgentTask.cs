@@ -189,6 +189,9 @@ public sealed record AgentTask
     /// </summary>
     public Guid? AgentDefinitionId { get; init; }
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AgentDefinitionName { get; init; }
+
     /// <summary>
     /// Optional <c>ModelCredential</c> this run authenticates with — a REFERENCE (id), never the key, so it's safe to
     /// freeze into the persisted task. Resolved by the dispatch-time <c>IAgentDefinitionResolver</c> with the precedence

@@ -16,6 +16,7 @@ public sealed record DispatchBoardCardInput
     public required string TargetMode { get; init; }
     public Guid? TargetUserId { get; init; }
     public Guid? TargetAgentInstanceId { get; init; }
+    public Guid? AgentDefinitionId { get; init; }
     public Guid? ExecutionRequestId { get; init; }
     public DateTimeOffset? DispatchDeadlineAt { get; init; }
     public int? DispatchTimeoutSeconds { get; init; }
@@ -97,8 +98,7 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         BoardActor actor,
         CancellationToken cancellationToken)
     {
-        var normalizedMode = NormalizeTargetMode(input.TargetMode);
-        ValidateTimeout(input.DispatchTimeoutSeconds);
+        var normalizedMode = ValidateDispatch(input);
 
         var ownsTx = _db.Database.CurrentTransaction == null;
         var checkpoint = _postCommit.CreateCheckpoint();
@@ -129,8 +129,7 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         BoardActor actor,
         CancellationToken cancellationToken)
     {
-        var normalizedMode = NormalizeTargetMode(dispatchInput.TargetMode);
-        ValidateTimeout(dispatchInput.DispatchTimeoutSeconds);
+        var normalizedMode = ValidateDispatch(dispatchInput);
 
         var ownsTx = _db.Database.CurrentTransaction == null;
         var checkpoint = _postCommit.CreateCheckpoint();
@@ -231,6 +230,9 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
     {
         var effectiveDeadline = await ResolveEffectiveDeadlineAsync(teamId, input, cancellationToken).ConfigureAwait(false);
         var (auditUserId, actorType, actorId, actorName) = ResolveActor(actor);
+        var workflowRunId = input.AgentDefinitionId.HasValue && actor.Type == BoardEventActorType.Workflow
+            ? actor.Id ?? throw BoardException.Invalid("A workflow run is required to dispatch a team agent.")
+            : (Guid?)null;
 
         var created = await _lifecycle.CreateAsync(new CreateBoardDispatchCommand(
             teamId,
@@ -252,6 +254,21 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         var view = created.Dispatch;
         var agentRunId = view.CurrentAgentRunId;
 
+        if (view.DispatchMode == AgentDispatchTargetModes.Builtin && view.ClosedAt != null)
+        {
+            var originalDefinition = agentRunId.HasValue
+                ? await _db.AgentRun.AsNoTracking()
+                    .Where(run => run.TeamId == teamId && run.Id == agentRunId.Value)
+                    .Select(run => run.AgentDefinitionId)
+                    .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false)
+                : null;
+            var originalSource = originalDefinition.HasValue
+                ? await BoardWorkflowSource.FindAsync(_db, teamId, cardId, view.ExecutionRequestId, agentRunId, cancellationToken)
+                : null;
+            if (originalDefinition != input.AgentDefinitionId || originalSource != workflowRunId)
+                throw BoardException.Conflict("The original dispatch used a different agent definition or workflow run.");
+        }
+
         if (view.DispatchMode == AgentDispatchTargetModes.Builtin && view.ClosedAt == null)
         {
             var cardRow = await _db.BoardCard.AsNoTracking()
@@ -267,6 +284,7 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
                 Goal = goal,
                 DisplayTitle = cardRow.Title,
                 RepositoryId = cardRow.RepositoryId,
+                AgentDefinitionId = input.AgentDefinitionId,
                 Harness = string.IsNullOrWhiteSpace(input.Harness) ? "codex-cli" : input.Harness.Trim(),
                 AgentHostType = AgentHostTypes.BuiltIn,
                 Model = string.IsNullOrWhiteSpace(input.Model) ? null : input.Model.Trim(),
@@ -286,7 +304,7 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
                 view.DispatchDeadlineAt);
 
             var submitted = await _agentDispatch.SubmitBuiltInDispatchAsync(
-                new SubmitBuiltInDispatchCommand(teamId, view.ExecutionRequestId, assignment),
+                new SubmitBuiltInDispatchCommand(teamId, view.ExecutionRequestId, assignment) { WorkflowRunId = workflowRunId },
                 cancellationToken).ConfigureAwait(false);
             if (submitted.Error != null || !submitted.AgentRunId.HasValue)
                 throw MapLifecycleError(submitted.Error);
@@ -347,10 +365,17 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         throw BoardException.Invalid($"Invalid targetMode '{raw}'. Expected Member, Instance, or Builtin.");
     }
 
-    private static void ValidateTimeout(int? timeoutSeconds)
+    private static string ValidateDispatch(DispatchBoardCardInput input)
     {
-        if (timeoutSeconds is < MinDispatchTimeoutSeconds or > MaxDispatchTimeoutSeconds)
+        var mode = NormalizeTargetMode(input.TargetMode);
+        if (input.DispatchTimeoutSeconds is < MinDispatchTimeoutSeconds or > MaxDispatchTimeoutSeconds)
             throw BoardException.Invalid($"dispatchTimeoutSeconds must be between {MinDispatchTimeoutSeconds} and {MaxDispatchTimeoutSeconds}.");
+        if (!input.AgentDefinitionId.HasValue) return mode;
+        if (input.AgentDefinitionId == Guid.Empty || mode != AgentDispatchTargetModes.Builtin)
+            throw BoardException.Invalid("agentDefinitionId must be a non-empty ID and requires Builtin dispatch.");
+        if (!string.IsNullOrWhiteSpace(input.Harness) || !string.IsNullOrWhiteSpace(input.Model))
+            throw BoardException.Invalid("agentDefinitionId cannot be combined with harness or model.");
+        return mode;
     }
 
     private static (Guid AuditUserId, string ActorType, Guid? ActorId, string ActorName) ResolveActor(BoardActor actor)
@@ -365,6 +390,7 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
     private static BoardException MapLifecycleError(string? error) => error switch
     {
         "Invalid" => BoardException.Invalid("Invalid board dispatch parameters."),
+        "InvalidAgentDefinition" => BoardException.Invalid("The selected agentDefinitionId is not available for this team."),
         "NotFound" => BoardException.NotFound("Board card or dispatch target not found."),
         "BoardUnavailable" => BoardException.Conflict("Board dispatch capability is currently unavailable."),
         "AlreadyDispatched" => BoardException.Conflict("Card already has an active dispatch."),

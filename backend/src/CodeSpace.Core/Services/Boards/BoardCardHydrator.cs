@@ -31,12 +31,15 @@ internal static class BoardCardHydrator
     private sealed class CardLastWp5RunRow
     {
         public Guid CardId { get; set; }
+        public long? AssignmentRevision { get; set; }
+        public Guid? AgentDefinitionId { get; set; }
+        public string? AgentDefinitionName { get; set; }
         public Guid? AgentInstanceId { get; set; }
         public string AgentHostType { get; set; } = string.Empty;
         public string? AgentInstanceSnapshotJson { get; set; }
     }
 
-    private sealed record AgentInstanceSnapshotName(string? DisplayName);
+    private sealed record SnapshotNames(string? DisplayName, string? AgentDefinitionName);
 
     private static readonly JsonSerializerOptions SnapshotJsonOptions = new(JsonSerializerDefaults.Web);
 
@@ -151,8 +154,8 @@ internal static class BoardCardHydrator
         string? ResolveWp5LastAgentName(Guid cardId)
         {
             if (!lastWp5RunByCard.TryGetValue(cardId, out var run)) return null;
-            var snapshotName = TryReadSnapshotDisplayName(run.AgentInstanceSnapshotJson);
-            if (!string.IsNullOrWhiteSpace(snapshotName)) return snapshotName;
+            var snapshotName = TryReadSnapshotNames(run.AgentInstanceSnapshotJson)?.DisplayName;
+            if (!string.IsNullOrWhiteSpace(snapshotName)) return snapshotName.Trim();
             if (run.AgentInstanceId.HasValue)
             {
                 var instanceName = ResolveInstanceDisplayName(run.AgentInstanceId.Value);
@@ -194,6 +197,11 @@ internal static class BoardCardHydrator
                     ? ResolveWp5LastAgentName(c.Id) ?? lastAgentByCard.GetValueOrDefault(c.Id)
                     : lastAgentByCard.GetValueOrDefault(c.Id));
 
+            var definitionRun = c.DispatchMode == AgentDispatchTargetModes.Builtin
+                && lastWp5RunByCard.TryGetValue(c.Id, out var latest)
+                && latest.AssignmentRevision == c.AssignmentRevision && latest.AgentDefinitionId.HasValue
+                ? latest : null;
+
             return new BoardCardDto
             {
                 Id = c.Id,
@@ -221,6 +229,8 @@ internal static class BoardCardHydrator
                 CurrentExecutionRequestId = c.CurrentExecutionRequestId,
                 AssignmentRevision = c.AssignmentRevision,
                 DispatchMode = c.DispatchMode,
+                AgentDefinitionId = definitionRun?.AgentDefinitionId,
+                AgentDefinitionName = definitionRun?.AgentDefinitionName,
                 TargetAgentInstanceId = c.TargetAgentInstanceId,
                 TargetAgentInstanceName = c.TargetAgentInstanceId.HasValue
                     ? ResolveInstanceDisplayName(c.TargetAgentInstanceId.Value)
@@ -291,6 +301,10 @@ internal static class BoardCardHydrator
             const string sql = """
                 SELECT DISTINCT ON (d.source_id)
                        d.source_id AS card_id,
+                       d.assignment_revision,
+                       r.agent_definition_id,
+                       CASE WHEN jsonb_typeof(r.task_jsonb -> 'agentDefinitionName') = 'string'
+                            THEN r.task_jsonb ->> 'agentDefinitionName' END AS agent_definition_name,
                        COALESCE(r.agent_instance_id, d.agent_instance_id) AS agent_instance_id,
                        r.agent_host_type AS agent_host_type,
                        r.agent_instance_snapshot_jsonb::text AS agent_instance_snapshot_json
@@ -321,6 +335,9 @@ internal static class BoardCardHydrator
             select new CardLastWp5RunRow
             {
                 CardId = d.SourceId,
+                AssignmentRevision = d.AssignmentRevision,
+                AgentDefinitionId = r.AgentDefinitionId,
+                AgentDefinitionName = r.AgentDefinitionId.HasValue ? ReadDefinitionName(r.TaskJson) : null,
                 AgentInstanceId = r.AgentInstanceId ?? d.AgentInstanceId,
                 AgentHostType = r.AgentHostType,
                 AgentInstanceSnapshotJson = r.AgentInstanceSnapshotJson,
@@ -332,13 +349,14 @@ internal static class BoardCardHydrator
             .ToDictionary(g => g.Key, g => g.First());
     }
 
-    private static string? TryReadSnapshotDisplayName(string? snapshotJson)
+    private static string? ReadDefinitionName(string taskJson) => TryReadSnapshotNames(taskJson)?.AgentDefinitionName;
+
+    private static SnapshotNames? TryReadSnapshotNames(string? snapshotJson)
     {
         if (string.IsNullOrWhiteSpace(snapshotJson)) return null;
         try
         {
-            var parsed = JsonSerializer.Deserialize<AgentInstanceSnapshotName>(snapshotJson, SnapshotJsonOptions);
-            return string.IsNullOrWhiteSpace(parsed?.DisplayName) ? null : parsed.DisplayName.Trim();
+            return JsonSerializer.Deserialize<SnapshotNames>(snapshotJson, SnapshotJsonOptions);
         }
         catch (JsonException)
         {

@@ -68,6 +68,7 @@ vi.mock("@/hooks/use-board-card-stream", () => ({
 }));
 
 import { CardDetailDrawer } from "./CardDetailDrawer";
+import { makeCard as makeDispatchCard } from "./dispatchTestFixtures";
 
 function renderDrawer(ui: ReactNode) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
@@ -75,35 +76,15 @@ function renderDrawer(ui: ReactNode) {
 }
 
 function makeCard(overrides: Partial<BoardCardDto> = {}): BoardCardDto {
-  return {
-    id: "card-1",
-    teamId: "team-1",
-    boardId: "board-1",
+  return makeDispatchCard({
     cardNumber: 7,
     title: "Review me",
-    descriptionMd: "",
     status: "PendingReview",
-    completionPolicy: "ExternalConfirm",
     labels: [],
-    sourceType: null,
-    sourceId: null,
-    sourceUrl: null,
-    splitBatchId: null,
-    repositoryId: null,
-    repositoryFullPath: null,
-    prUrl: null,
-    deliverySummary: null,
-    assigneeUserId: null,
-    assigneeUserName: null,
-    activeLeaseId: null,
-    activeLease: null,
-    deliveredAt: null,
-    completedAt: null,
-    archivedAt: null,
     createdDate: "2026-01-01T00:00:00Z",
     lastModifiedDate: "2026-01-01T00:00:00Z",
     ...overrides,
-  };
+  });
 }
 
 describe("CardDetailDrawer", () => {
@@ -332,6 +313,19 @@ describe("CardDetailDrawer", () => {
     expect(screen.getByText(/· dispatch expired — returned to queue$/)).toBeInTheDocument();
     expect(screen.getByText(/· closed dispatch$/)).toBeInTheDocument();
     expect(detailRefetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows the assigned Builtin snapshot in the agent row and dispatch target", () => {
+    detailState.data = {
+      card: makeCard({
+        status: "PendingDispatch", dispatchManaged: true, currentExecutionRequestId: "req-1",
+        dispatchMode: "Builtin", agentDefinitionId: "a1", agentDefinitionName: "API Reviewer",
+      }),
+      timeline: [],
+    };
+    renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+    expect(screen.getAllByText("API Reviewer")).toHaveLength(2);
+    expect(screen.queryByText("Builtin agent")).not.toBeInTheDocument();
   });
 
   it("renders WP5 dispatch banner with mode, target, real instance route link, run ID reference, and automatic deadline expiration", () => {

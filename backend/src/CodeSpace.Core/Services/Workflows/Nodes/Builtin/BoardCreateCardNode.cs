@@ -56,6 +56,7 @@ public sealed class BoardCreateCardNode : INodeRuntime
                 "dispatchTimeoutSeconds": { "type": "integer", "minimum": 1, "description": "Optional WP5 dispatch window in seconds when dispatchDeadlineAt is omitted." },
                 "commitSha": { "type": "string", "description": "Optional pinned git commit SHA (requires repositoryId)." },
                 "acceptanceCriteria": { "type": "string", "x-long": true, "description": "Optional acceptance criteria forwarded to the WP5 executor." },
+                "agentDefinitionId": { "type": "string", "format": "uuid", "x-selector": "agent", "description": "Select a team Agent with dispatchMode set to Builtin. Leave harness and model empty to use the Agent's configuration." },
                 "harness": { "type": "string", "description": "Optional harness override for Builtin mode." },
                 "model": { "type": "string", "description": "Optional model override for Builtin mode." }
               },

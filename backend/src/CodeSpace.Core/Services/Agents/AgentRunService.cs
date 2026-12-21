@@ -269,8 +269,11 @@ public sealed partial class AgentRunService : IAgentRunService, IExternalAgentRu
             JsonSerializer.Serialize(snapshot, AgentJson.Options), cancellationToken).ConfigureAwait(false);
     }
 
+    internal Task<AgentRun> CreateWorkflowBoardRunAsync(AgentTask task, Guid teamId, Guid sourceId, CancellationToken cancellationToken) =>
+        CreateCoreAsync(task, teamId, null, null, "", null, null, cancellationToken, boardWorkflowSourceId: sourceId);
+
     private async Task<AgentRun> CreateCoreAsync(AgentTask task, Guid teamId, Guid? workflowRunId, string? nodeId,
-        string iterationKey, Guid? instanceId, string? snapshotJson, CancellationToken cancellationToken)
+        string iterationKey, Guid? instanceId, string? snapshotJson, CancellationToken cancellationToken, Guid? boardWorkflowSourceId = null)
     {
         // Fail-closed admission gate (D4a): refuse the run BEFORE persisting if the team or the deployment is at
         // its in-flight cap. Throws AgentRunAdmissionException, which the engine wraps into a clean node failure
@@ -278,7 +281,7 @@ public sealed partial class AgentRunService : IAgentRunService, IExternalAgentRu
         await _admissionController.EnsureAgentRunAdmittedAsync(teamId, cancellationToken).ConfigureAwait(false);
 
         var agentRunId = Guid.NewGuid();
-        task = await _authority.AdmitAgentAsync(new AgentAuthorityAdmission(task, teamId, agentRunId, workflowRunId), cancellationToken).ConfigureAwait(false);
+        task = await _authority.AdmitAgentAsync(new AgentAuthorityAdmission(task, teamId, agentRunId, workflowRunId ?? boardWorkflowSourceId), cancellationToken).ConfigureAwait(false);
         task = await _lessonInjector.InjectAsync(new Learning.AgentLessonInjectionRequest(task, teamId, workflowRunId, nodeId, iterationKey), cancellationToken).ConfigureAwait(false);
         return await PersistCreatedAsync(new AgentRunCreation
         {

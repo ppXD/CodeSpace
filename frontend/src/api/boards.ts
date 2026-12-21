@@ -83,6 +83,8 @@ export interface BoardCardDto {
   currentExecutionRequestId?: string | null;
   assignmentRevision?: number;
   dispatchMode?: string | null;
+  agentDefinitionId?: string | null;
+  agentDefinitionName?: string | null;
   targetAgentInstanceId?: string | null;
   targetAgentInstanceName?: string | null;
   dispatchDeadlineAt?: string | null;
@@ -171,6 +173,7 @@ export interface CreateBoardCardInput {
 
 export interface DispatchBoardCardInput {
   targetMode: BoardDispatchTargetMode;
+  agentDefinitionId?: string | null;
   targetUserId?: string | null;
   targetAgentInstanceId?: string | null;
   executionRequestId?: string | null;

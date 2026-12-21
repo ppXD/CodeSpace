@@ -38,6 +38,18 @@ function makeCard(overrides: Partial<BoardCardDto>): BoardCardDto {
 }
 
 describe("BoardColumns", () => {
+  it.each(["PendingDispatch", "InProgress", "PendingReview", "Done"] as const)(
+    "shows the assigned Builtin snapshot instead of the old worker in %s", (status) => {
+      const card = makeCard({
+        status, dispatchManaged: true, dispatchMode: "Builtin", currentExecutionRequestId: "req-1",
+        agentDefinitionId: "a1", agentDefinitionName: "API Reviewer", lastAgentName: "Previous worker",
+      });
+      render(<BoardColumns cards={[card]} selectedCardId={null} onSelectCard={vi.fn()} />);
+      expect(screen.getByText("API Reviewer")).toBeInTheDocument();
+      expect(screen.queryByText("Previous worker")).not.toBeInTheDocument();
+    },
+  );
+
   it("renders all 4 fixed columns and places cards by status without drag-and-drop", () => {
     const onSelect = vi.fn();
     const cards: BoardCardDto[] = [

@@ -55,7 +55,12 @@ public sealed class AgentDefinitionResolver : IAgentDefinitionResolver, IScopedD
 
         var skills = await LoadSkillsAsync(id, teamId, cancellationToken).ConfigureAwait(false);
 
-        return task with { Goal = goal, SystemPrompt = systemPrompt, Model = model, Tools = tools, ModelCredentialId = modelCredentialId, Skills = skills };
+        return task with
+        {
+            Goal = goal, SystemPrompt = systemPrompt, Model = model, Tools = tools,
+            ModelCredentialId = modelCredentialId, Skills = skills,
+            AgentDefinitionName = task.BoardCardId.HasValue ? persona.Name : null,
+        };
     }
 
     /// <summary>
