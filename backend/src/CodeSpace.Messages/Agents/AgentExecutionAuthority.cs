@@ -3,6 +3,8 @@ using CodeSpace.Messages.Enums;
 
 namespace CodeSpace.Messages.Agents;
 
+public sealed record BoardWorkflowAncestor(Guid TeamId, Guid RunId, int? Generation);
+
 /// <summary>Server-issued provenance for an execution ceiling. A serialized copy supplied by a caller grants nothing.</summary>
 public sealed record AgentExecutionAuthority
 {
