@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Net.Sockets;
 using System.Text;
+using CodeSpace.Core.Services.Agents;
 using CodeSpace.Core.Services.Agents.AgentRunLogging;
 using CodeSpace.Core.Services.Agents.Mcp;
 using CodeSpace.Core.Services.Agents.Sandbox;
@@ -2209,6 +2210,404 @@ public sealed class LocalProcessDurableRunnerTests : IDisposable
         continuation.ShouldHaveSingleItem().ShouldBe(new SandboxOutputFrame("你", readChunk - 2, readChunk + 2, true));
         continuation[0].Text.ShouldNotContain("�", customMessage: "neither side of a bounded read may decode half a UTF-8 character");
         end.ShouldBe(readChunk + 2);
+    }
+
+    [Fact]
+    public async Task DrainAllFramesAsync_drains_multi_chunk_output_marking_bounded_cut_incomplete()
+    {
+        const int readChunk = 8 * 1024 * 1024;
+        var prefix = new string('x', readChunk - 2);
+        var path = Path.Combine(TempDir(), "multi-chunk-drain.log");
+        var bytes = Encoding.UTF8.GetBytes(prefix + "你tail\nshort line\nfinal-partial");
+        File.WriteAllBytes(path, bytes);
+
+        var frames = new List<SandboxOutputFrame>();
+        var end = await LocalProcessRunner.DrainAllFramesAsync(path, 0, (frame, _) => { frames.Add(frame); return Task.CompletedTask; }, CancellationToken.None);
+
+        end.ShouldBe(bytes.Length);
+        frames.Count.ShouldBe(4);
+        frames[0].ShouldBe(new SandboxOutputFrame(prefix, 0, readChunk - 2, false));
+        frames[1].ShouldBe(new SandboxOutputFrame("你tail", readChunk - 2, readChunk + 6, true));
+        frames[2].ShouldBe(new SandboxOutputFrame("short line", readChunk + 6, readChunk + 17, true));
+        frames[3].ShouldBe(new SandboxOutputFrame("final-partial", readChunk + 17, bytes.Length, true));
+    }
+
+    [Fact]
+    public async Task DrainAllFramesAsync_stops_immediately_when_callback_cancels_token_without_throwing()
+    {
+        var path = Path.Combine(TempDir(), "cancel-drain.log");
+        File.WriteAllText(path, "line-0\nline-1\nline-2\nline-3\n");
+
+        using var cts = new CancellationTokenSource();
+        var delivered = new List<string>();
+        var checkpoints = new List<long>();
+
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            LocalProcessRunner.DrainAllFramesAsync(
+                path,
+                0,
+                (frame, _) =>
+                {
+                    delivered.Add(frame.Text);
+                    cts.Cancel(); // Return normally after cancelling token.
+                    return Task.CompletedTask;
+                },
+                cts.Token,
+                (offset, _) =>
+                {
+                    checkpoints.Add(offset);
+                    return Task.CompletedTask;
+                }));
+
+        delivered.ShouldBe(["line-0"], "frames after cancellation must never be delivered");
+        checkpoints.ShouldBeEmpty("cancelled batch must not advance checkpoint");
+    }
+
+    [Fact]
+    public async Task DrainAllFramesAsync_stops_and_skips_checkpoint_when_callback_cancels_on_last_frame()
+    {
+        var path = Path.Combine(TempDir(), "cancel-last-frame.log");
+        File.WriteAllText(path, "only-line\n");
+
+        using var cts = new CancellationTokenSource();
+        var delivered = new List<string>();
+        var checkpoints = new List<long>();
+
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            LocalProcessRunner.DrainAllFramesAsync(
+                path,
+                0,
+                (frame, _) =>
+                {
+                    delivered.Add(frame.Text);
+                    cts.Cancel(); // Cancel on the final frame without throwing.
+                    return Task.CompletedTask;
+                },
+                cts.Token,
+                (offset, _) =>
+                {
+                    checkpoints.Add(offset);
+                    return Task.CompletedTask;
+                }));
+
+        delivered.ShouldBe(["only-line"]);
+        checkpoints.ShouldBeEmpty("cancelling on the last frame must not checkpoint or return normally");
+    }
+
+    [Fact]
+    public async Task DrainAllFramesAsync_checkpoints_each_complete_batch_and_defers_across_mid_line_cut()
+    {
+        const int readChunk = 8 * 1024 * 1024;
+        var path = Path.Combine(TempDir(), "checkpoint-drain.log");
+        // Batch 1 (complete lines ending at ~5 MiB) + Batch 2 (long > 8 MiB line cut mid-line) + Batch 3 (continuation + tail).
+        var part1 = new string('a', 5 * 1024 * 1024) + "\n";
+        var part2 = new string('b', readChunk + 16) + "\n";
+        var part3 = "tail-line\n";
+        var bytes = Encoding.UTF8.GetBytes(part1 + part2 + part3);
+        File.WriteAllBytes(path, bytes);
+
+        var frames = new List<SandboxOutputFrame>();
+        var checkpoints = new List<long>();
+
+        var end = await LocalProcessRunner.DrainAllFramesAsync(
+            path,
+            0,
+            (frame, _) =>
+            {
+                frames.Add(frame);
+                return Task.CompletedTask;
+            },
+            CancellationToken.None,
+            (offset, _) =>
+            {
+                checkpoints.Add(offset);
+                return Task.CompletedTask;
+            });
+
+        end.ShouldBe(bytes.Length);
+        // Checkpoint 1 landed right after part1 (complete line), NOT mid-cut of part2, then final checkpoint at EOF.
+        checkpoints.Count.ShouldBe(2);
+        checkpoints[0].ShouldBe(Encoding.UTF8.GetByteCount(part1));
+        checkpoints[1].ShouldBe(bytes.Length);
+        frames.Count(f => !f.IsComplete).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task DrainAllFramesAsync_throws_when_final_checkpoint_cancels_token_without_throwing()
+    {
+        var path = Path.Combine(TempDir(), "cancel-final-checkpoint.log");
+        var bytes = Encoding.UTF8.GetBytes("only-line\n");
+        File.WriteAllBytes(path, bytes);
+
+        using var cts = new CancellationTokenSource();
+        var delivered = new List<string>();
+        var checkpoints = new List<long>();
+
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            LocalProcessRunner.DrainAllFramesAsync(
+                path,
+                0,
+                (frame, _) =>
+                {
+                    delivered.Add(frame.Text);
+                    return Task.CompletedTask;
+                },
+                cts.Token,
+                (offset, _) =>
+                {
+                    checkpoints.Add(offset);
+                    cts.Cancel(); // Cancel inside the final EOF checkpoint and return normally.
+                    return Task.CompletedTask;
+                }));
+
+        delivered.ShouldBe(["only-line"]);
+        checkpoints.ShouldBe([bytes.Length]);
+    }
+
+    [Fact]
+    public async Task AttachAsync_throws_when_checkpoint_cancels_token_without_throwing_on_exited_spool()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var spoolDir = TempDir();
+        var bytes = Encoding.UTF8.GetBytes("only-line\n");
+        await File.WriteAllBytesAsync(Path.Combine(spoolDir, "out.log"), bytes);
+        await File.WriteAllTextAsync(Path.Combine(spoolDir, "exit"), "0");
+
+        var handle = new SandboxHandle
+        {
+            Kind = LocalProcessRunner.LocalKind,
+            ProcessId = 2147480098,
+            SpoolDirectory = spoolDir,
+            Deadline = DateTimeOffset.UtcNow.AddMinutes(5),
+        };
+
+        using var cts = new CancellationTokenSource();
+        var checkpoints = new List<long>();
+
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            _runner.AttachAsync(
+                handle,
+                (_, _) => Task.CompletedTask,
+                cts.Token,
+                (offset, _) =>
+                {
+                    checkpoints.Add(offset);
+                    cts.Cancel(); // Cancel inside live checkpoint and return normally before exit completion runs.
+                    return Task.CompletedTask;
+                }));
+
+        checkpoints.ShouldBe([bytes.Length]);
+    }
+
+    [Fact]
+    public async Task AttachAsync_defers_checkpoint_on_partial_first_line_and_redacts_split_secret_after_reattach()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        const int readChunk = 8 * 1024 * 1024;
+        const string secret = "sk-attach-split-boundary-9f2a7c4e1b8d6035";
+        var redactor = new SecretRedactor([secret]);
+
+        // First line exceeds 8 MiB with the secret straddling the first read-chunk boundary (12 chars before the cut).
+        var spoolDir = TempDir();
+        var line1Prefix = new string('x', readChunk - 12);
+        var content = line1Prefix + secret + "\npost-line\n";
+        var bytes = Encoding.UTF8.GetBytes(content);
+        await File.WriteAllBytesAsync(Path.Combine(spoolDir, "out.log"), bytes);
+        await File.WriteAllTextAsync(Path.Combine(spoolDir, "exit"), "0");
+
+        var handle = new SandboxHandle
+        {
+            Kind = LocalProcessRunner.LocalKind,
+            ProcessId = 2147480099,
+            SpoolDirectory = spoolDir,
+            Deadline = DateTimeOffset.UtcNow.AddMinutes(5),
+        };
+
+        // Observer 1 enters through real AttachAsync:
+        //   - Frame 0 is the partial first chunk (IsComplete = false). Processing it returns normally so the live
+        //     loop reaches its checkpoint decision immediately afterward — which MUST skip checkpointing mid-line.
+        //   - Frame 1 simulates a worker interruption right before the continuation is processed.
+        using var interruptCts = new CancellationTokenSource();
+        var firstStream = redactor.CreateFrameStream();
+        var firstRedacted = new List<string>();
+        var firstCheckpoints = new List<long>();
+        var observedFrames = 0;
+
+        await Should.ThrowAsync<OperationCanceledException>(() =>
+            _runner.AttachAsync(
+                handle,
+                (frame, _) =>
+                {
+                    observedFrames++;
+                    if (observedFrames == 1)
+                    {
+                        frame.IsComplete.ShouldBeFalse("first >8 MiB chunk ends mid-line");
+                        firstRedacted.Add(firstStream.Redact(frame.Text, frame.IsComplete));
+                        return Task.CompletedTask;
+                    }
+
+                    interruptCts.Cancel();
+                    throw new OperationCanceledException(interruptCts.Token);
+                },
+                interruptCts.Token,
+                (offset, _) =>
+                {
+                    firstCheckpoints.Add(offset);
+                    return Task.CompletedTask;
+                }));
+
+        firstCheckpoints.ShouldBeEmpty("AttachAsync must not persist a mid-line checkpoint when the batch ends incomplete");
+        var persistedOffset = firstCheckpoints.LastOrDefault();
+        persistedOffset.ShouldBe(0);
+
+        // Observer 2 re-attaches from the persisted offset (0) with a fresh redaction stream (empty carry).
+        var secondStream = redactor.CreateFrameStream();
+        var secondRedacted = new List<string>();
+        var secondCheckpoints = new List<long>();
+
+        var result = await _runner.AttachAsync(
+            handle with { StdoutOffset = persistedOffset },
+            (frame, _) =>
+            {
+                secondRedacted.Add(secondStream.Redact(frame.Text, frame.IsComplete));
+                return Task.CompletedTask;
+            },
+            CancellationToken.None,
+            (offset, _) =>
+            {
+                secondCheckpoints.Add(offset);
+                return Task.CompletedTask;
+            });
+
+        result.Status.ShouldBe(SandboxStatus.Success);
+        secondCheckpoints.ShouldBe([bytes.Length], "checkpoint advances only once the complete-line boundary is reached");
+        secondRedacted.Count.ShouldBe(3);
+        string.Concat(secondRedacted[0], secondRedacted[1]).ShouldBe(line1Prefix + SecretRedactor.Placeholder);
+        secondRedacted[2].ShouldBe("post-line");
+
+        foreach (var emitted in firstRedacted.Concat(secondRedacted))
+            for (var start = 0; start + 6 <= secret.Length; start++)
+                emitted.Contains(secret.Substring(start, 6), StringComparison.Ordinal)
+                    .ShouldBeFalse($"no fragment of the split secret ('{secret.Substring(start, 6)}') may leak across restart");
+    }
+
+    [Fact]
+    public void ReplayFrames_replays_exact_bounded_prefix_including_multi_chunk_and_unterminated_eof()
+    {
+        const int readChunk = 8 * 1024 * 1024;
+        var spoolDir = TempDir();
+        var part1 = new string('a', readChunk + 16) + "\n";
+        var part2 = "before-head\n";
+        var tail = "after-head\n";
+        var prefixLength = Encoding.UTF8.GetByteCount(part1 + part2);
+        File.WriteAllBytes(Path.Combine(spoolDir, "out.log"), Encoding.UTF8.GetBytes(part1 + part2 + tail));
+
+        var replayed = new List<SandboxOutputFrame>();
+        var fullResult = LocalProcessRunner.ReplayFrames(spoolDir, prefixLength, replayed.Add, CancellationToken.None);
+
+        fullResult.ShouldBe(new LocalProcessRunner.SpoolReplayResult(prefixLength, true));
+        replayed.Count.ShouldBe(3);
+        replayed[0].IsComplete.ShouldBeFalse();
+        replayed[1].IsComplete.ShouldBeTrue();
+        string.Concat(replayed[0].Text, replayed[1].Text).ShouldBe(new string('a', readChunk + 16));
+        replayed[2].Text.ShouldBe("before-head");
+        replayed[2].IsComplete.ShouldBeTrue();
+        replayed[^1].SourceEndOffsetBytes.ShouldBe(prefixLength);
+
+        // Unterminated trailing line at current EOF stays IsComplete=false during prefix replay because the producer
+        // may still be running and append more bytes; redactor carry must remain intact until AttachAsync observes exit.
+        var eofSpool = TempDir();
+        var eofBytes = Encoding.UTF8.GetBytes("{\"type\":\"turn.failed\"}");
+        File.WriteAllBytes(Path.Combine(eofSpool, "out.log"), eofBytes);
+        var eofFrames = new List<SandboxOutputFrame>();
+        var eofResult = LocalProcessRunner.ReplayFrames(eofSpool, eofBytes.Length, eofFrames.Add, CancellationToken.None);
+        eofResult.ShouldBe(new LocalProcessRunner.SpoolReplayResult(eofBytes.Length, true));
+        eofFrames.ShouldHaveSingleItem().ShouldBe(new SandboxOutputFrame("{\"type\":\"turn.failed\"}", 0, eofBytes.Length, false));
+
+        // Legacy mid-line cap strictly before EOF keeps IsComplete=false so frame redaction holds its carry.
+        var partialSpool = TempDir();
+        File.WriteAllBytes(Path.Combine(partialSpool, "out.log"), Encoding.UTF8.GetBytes("head-secret-tail\n"));
+        var partialFrames = new List<SandboxOutputFrame>();
+        var partialResult = LocalProcessRunner.ReplayFrames(partialSpool, 11, partialFrames.Add, CancellationToken.None);
+        partialResult.ShouldBe(new LocalProcessRunner.SpoolReplayResult(11, true));
+        partialFrames.ShouldHaveSingleItem().ShouldBe(new SandboxOutputFrame("head-secret", 0, 11, false));
+
+        // Missing spool file reports incomplete replay at byte 0.
+        var missingSpool = TempDir();
+        var missingFrames = new List<SandboxOutputFrame>();
+        LocalProcessRunner.ReplayFrames(missingSpool, 64, missingFrames.Add, CancellationToken.None)
+            .ShouldBe(new LocalProcessRunner.SpoolReplayResult(0, false));
+        missingFrames.ShouldBeEmpty();
+
+        // Truncated spool shorter than target checkpoint reports the actual reached byte and ReachedTarget=false.
+        var truncatedSpool = TempDir();
+        var truncatedBytes = Encoding.UTF8.GetBytes("line-1\n");
+        File.WriteAllBytes(Path.Combine(truncatedSpool, "out.log"), truncatedBytes);
+        var truncatedFrames = new List<SandboxOutputFrame>();
+        LocalProcessRunner.ReplayFrames(truncatedSpool, 128, truncatedFrames.Add, CancellationToken.None)
+            .ShouldBe(new LocalProcessRunner.SpoolReplayResult(truncatedBytes.Length, false));
+        truncatedFrames.ShouldHaveSingleItem().Text.ShouldBe("line-1");
+    }
+
+    [Fact]
+    public async Task AttachAsync_completes_exact_8mib_unterminated_line_flushes_redactor_carry_and_checkpoints_eof()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        const int readChunk = 8 * 1024 * 1024;
+        const string secret = "sk-exact-chunk-secret-value-9a7b5c3d";
+        var partialSecretPrefix = secret[..14];
+        var redactor = new SecretRedactor([secret]);
+
+        // Exact 8 MiB ASCII line with NO trailing newline, ending with a partial prefix of the configured secret.
+        // The live pass consumes all 8 MiB with IsComplete=false and leaves the redactor holding the partial prefix
+        // in its carry; once the exit marker is confirmed, AttachAsync must complete the frame, flush that held-back
+        // suffix intact, and advance the durable checkpoint to exact EOF.
+        var spoolDir = TempDir();
+        var fullLine = new string('a', readChunk - partialSecretPrefix.Length) + partialSecretPrefix;
+        var bytes = Encoding.UTF8.GetBytes(fullLine);
+        bytes.Length.ShouldBe(readChunk);
+        await File.WriteAllBytesAsync(Path.Combine(spoolDir, "out.log"), bytes);
+        await File.WriteAllTextAsync(Path.Combine(spoolDir, "exit"), "0");
+
+        var handle = new SandboxHandle
+        {
+            Kind = LocalProcessRunner.LocalKind,
+            ProcessId = 2147480097,
+            SpoolDirectory = spoolDir,
+            Deadline = DateTimeOffset.UtcNow.AddMinutes(5),
+        };
+
+        var stream = redactor.CreateFrameStream();
+        var frames = new List<SandboxOutputFrame>();
+        var redactedChunks = new List<string>();
+        var checkpoints = new List<long>();
+
+        var result = await _runner.AttachAsync(
+            handle,
+            (frame, _) =>
+            {
+                frames.Add(frame);
+                redactedChunks.Add(stream.Redact(frame.Text, frame.IsComplete));
+                return Task.CompletedTask;
+            },
+            CancellationToken.None,
+            (offset, _) =>
+            {
+                checkpoints.Add(offset);
+                return Task.CompletedTask;
+            });
+
+        result.Status.ShouldBe(SandboxStatus.Success);
+        frames.Count.ShouldBe(2);
+        frames[0].IsComplete.ShouldBeFalse("live read cannot yet know whether more bytes follow the 8 MiB chunk");
+        frames[1].ShouldBe(new SandboxOutputFrame(string.Empty, readChunk, readChunk, true));
+        redactedChunks[0].Length.ShouldBeLessThan(readChunk, "precondition: the redactor held back the trailing partial secret prefix while the frame was incomplete");
+        redactedChunks[1].ShouldNotBeEmpty("the terminal completion frame must flush the held-back partial prefix");
+        string.Concat(redactedChunks).ShouldBe(fullLine, "the full 8 MiB line including the trailing partial prefix must survive intact");
+        checkpoints.ShouldBe([readChunk], "final checkpoint must advance to exact EOF once the trailing frame is completed");
     }
 
     /// <summary>
