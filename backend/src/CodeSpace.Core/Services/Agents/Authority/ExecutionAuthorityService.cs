@@ -6,6 +6,7 @@ using CodeSpace.Core.Services.Agents.Authority.Exceptions;
 using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Identity;
 using CodeSpace.Core.Services.Workflows;
+using CodeSpace.Core.Services.Workflows.Engine;
 using CodeSpace.Core.Services.Workflows.RunSources;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Authorization;
@@ -42,11 +43,15 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
     public async Task<AgentTask> AdmitAgentAsync(AgentAuthorityAdmission admission, CancellationToken cancellationToken)
     {
         AgentExecutionAuthority receipt;
-        if (admission.WorkflowRunId is { } workflowRunId)
+        int? boardGeneration = null;
+        if ((admission.WorkflowRunId ?? admission.BoardWorkflowSourceId) is { } workflowRunId)
         {
+            if (admission.BoardWorkflowSourceId.HasValue)
+                await RunGenerationFence.EnterAsync(_db, workflowRunId, cancellationToken).ConfigureAwait(false);
             var run = await LoadWorkflowAsync(workflowRunId, admission.TeamId, cancellationToken).ConfigureAwait(false);
             receipt = await ReadWorkflowReceiptAsync(run, new HashSet<Guid>(), cancellationToken).ConfigureAwait(false);
             await ValidateWorkflowAsync(run, receipt, cancellationToken).ConfigureAwait(false);
+            if (admission.BoardWorkflowSourceId.HasValue) boardGeneration = run.Generation;
         }
         else
         {
@@ -69,7 +74,11 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
             WriteScope = maximum.WriteScope == AgentWriteScope.ReadOnly ? AgentWriteScope.ReadOnly : admission.Task.Permissions.WriteScope,
         };
         // Never trust an incoming receipt, including when retrying a task supplied by a model or caller.
-        return admission.Task with { Autonomy = effective, Permissions = permissions, ExecutionAuthority = receipt };
+        return admission.Task with
+        {
+            Autonomy = effective, Permissions = permissions, ExecutionAuthority = receipt,
+            BoardWorkflowGeneration = boardGeneration,
+        };
     }
 
     public async Task EnsureAgentActionAsync(Guid agentRunId, Guid teamId, CancellationToken cancellationToken)
@@ -97,6 +106,7 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
         else if ((agent.WorkflowRunId ?? boardSource) is { } workflowRunId)
         {
             var run = await LoadWorkflowAsync(workflowRunId, teamId, cancellationToken).ConfigureAwait(false);
+            if (boardSource.HasValue && task.BoardWorkflowGeneration != run.Generation) throw Denied("workflow-generation-mismatch");
             var canonical = await ReadWorkflowReceiptAsync(run, new HashSet<Guid>(), cancellationToken).ConfigureAwait(false);
             // Pre-receipt agent rows may use their verified workflow source, bounded by their own frozen task.
             if (receipt != null && !JsonElement.DeepEquals(JsonSerializer.SerializeToElement(receipt, AgentJson.Options), JsonSerializer.SerializeToElement(canonical, AgentJson.Options))) throw Denied("receipt-mismatch");

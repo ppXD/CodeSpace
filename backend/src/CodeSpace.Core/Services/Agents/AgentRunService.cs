@@ -281,7 +281,10 @@ public sealed partial class AgentRunService : IAgentRunService, IExternalAgentRu
         await _admissionController.EnsureAgentRunAdmittedAsync(teamId, cancellationToken).ConfigureAwait(false);
 
         var agentRunId = Guid.NewGuid();
-        task = await _authority.AdmitAgentAsync(new AgentAuthorityAdmission(task, teamId, agentRunId, workflowRunId ?? boardWorkflowSourceId), cancellationToken).ConfigureAwait(false);
+        task = await _authority.AdmitAgentAsync(new AgentAuthorityAdmission(task, teamId, agentRunId, workflowRunId)
+        {
+            BoardWorkflowSourceId = boardWorkflowSourceId,
+        }, cancellationToken).ConfigureAwait(false);
         task = await _lessonInjector.InjectAsync(new Learning.AgentLessonInjectionRequest(task, teamId, workflowRunId, nodeId, iterationKey), cancellationToken).ConfigureAwait(false);
         return await PersistCreatedAsync(new AgentRunCreation
         {

@@ -7,7 +7,9 @@ using CodeSpace.Core.Services.Agents.Authority.Exceptions;
 using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Eval;
 using CodeSpace.Core.Services.Boards;
+using CodeSpace.Core.Services.Workflows;
 using CodeSpace.Core.Services.Workflows.Engine;
+using CodeSpace.Core.Services.Workflows.Lifecycle;
 using CodeSpace.IntegrationTests.Workflows.Infrastructure;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Commands.Boards;
@@ -94,16 +96,20 @@ public sealed partial class BoardWp5DispatchIntegrationFlowTests
         error.Kind.ShouldBe(FailureKind.Conflict);
     }
 
-    private sealed class BoardWorkerHarness : IAgentHarness
+    private sealed class BoardWorkerHarness(Action? beforeLaunch = null) : IAgentHarness
     {
         public string Kind => "codex-cli";
         public string Version => "test";
         public IReadOnlyList<string> Models => ["private-model"];
-        public SandboxSpec BuildInvocation(AgentTask task) => new()
+        public SandboxSpec BuildInvocation(AgentTask task)
         {
-            Command = "/bin/sh", Args = ["-c", "echo board-worker-complete"],
-            WorkingDirectory = task.WorkspaceDirectory, TimeoutSeconds = 30,
-        };
+            beforeLaunch?.Invoke();
+            return new SandboxSpec
+            {
+                Command = "/bin/sh", Args = ["-c", "echo board-worker-complete"],
+                WorkingDirectory = task.WorkspaceDirectory, TimeoutSeconds = 30,
+            };
+        }
         public IReadOnlyList<AgentEvent> ParseEvents(string rawLine) =>
             [new AgentEvent { Kind = AgentEventKind.AssistantMessage, Text = rawLine.Trim() }];
         public IAgentEventFolder CreateFolder() => new TestEventFolder((fold, exitCode) => new AgentRunResult
@@ -113,11 +119,7 @@ public sealed partial class BoardWp5DispatchIntegrationFlowTests
         });
     }
 
-    [Theory]
-    [InlineData(WorkflowRunStatus.Failure)]
-    [InlineData(WorkflowRunStatus.Cancelled)]
-    [InlineData(WorkflowRunStatus.Success)]
-    public async Task Definition_claim_rejects_failed_cancelled_or_mismatched_workflow_source(WorkflowRunStatus status)
+    private async Task<(Guid SourceId, Guid WorkflowId, BoardCardDto Card)> SeedWorkflowDispatchAsync()
     {
         var (teamId, ownerId, boardId, _) = await SeedTeamBoardAndRepoAsync(BoardCompletionPolicy.OnDelivery);
         var definitionId = await SeedDefinitionAsync(teamId, ownerId);
@@ -133,7 +135,100 @@ public sealed partial class BoardWp5DispatchIntegrationFlowTests
             new CreateBoardCardInput { BoardId = boardId, Title = "Check authority", SplitMode = "single" },
             new DispatchBoardCardInput { TargetMode = "Builtin", AgentDefinitionId = definitionId },
             BoardActor.Workflow(sourceId), CancellationToken.None);
-        var card = result.Created.Card;
+        return (sourceId, workflowId, result.Created.Card);
+    }
+
+    [Theory]
+    [InlineData(WorkflowRunStatus.Cancelled, 0, AgentRunStatus.Cancelled, "parent-terminal")]
+    [InlineData(WorkflowRunStatus.Failure, 0, AgentRunStatus.Cancelled, "parent-terminal")]
+    [InlineData(WorkflowRunStatus.Success, 0, AgentRunStatus.Succeeded, "completed")]
+    [InlineData(WorkflowRunStatus.Success, 1, AgentRunStatus.Failed, "authority-denied")]
+    public async Task Definition_worker_rechecks_source_after_claim_before_sandbox(
+        WorkflowRunStatus status, int generation, AgentRunStatus expected, string exitReason)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var (sourceId, _, card) = await SeedWorkflowDispatchAsync();
+        var runId = card.CurrentAgentRunId.ShouldNotBeNull();
+        using var verify = _fixture.BeginScope();
+        var db = verify.Resolve<CodeSpaceDbContext>();
+        var harness = new BoardWorkerHarness(() =>
+        {
+            db.AgentRun.AsNoTracking().Single(row => row.Id == runId).Status.ShouldBe(AgentRunStatus.Running);
+            db.WorkflowRun.Where(row => row.Id == sourceId).ExecuteUpdate(update => update
+                .SetProperty(row => row.Status, status).SetProperty(row => row.Generation, generation));
+        });
+        using var worker = _fixture.BeginScope(builder => builder.RegisterInstance(
+            new AgentHarnessRegistry([harness])).As<IAgentHarnessRegistry>());
+        await worker.Resolve<IAgentRunExecutor>().ExecuteAsync(runId, CancellationToken.None);
+        var run = await db.AgentRun.AsNoTracking().SingleAsync(row => row.Id == runId);
+        run.StartedAt.ShouldNotBeNull();
+        run.Status.ShouldBe(expected, run.Error);
+        if (expected != AgentRunStatus.Succeeded) run.RunnerHandleJson.ShouldBeNull();
+        JsonSerializer.Deserialize<AgentRunResult>(run.ResultJson!, AgentJson.Options)!.ExitReason.ShouldBe(exitReason);
+    }
+
+    [Theory]
+    [InlineData(WorkflowRunStatus.Cancelled)]
+    [InlineData(WorkflowRunStatus.Failure)]
+    public async Task Definition_continue_does_not_authorize_previous_generation(WorkflowRunStatus status)
+    {
+        var (sourceId, _, card) = await SeedWorkflowDispatchAsync();
+        using var scope = _fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var records = scope.Resolve<IRunRecordLogger>();
+        var empty = new Dictionary<string, JsonElement>();
+        await records.NodeStartedAsync(sourceId, "end", "", empty, empty, CancellationToken.None);
+        if (status == WorkflowRunStatus.Failure)
+            await records.NodeFailedAsync(sourceId, "end", "", "Failed", TimeSpan.Zero, CancellationToken.None);
+        await db.WorkflowRun.Where(row => row.Id == sourceId).ExecuteUpdateAsync(update => update.SetProperty(row => row.Status, status));
+        (await scope.Resolve<IWorkflowService>().ContinueRunAsync(sourceId, card.TeamId, CancellationToken.None)).ShouldBeTrue();
+        var revived = await db.WorkflowRun.AsNoTracking().SingleAsync(row => row.Id == sourceId);
+        revived.Generation.ShouldBe(1);
+        var error = await Should.ThrowAsync<AgentAuthorityDeniedException>(() => scope.Resolve<IAgentRunService>()
+            .ClaimOwnershipAsync(card.CurrentAgentRunId.ShouldNotBeNull(), CancellationToken.None));
+        error.Reason.ShouldBe("workflow-generation-mismatch");
+    }
+
+    [Fact]
+    public async Task Definition_only_current_walk_can_dispatch_in_revived_generation()
+    {
+        var (sourceId, _, card) = await SeedWorkflowDispatchAsync();
+        using var scope = _fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        await db.WorkflowRun.Where(row => row.Id == sourceId).ExecuteUpdateAsync(update => update.SetProperty(row => row.Generation, 1));
+        var create = new CreateBoardCardInput { BoardId = card.BoardId, Title = "New generation", SplitMode = "single" };
+        var input = new DispatchBoardCardInput { TargetMode = "Builtin", AgentDefinitionId = card.AgentDefinitionId };
+        Task<CreateAndDispatchBoardCardsResult> DispatchAsync() => scope.Resolve<IBoardCardDispatchService>()
+            .CreateAndDispatchCardsAsync(card.TeamId, create, input, BoardActor.Workflow(sourceId), CancellationToken.None);
+        using (RunGenerationFence.Claim(sourceId, 0))
+            await Should.ThrowAsync<RunSupersededException>(DispatchAsync);
+        using var current = RunGenerationFence.Claim(sourceId, 1);
+        var runId = (await DispatchAsync()).Created.Card.CurrentAgentRunId.ShouldNotBeNull();
+        (await scope.Resolve<IAgentRunService>().ClaimOwnershipAsync(runId, CancellationToken.None)).ShouldNotBeNull();
+    }
+
+    [Fact]
+    public async Task Definition_claim_rejects_unverifiable_generation_even_on_first_walk()
+    {
+        var (_, _, card) = await SeedWorkflowDispatchAsync();
+        var runId = card.CurrentAgentRunId.ShouldNotBeNull();
+        using var scope = _fixture.BeginScope();
+        await scope.Resolve<CodeSpaceDbContext>().Database.ExecuteSqlInterpolatedAsync(
+            $"UPDATE agent_run SET task_jsonb = task_jsonb - 'boardWorkflowGeneration' WHERE id = {runId}");
+        var error = await Should.ThrowAsync<AgentAuthorityDeniedException>(() => scope.Resolve<IAgentRunService>()
+            .ClaimOwnershipAsync(runId, CancellationToken.None));
+        error.Reason.ShouldBe("workflow-generation-mismatch");
+    }
+
+    [Theory]
+    [InlineData(WorkflowRunStatus.Failure)]
+    [InlineData(WorkflowRunStatus.Cancelled)]
+    [InlineData(WorkflowRunStatus.Success)]
+    public async Task Definition_claim_rejects_failed_cancelled_or_mismatched_workflow_source(WorkflowRunStatus status)
+    {
+        var (sourceId, workflowId, card) = await SeedWorkflowDispatchAsync();
+        var teamId = card.TeamId;
+        using var worker = _fixture.BeginScope();
         var db = worker.Resolve<CodeSpaceDbContext>();
         await db.WorkflowRun.Where(row => row.Id == sourceId).ExecuteUpdateAsync(update => update.SetProperty(row => row.Status, status));
         if (status == WorkflowRunStatus.Success)
@@ -171,6 +266,9 @@ public sealed partial class BoardWp5DispatchIntegrationFlowTests
         run.WorkflowRunId.ShouldBeNull();
         var task = JsonSerializer.Deserialize<AgentTask>(run.TaskJson, AgentJson.Options).ShouldNotBeNull();
         task.ExecutionAuthority?.LogicalRunId.ShouldBe(workflowRunId);
+        task.BoardWorkflowGeneration.ShouldBe(0);
+        var copy = await author.Resolve<IAgentRunService>().CreateAsync(task, teamId, null, null, cancellationToken: CancellationToken.None);
+        JsonSerializer.Deserialize<AgentTask>(copy.TaskJson, AgentJson.Options)!.BoardWorkflowGeneration.ShouldBeNull();
         using var background = _fixture.BeginScope();
         await Should.ThrowAsync<AgentAuthorityDeniedException>(() => background.Resolve<IAgentRunService>()
             .CreateAsync(task, teamId, null, null, cancellationToken: CancellationToken.None));

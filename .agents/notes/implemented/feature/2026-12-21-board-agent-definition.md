@@ -6,6 +6,8 @@ Status: implemented
 
 看板和工作流需要选择团队 Agent。定义可改名、编辑或删除，重试不能把同一次指派变成另一次执行，历史卡片也不能展示后来改过的名字。
 
+派工与执行是异步的。领取后、启动前来源可能失败或取消；原地 Continue 又会复用运行标识和授权凭据，当前状态不能证明排队任务属于本次执行。
+
 ## Decision
 
 看板派工和工作流建卡、派工仅在显式 Builtin 时接受 agentDefinitionId，与非空 harness、model 互斥。卡片描述（空时用标题）是任务目标，仓库、提交和验收条件归卡片派工。AgentDefinitionResolver 只解析本团队未删除的工作定义，沿用其系统提示、模型、凭据引用、技能和工具。执行端沿用默认 Harness 和运行时模型适配规则。
@@ -14,7 +16,9 @@ BuiltInDispatchBridge 先按未展开的任务指纹回放，只有新运行才�
 
 工作流选择 Agent 时，工作流是授权来源，看板是执行生命周期的所有者。派工服务从服务端 BoardActor 取得来源运行标识，用同团队、同卡片、同请求的 Builtin 分派和 Dispatched 事件核对操作人。准入时按仍有效的工作流授权校验，保留原始授权凭据，但不设置 AgentRun.WorkflowRunId。请求 JSON 和调用者提供的任务凭据不能授予权限。普通看板仍校验当前用户。
 
-领取、重新接管和工具调用复验时，服务端依据派工记录绑定的实际运行和事件认定来源，核对工作流原始凭据、团队、成员资格、权限及执行上限。仅这样验证的独立看板任务允许来源工作流及其祖先已成功结束；取消、失败和撤权仍阻止执行。普通工作流子任务保留父运行关联与终态取消规则。
+仅独立工作流看板派工在准入时把已核验的来源行 Generation 冻结到任务快照 boardWorkflowGeneration，不采信传入任务中的值。引擎节点在派工事务中通过 RunGenerationFence 按当前执行持有的代次加共享锁，防止旧节点读到新代次后以新身份派工。快照在指纹计算和重放判断之后生成，重试不刷新代次。
+
+领取、每轮沙箱启动前、重新接管和工具调用都复用 EnsureAgentActionAsync。服务端依据派工记录绑定的实际运行和事件认定来源，核对来源代次、工作流原始凭据、团队、成员资格、权限及执行上限。仅这样验证的独立看板任务允许同代来源工作流及其祖先已成功结束；取消、失败和撤权仍阻止执行。普通工作流子任务保留父运行关联与终态取消规则。
 
 AgentRun 的现有定义列供统计使用，名称与运行配置一起冻结在任务快照。卡片只从同团队、同指派版本的运行批量读取标识与名称，事件不复制配置。
 
@@ -28,6 +32,10 @@ AgentRun 的现有定义列供统计使用，名称与运行配置一起冻结�
 
 无需迁移或回填；缺少名称快照的旧运行不按当前定义补名。显式重派用新请求号并重新解析。工作流派工无需等待节点就能继续执行；授权复验和关闭后重试需要保留派工来源记录，列表仍使用单次批量投影。
 
+已绑定工作流的独立团队 Agent 任务缺少代次或代次不符时拒绝执行，不把缺失当作第 0 代。失败或取消后原地 Continue、卡住的 supervisor 重新调度都会递增代次，旧任务不能沿用新代次的授权。每轮启动多一次授权复验；数据库检查与进程启动不是原子操作。
+
 ## Testing
 
 在 backend 下执行 dotnet test tests/CodeSpace.UnitTests --filter FullyQualifiedName~BoardWp5DispatchIntegrationUnitTests 和 dotnet test tests/CodeSpace.IntegrationTests --filter 'FullyQualifiedName~BoardWp5DispatchIntegrationFlowTests|FullyQualifiedName~AgentDispatchMigrationCompatibilityTests|FullyQualifiedName~AgentRunExecutorTests.Cancels_a_branch_run'。隔离 PostgreSQL 17 验证配置继承、统计、跨团队拒绝、事务回滚、权限、重试、重派、事件边界和迁移兼容；单测覆盖旧指纹输入及缺失或异常的历史名称。真实引擎执行建卡派工后直接结束，再由 AgentRunExecutor 驱动本地脚本，验证成功交付与撤权拒绝。
+
+在构建沙箱命令时改变来源状态，验证领取后取消、失败和跨代成功不会启动沙箱，同代成功仍可执行。用 ContinueRunAsync 验证失败和取消两条原地恢复路径，覆盖旧任务拒领、旧节点派工回滚、新代次正常领取、快照缺失和调用方回传旧快照。
