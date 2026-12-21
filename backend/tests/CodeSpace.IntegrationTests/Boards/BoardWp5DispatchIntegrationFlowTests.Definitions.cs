@@ -112,11 +112,7 @@ public sealed partial class BoardWp5DispatchIntegrationFlowTests
         }
         public IReadOnlyList<AgentEvent> ParseEvents(string rawLine) =>
             [new AgentEvent { Kind = AgentEventKind.AssistantMessage, Text = rawLine.Trim() }];
-        public IAgentEventFolder CreateFolder() => new TestEventFolder((fold, exitCode) => new AgentRunResult
-        {
-            Status = exitCode == 0 ? AgentRunStatus.Succeeded : AgentRunStatus.Failed,
-            Summary = fold.LastText, ExitReason = "completed",
-        });
+        public IAgentEventFolder CreateFolder() => ScriptedFolders.Result();
     }
 
     private async Task<(Guid SourceId, Guid WorkflowId, BoardCardDto Card)> SeedWorkflowDispatchAsync()
