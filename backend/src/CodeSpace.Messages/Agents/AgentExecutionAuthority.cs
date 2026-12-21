@@ -17,6 +17,8 @@ public sealed record AgentExecutionAuthority
     public Guid? ActivationId { get; init; }
     public Guid? ActivationRevision { get; init; }
     public Guid? ParentRunId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ParentGeneration { get; init; }
     /// <summary>Server-stamped agent delegation, distinct from a workflow's parent run. Caller copies grant nothing.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? ParentAgentRunId { get; init; }

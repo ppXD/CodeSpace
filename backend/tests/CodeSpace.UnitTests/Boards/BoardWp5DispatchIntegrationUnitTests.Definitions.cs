@@ -74,4 +74,51 @@ public sealed partial class BoardWp5DispatchIntegrationUnitTests
         pending.AgentDefinitionId.ShouldBeNull();
         pending.AgentDefinitionName.ShouldBeNull();
     }
+
+    [Fact]
+    public async Task Definition_projection_prefers_higher_assignment_revision_when_timestamps_tie()
+    {
+        await using var db = CreateDb();
+        var teamId = Guid.NewGuid();
+        var card = new BoardCard
+        {
+            Id = Guid.NewGuid(), TeamId = teamId, Title = "Work", DispatchManaged = true,
+            AssignmentRevision = 2, DispatchMode = AgentDispatchTargetModes.Builtin,
+        };
+        var sharedCreatedAt = new DateTimeOffset(2026, 12, 21, 6, 0, 0, TimeSpan.Zero);
+        var olderRun = new AgentRun
+        {
+            Id = Guid.Parse("ffffffff-ffff-ffff-ffff-ffffffffffff"), TeamId = teamId,
+            AgentDefinitionId = Guid.NewGuid(), Harness = "codex-cli",
+            TaskJson = "{\"agentDefinitionName\":\"Old agent\"}",
+            AgentInstanceSnapshotJson = "{\"displayName\":\"Old runner\"}",
+        };
+        var currentRun = new AgentRun
+        {
+            Id = Guid.Parse("00000000-0000-0000-0000-000000000001"), TeamId = teamId,
+            AgentDefinitionId = Guid.NewGuid(), Harness = "codex-cli",
+            TaskJson = "{\"agentDefinitionName\":\"Current agent\"}",
+            AgentInstanceSnapshotJson = "{\"displayName\":\"Current runner\"}",
+        };
+        db.AgentRun.AddRange(olderRun, currentRun);
+        db.AgentRunDispatch.AddRange(
+            new AgentRunDispatch
+            {
+                TeamId = teamId, AgentRunId = olderRun.Id, AgentHostType = AgentHostTypes.BuiltIn,
+                SourceKind = AgentDispatchSourceKinds.BoardCard, SourceId = card.Id, AssignmentRevision = 1,
+                RequestFingerprint = [1], DispatchState = AgentDispatchStates.Settled, CreatedAt = sharedCreatedAt,
+            },
+            new AgentRunDispatch
+            {
+                TeamId = teamId, AgentRunId = currentRun.Id, AgentHostType = AgentHostTypes.BuiltIn,
+                SourceKind = AgentDispatchSourceKinds.BoardCard, SourceId = card.Id, AssignmentRevision = 2,
+                RequestFingerprint = [2], DispatchState = AgentDispatchStates.Settled, CreatedAt = sharedCreatedAt,
+            });
+        await db.SaveChangesAsync();
+
+        var hydrated = (await BoardCardHydrator.HydrateAsync(db, teamId, [card], CancellationToken.None)).Single();
+        hydrated.AgentDefinitionId.ShouldBe(currentRun.AgentDefinitionId);
+        hydrated.AgentDefinitionName.ShouldBe("Current agent");
+        hydrated.LastAgentName.ShouldBe("Current runner");
+    }
 }

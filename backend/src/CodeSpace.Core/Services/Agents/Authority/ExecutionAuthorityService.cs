@@ -160,6 +160,7 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
         ceiling = AgentAutonomyPolicy.Clamp(ceiling, DefinitionCeiling(definitionJson));
 
         Guid? activationRevision = null;
+        int? parentGeneration = null;
         if (request.ActorType == WorkflowRunActorTypes.User)
         {
             subjects.Add(await ResolveSubjectAsync(new SubjectRequest(run.TeamId, request.ActorId, "launcher", TeamPermissions.RunsLaunch), cancellationToken).ConfigureAwait(false));
@@ -178,6 +179,7 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
             var parent = await LoadWorkflowAsync(parentId, run.TeamId, cancellationToken).ConfigureAwait(false);
             var parentReceipt = await ReadWorkflowReceiptAsync(parent, lineage, cancellationToken).ConfigureAwait(false);
             await ValidateWorkflowAsync(parent, parentReceipt, cancellationToken).ConfigureAwait(false);
+            parentGeneration = parent.Generation;
             subjects.AddRange(parentReceipt.Subjects);
             ceiling = AgentAutonomyPolicy.Clamp(ceiling, parentReceipt.GrantedCeiling);
         }
@@ -195,7 +197,7 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
         {
             Version = ReceiptVersion, PolicyVersion = PolicyVersion, TeamId = run.TeamId, LogicalRunId = run.Id,
             SourceKind = run.SourceType, DefinitionHash = definitionHash, ActivationId = request.ActivationId,
-            ActivationRevision = activationRevision, ParentRunId = run.ParentRunId, GrantedCeiling = ceiling,
+            ActivationRevision = activationRevision, ParentRunId = run.ParentRunId, ParentGeneration = parentGeneration, GrantedCeiling = ceiling,
             IssuedAt = DateTimeOffset.UtcNow, Subjects = subjects.Distinct().ToArray(),
         };
     }
@@ -250,7 +252,13 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
             }
             else
             {
+                if (receipt.ParentGeneration is not { } expectedParentGeneration || expectedParentGeneration < 0)
+                    throw Denied("invalid-board-ancestry");
+                if (!allowSuccessfulBoardSource && _db.Database.CurrentTransaction != null && _db.Database.IsNpgsql()
+                    && !await RunGenerationFence.TryLockAsync(_db, parentId, expectedParentGeneration, cancellationToken).ConfigureAwait(false))
+                    throw Denied("workflow-generation-mismatch");
                 (run, receipt) = await LoadBoardAncestorAsync(parentId, run.TeamId, cancellationToken).ConfigureAwait(false);
+                if (run.Generation != expectedParentGeneration) throw Denied("workflow-generation-mismatch");
                 boardAncestors.Add(new(run.TeamId, run.Id, run.Generation));
             }
             if (BlocksExecution(run.Status)) throw Denied("parent-terminal");

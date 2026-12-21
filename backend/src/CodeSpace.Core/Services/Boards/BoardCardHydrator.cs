@@ -313,7 +313,7 @@ internal static class BoardCardHydrator
                 WHERE d.team_id = @teamId
                   AND d.source_kind = @sourceKind
                   AND d.source_id = ANY(@cardIds)
-                ORDER BY d.source_id, d.created_at DESC, d.agent_run_id DESC
+                ORDER BY d.source_id, d.assignment_revision DESC NULLS LAST, d.created_at DESC, d.agent_run_id DESC
                 """;
             var rows = await db.Database
                 .SqlQueryRaw<CardLastWp5RunRow>(sql,
@@ -331,7 +331,7 @@ internal static class BoardCardHydrator
                 && r.TeamId == teamId
                 && d.SourceKind == AgentDispatchSourceKinds.BoardCard
                 && cardIds.Contains(d.SourceId)
-            orderby d.CreatedAt descending, d.AgentRunId descending
+            orderby d.AssignmentRevision descending, d.CreatedAt descending, d.AgentRunId descending
             select new CardLastWp5RunRow
             {
                 CardId = d.SourceId,
