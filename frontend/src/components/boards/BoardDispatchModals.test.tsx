@@ -4,7 +4,6 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { AgentInstanceDto, AgentInstancePage } from "@/api/agentInstances";
-import type { BoardCardDto } from "@/api/boards";
 import { ApiError } from "@/api/request";
 import type { TeamMemberSummary } from "@/api/teams";
 import { TeamPermissions } from "@/hooks/use-team-management";
@@ -48,6 +47,7 @@ vi.mock("@/api/agentInstances", () => ({
 }));
 
 import { CloseCardDispatchModal, DispatchCardModal } from "./BoardDispatchModals";
+import { makeCard } from "./dispatchTestFixtures";
 
 function createTestQueryClient() {
   return new QueryClient({
@@ -60,46 +60,6 @@ function createTestQueryClient() {
 function renderWithQuery(ui: ReactNode, qc: QueryClient = createTestQueryClient()) {
   const result = render(<QueryClientProvider client={qc}>{ui}</QueryClientProvider>);
   return { ...result, queryClient: qc };
-}
-
-function makeCard(overrides: Partial<BoardCardDto> = {}): BoardCardDto {
-  return {
-    id: "card-1",
-    teamId: "team-1",
-    boardId: "board-1",
-    cardNumber: 42,
-    title: "Implement WP5 dispatch UI",
-    descriptionMd: "",
-    status: "PendingDispatch",
-    completionPolicy: "ExternalConfirm",
-    labels: ["frontend"],
-    sourceType: null,
-    sourceId: null,
-    sourceUrl: null,
-    splitBatchId: null,
-    repositoryId: null,
-    repositoryFullPath: null,
-    prUrl: null,
-    deliverySummary: null,
-    assigneeUserId: null,
-    assigneeUserName: null,
-    activeLeaseId: null,
-    activeLease: null,
-    dispatchManaged: false,
-    currentExecutionRequestId: null,
-    assignmentRevision: 0,
-    dispatchMode: null,
-    targetAgentInstanceId: null,
-    targetAgentInstanceName: null,
-    dispatchDeadlineAt: null,
-    currentAgentRunId: null,
-    deliveredAt: null,
-    completedAt: null,
-    archivedAt: null,
-    createdDate: "2026-12-18T00:00:00Z",
-    lastModifiedDate: "2026-12-18T00:00:00Z",
-    ...overrides,
-  };
 }
 
 function makeInstance(overrides: Partial<AgentInstanceDto> = {}): AgentInstanceDto {

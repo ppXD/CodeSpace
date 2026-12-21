@@ -111,7 +111,26 @@ public sealed partial class AgentDispatchService
         }
         var task = BuildTaskSnapshot(effectiveAssignment, boardAssignment, command.ExecutionRequestId,
             AgentHostTypes.BuiltIn, fallbackHarness: null);
-        var (run, rejection) = await CreateRunAsync(scope, task, command.TeamId, cancellationToken);
+        if (command.WorkflowRunId is { } sourceId && (boardAssignment == null || !task.AgentDefinitionId.HasValue
+            || await BoardWorkflowSource.FindAsync(db, command.TeamId, assignment.SourceId,
+                command.ExecutionRequestId, null, cancellationToken) != sourceId))
+        {
+            await AbortAsync();
+            return new("Ineligible");
+        }
+        if (task.AgentDefinitionId.HasValue)
+        {
+            try
+            {
+                task = await scope.Resolve<IAgentDefinitionResolver>().ResolveAsync(task, command.TeamId, cancellationToken);
+            }
+            catch (AgentDefinitionResolutionException)
+            {
+                await AbortAsync();
+                return new("InvalidAgentDefinition");
+            }
+        }
+        var (run, rejection) = await CreateRunAsync(scope, task, command.TeamId, cancellationToken, workflowRunId: command.WorkflowRunId);
         if (run == null)
         {
             await AbortAsync();

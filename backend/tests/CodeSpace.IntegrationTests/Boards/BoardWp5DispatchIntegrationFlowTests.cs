@@ -36,7 +36,7 @@ namespace CodeSpace.IntegrationTests.Boards;
 
 [Collection(PostgresCollection.Name)]
 [Trait("Category", "Integration")]
-public sealed class BoardWp5DispatchIntegrationFlowTests : IClassFixture<PerClassJobClientReset>
+public sealed partial class BoardWp5DispatchIntegrationFlowTests : IClassFixture<PerClassJobClientReset>
 {
     private readonly PostgresFixture _fixture;
 

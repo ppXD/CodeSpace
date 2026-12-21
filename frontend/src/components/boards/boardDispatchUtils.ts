@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import type { BoardCardDto } from "@/api/boards";
+import type { BoardCardDto, DispatchBoardCardResult } from "@/api/boards";
 import type { TeamMemberSummary } from "@/api/teams";
 import { TeamPermissions } from "@/hooks/use-team-management";
 
@@ -121,7 +121,8 @@ export function resolveActiveAgentName(card: BoardCardDto): string | null {
   }
   if (card.status === "InProgress" && card.dispatchManaged === true) {
     return (
-      nonEmpty(card.lastAgentName)
+      builtinAgentName(card)
+      ?? nonEmpty(card.lastAgentName)
       ?? nonEmpty(card.targetAgentInstanceName)
       ?? (card.dispatchMode === "Builtin"
         ? "Builtin agent"
@@ -140,9 +141,9 @@ export function resolveQueuedTargetLabel(card: BoardCardDto): string | null {
   if (card.status !== "PendingDispatch") return null;
   if (card.dispatchManaged === true) {
     if (!hasOpenWp5Dispatch(card)) return null;
+    if (card.dispatchMode === "Builtin") return builtinAgentName(card) ?? "Builtin agent";
     const instanceName = nonEmpty(card.targetAgentInstanceName);
     if (instanceName) return instanceName;
-    if (card.dispatchMode === "Builtin") return "Builtin agent";
     const assignee = nonEmpty(card.assigneeUserName);
     if (assignee) return `${assignee}'s agent`;
     if (card.dispatchMode === "Instance") return "Target instance";
@@ -156,7 +157,11 @@ export function resolveQueuedTargetLabel(card: BoardCardDto): string | null {
  * Resolves historical agent attribution on PendingReview / Done cards.
  */
 export function resolveHistoricalAgentName(card: BoardCardDto): string | null {
-  return nonEmpty(card.lastAgentName) ?? nonEmpty(card.targetAgentInstanceName);
+  return builtinAgentName(card) ?? nonEmpty(card.lastAgentName) ?? nonEmpty(card.targetAgentInstanceName);
+}
+
+function builtinAgentName(card: BoardCardDto): string | null {
+  return card.dispatchMode === "Builtin" ? nonEmpty(card.agentDefinitionName) : null;
 }
 
 export function formatDispatchMode(mode: string | null | undefined): string {
@@ -212,4 +217,32 @@ export function useModalInstanceGuard(targetIdentity?: string) {
     capture: () => generationRef.current,
     isCurrent: (captured: number) => mountedRef.current && generationRef.current === captured,
   };
+}
+
+export function useDispatchAssignment(card: BoardCardDto) {
+  const revision = card.assignmentRevision ?? 0;
+  const assignment = [revision, card.currentExecutionRequestId].join(":");
+  const [initial] = useState({ assignment, revision });
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const changed = assignment !== initial.assignment;
+  const cleared = card.dispatchManaged === true && card.currentExecutionRequestId === null
+    && Number.isSafeInteger(revision) && revision > initial.revision;
+  const expectedId = card.currentExecutionRequestId === pendingId || cleared ? pendingId : null;
+  const awaitingConfirmation = expectedId !== null;
+  const guard = useModalInstanceGuard(awaitingConfirmation ? initial.assignment : assignment);
+  const latest = useRef({ changed, cleared, revision, expectedId });
+
+  useLayoutEffect(() => {
+    latest.current = { changed, cleared, revision, expectedId };
+  }, [changed, cleared, revision, expectedId]);
+
+  function acceptsResult(generation: number, result: DispatchBoardCardResult) {
+    if (!guard.isCurrent(generation)) return false;
+    const current = latest.current;
+    if (!current.changed) return true;
+    return current.expectedId !== null && result.executionRequestId === current.expectedId
+      && (!current.cleared || result.assignmentRevision === current.revision);
+  }
+
+  return { assignment, changed, pendingId, setPendingId, awaitingConfirmation, guard, acceptsResult };
 }

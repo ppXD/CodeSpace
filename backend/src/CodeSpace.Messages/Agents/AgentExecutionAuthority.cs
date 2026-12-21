@@ -3,6 +3,8 @@ using CodeSpace.Messages.Enums;
 
 namespace CodeSpace.Messages.Agents;
 
+public sealed record BoardWorkflowAncestor(Guid TeamId, Guid RunId, int? Generation);
+
 /// <summary>Server-issued provenance for an execution ceiling. A serialized copy supplied by a caller grants nothing.</summary>
 public sealed record AgentExecutionAuthority
 {
@@ -15,6 +17,8 @@ public sealed record AgentExecutionAuthority
     public Guid? ActivationId { get; init; }
     public Guid? ActivationRevision { get; init; }
     public Guid? ParentRunId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ParentGeneration { get; init; }
     /// <summary>Server-stamped agent delegation, distinct from a workflow's parent run. Caller copies grant nothing.</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? ParentAgentRunId { get; init; }

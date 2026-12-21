@@ -86,6 +86,8 @@ public sealed record BoardCardDto
     public string? DispatchMode { get; init; }
     public Guid? TargetAgentInstanceId { get; init; }
     public string? TargetAgentInstanceName { get; init; }
+    public Guid? AgentDefinitionId { get; init; }
+    public string? AgentDefinitionName { get; init; }
     public DateTimeOffset? DispatchDeadlineAt { get; init; }
     public Guid? CurrentAgentRunId { get; init; }
     public string? LastAgentName { get; init; }

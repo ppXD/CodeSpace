@@ -595,6 +595,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             var launchNotices = await AppendLaunchNoticesAsync(owner, spec, said: null, cancellationToken).ConfigureAwait(false);
 
             var result = await RunHarnessAsync(runContext, cancellationToken).ConfigureAwait(false);
+            if (result == null) return;
             result = AgentRunBudget.Apply(effectiveTask, result, modelPrices);
 
             spendClaim = await SettleInvocationSpendAsync(spendClaim, result, effectiveTask, modelPrices, cancellationToken).ConfigureAwait(false);
@@ -718,6 +719,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
                 launchNotices = await AppendLaunchNoticesAsync(owner, reviseSpec, launchNotices, cancellationToken).ConfigureAwait(false);
 
                 var roundResult = await RunHarnessAsync(runContext with { Spec = reviseSpec, Task = reviseTask, SpoolKey = ReviseSpoolKey(agentRunId, round) }, cancellationToken).ConfigureAwait(false);
+                if (roundResult == null) return;
                 result = AgentRunBudget.Apply(reviseTask with { BudgetSpentUsd = result.CumulativeCostUsd }, roundResult, modelPrices) with { TokenUsage = SumTokenUsage(priorUsage, roundResult.TokenUsage), ReviseRounds = round };
 
                 spendClaim = await SettleInvocationSpendAsync(spendClaim, InvocationObservation(result, roundResult), reviseTask, modelPrices, cancellationToken).ConfigureAwait(false);
@@ -4626,7 +4628,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         }
     }
 
-    private async Task<AgentRunResult> RunHarnessAsync(HarnessRunContext context, CancellationToken cancellationToken)
+    private async Task<AgentRunResult?> RunHarnessAsync(HarnessRunContext context, CancellationToken cancellationToken)
     {
         await _runs.AssertOwnershipAsync(context.Owner, cancellationToken).ConfigureAwait(false);
         var folder = context.Harness.CreateFolder();   // BOUNDED: the harness's OWN reductions, not the run's events — a long run must not be able to exhaust the heap here
@@ -4679,6 +4681,12 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         try
         {
             sandbox = await RunSandboxAsync(context, PersistLineAsync, PersistFrameAsync, new HarnessSinks(writer, native, CheckpointTickFor(context.Task, new SessionCheckpointTick(context.TeamId, context.Harness, context.Spec.WorkingDirectory, facts, context.Redactor))), cancellationToken).ConfigureAwait(false);
+        }
+        catch (AgentAuthorityDeniedException ex) when (context.Task.BoardWorkflowGeneration.HasValue)
+        {
+            await native.CloseAsync(null, context.WorkerFenceEpoch, cancellationToken).ConfigureAwait(false);
+            await CompleteAndNotifyAsync(context.Owner, context.TeamId, AuthorityRefusalResult(ex), cancellationToken).ConfigureAwait(false);
+            return null;
         }
         finally
         {
@@ -4808,6 +4816,12 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
     private async Task<SandboxResult> RunSandboxAsync(HarnessRunContext context, Func<string, Task> persistLine, Func<SandboxOutputFrame, Task> persistFrame, HarnessSinks sinks, CancellationToken cancellationToken)
     {
         await _runs.AssertOwnershipAsync(context.Owner, cancellationToken).ConfigureAwait(false);
+        if (context.Task.BoardWorkflowGeneration.HasValue)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<Authority.ExecutionAuthorityService>()
+                .EnsureAgentActionAsync(context.RunId, context.TeamId, cancellationToken).ConfigureAwait(false);
+        }
         if (context.Runner is ISandboxDurableRunner durable)
             return await RunDurableAsync(context, durable, persistFrame, sinks, cancellationToken).ConfigureAwait(false);
 

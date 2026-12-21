@@ -212,6 +212,7 @@ public sealed class DispatchBoardCardCommandHandler : IRequestHandler<DispatchBo
             TargetMode = request.TargetMode,
             TargetUserId = request.TargetUserId,
             TargetAgentInstanceId = request.TargetAgentInstanceId,
+            AgentDefinitionId = request.AgentDefinitionId,
             ExecutionRequestId = request.ExecutionRequestId,
             DispatchDeadlineAt = request.DispatchDeadlineAt,
             DispatchTimeoutSeconds = request.DispatchTimeoutSeconds,

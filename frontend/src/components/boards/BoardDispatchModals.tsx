@@ -17,10 +17,14 @@ import { useTeamMembers } from "@/hooks/use-team-members";
 
 import {
   DISPATCH_TIMEOUT_OPTIONS,
+  hasActiveExecutionRequest,
   isEligibleBoardDispatchMember,
+  useDispatchAssignment,
   useModalInstanceGuard,
 } from "./boardDispatchUtils";
 import { ModalShell } from "./BoardModals";
+import { BuiltinDispatchFields } from "./BuiltinDispatchFields";
+import { useBuiltinDispatch } from "./use-builtin-dispatch";
 
 const MAX_INSTANCE_PAGES = 5;
 const MAX_ACCEPTANCE_CRITERIA_LENGTH = 20_000;
@@ -79,74 +83,32 @@ async function fetchActiveInstancesBatch(
   return { items, nextCursor: cursor ?? null };
 }
 
-function buildDispatchFingerprint(params: {
-  cardId: string;
-  assignmentRevision: number;
-  targetMode: BoardDispatchTargetMode;
-  targetUserId: string;
-  targetAgentInstanceId: string;
-  timeoutSeconds: number;
-  commitSha: string;
-  acceptanceCriteria: string;
-  harness: string;
-  model: string;
-}): string {
-  return JSON.stringify({
-    cardId: params.cardId,
-    assignmentRevision: params.assignmentRevision,
-    targetMode: params.targetMode,
-    targetUserId: params.targetMode === "Member" ? params.targetUserId : null,
-    targetAgentInstanceId: params.targetMode === "Instance" ? params.targetAgentInstanceId : null,
-    timeoutSeconds: params.timeoutSeconds,
-    commitSha: params.commitSha.trim().toLowerCase() || null,
-    acceptanceCriteria: params.acceptanceCriteria.trim() || null,
-    harness: params.targetMode === "Builtin" ? (params.harness.trim() || null) : null,
-    model: params.targetMode === "Builtin" ? (params.model.trim() || null) : null,
-  });
-}
-
-export function DispatchCardModal({
-  card,
-  isRedispatch = false,
-  onClose,
-  onDispatched,
-}: {
+interface IDispatchCardModalProps {
   card: BoardCardDto;
   isRedispatch?: boolean;
   onClose: () => void;
   onDispatched?: (result: DispatchBoardCardResult) => void;
-}) {
+}
+
+export function DispatchCardModal(props: IDispatchCardModalProps) {
+  return <DispatchForm key={props.card.teamId + ":" + props.card.id} {...props} />;
+}
+
+function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDispatchCardModalProps) {
   const queryClient = useQueryClient();
   const { dispatchCard } = useBoardMutations();
-  const modalGuard = useModalInstanceGuard(card.id);
+  const dispatch = useDispatchAssignment(card);
 
-  const [scopeCardId, setScopeCardId] = useState(card.id);
   const [targetMode, setTargetMode] = useState<BoardDispatchTargetMode>(() => initialTargetMode(card));
   const [targetUserId, setTargetUserId] = useState(() => card.assigneeUserId ?? "");
   const [targetAgentInstanceId, setTargetAgentInstanceId] = useState(() => card.targetAgentInstanceId ?? "");
   const [timeoutValue, setTimeoutValue] = useState(DEFAULT_TIMEOUT_VALUE);
-  const [harness, setHarness] = useState("");
-  const [model, setModel] = useState("");
+  const builtin = useBuiltinDispatch(card, targetMode === "Builtin");
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const [commitSha, setCommitSha] = useState("");
   const [error, setError] = useState<{ title: string; message: string } | null>(null);
-  const [submittingLocal, setSubmittingLocal] = useState(false);
 
   const submittingRef = useRef(false);
-
-  if (scopeCardId !== card.id) {
-    setScopeCardId(card.id);
-    setTargetMode(initialTargetMode(card));
-    setTargetUserId(card.assigneeUserId ?? "");
-    setTargetAgentInstanceId(card.targetAgentInstanceId ?? "");
-    setTimeoutValue(DEFAULT_TIMEOUT_VALUE);
-    setHarness("");
-    setModel("");
-    setAcceptanceCriteria("");
-    setCommitSha("");
-    setError(null);
-    setSubmittingLocal(false);
-  }
 
   const membersQuery = useTeamMembers();
   const instancesQuery = useInfiniteQuery({
@@ -280,8 +242,9 @@ export function DispatchCardModal({
     [],
   );
 
-  const cardBlocked = Boolean(card.archivedAt || card.status !== "PendingDispatch" || card.activeLeaseId);
-  const submitting = dispatchCard.isPending || submittingLocal;
+  const staleDispatch = dispatch.changed || (hasActiveExecutionRequest(card) && !isRedispatch);
+  const cardBlocked = Boolean(staleDispatch || card.archivedAt || card.status !== "PendingDispatch" || card.activeLeaseId);
+  const submitting = dispatchCard.isPending || dispatch.pendingId !== null;
 
   const clearError = () => {
     setError(null);
@@ -290,12 +253,12 @@ export function DispatchCardModal({
   const canSubmit =
     !cardBlocked
     && !submitting
-    && (targetMode === "Builtin"
+    && ((targetMode === "Builtin" && builtin.input !== null)
       || (targetMode === "Member" && membersLoaded && Boolean(effectiveTargetUserId))
       || (targetMode === "Instance" && instancesLoaded && !verifyingPrefilledInstance && Boolean(effectiveTargetInstanceId)));
 
   async function handleSubmit() {
-    if (cardBlocked || submitting || submittingRef.current) return;
+    if (cardBlocked || submitting || submittingRef.current || !builtin.input) return;
     setError(null);
 
     if (targetMode === "Member" && !effectiveTargetUserId) {
@@ -334,53 +297,36 @@ export function DispatchCardModal({
       return;
     }
 
-    const submittedCardId = card.id;
-    const fingerprint = buildDispatchFingerprint({
-      cardId: submittedCardId,
-      assignmentRevision: card.assignmentRevision ?? 0,
-      targetMode,
-      targetUserId: effectiveTargetUserId,
-      targetAgentInstanceId: effectiveTargetInstanceId,
-      timeoutSeconds,
-      commitSha: trimmedCommitSha,
-      acceptanceCriteria: trimmedAcceptance,
-      harness,
-      model,
-    });
-
-    const pendingMap = getPendingDispatchMap(queryClient);
-    const existingPending = pendingMap.get(submittedCardId);
-    const executionRequestId =
-      existingPending && existingPending.fingerprint === fingerprint
-        ? existingPending.executionRequestId
-        : crypto.randomUUID();
-    pendingMap.set(submittedCardId, { fingerprint, executionRequestId });
-
     const input: DispatchBoardCardInput = {
       targetMode,
-      executionRequestId,
       dispatchTimeoutSeconds: timeoutSeconds,
       ...(targetMode === "Member" ? { targetUserId: effectiveTargetUserId } : {}),
       ...(targetMode === "Instance" ? { targetAgentInstanceId: effectiveTargetInstanceId } : {}),
       ...(trimmedCommitSha ? { commitSha: trimmedCommitSha.toLowerCase() } : {}),
       ...(trimmedAcceptance ? { acceptanceCriteria: trimmedAcceptance } : {}),
-      ...(targetMode === "Builtin" && harness.trim() ? { harness: harness.trim() } : {}),
-      ...(targetMode === "Builtin" && model.trim() ? { model: model.trim() } : {}),
+      ...builtin.input,
     };
+    const pendingMap = getPendingDispatchMap(queryClient);
+    const scope = card.teamId + ":" + card.id;
+    const fingerprint = JSON.stringify({ assignment: dispatch.assignment, input });
+    const pending = pendingMap.get(scope);
+    const executionRequestId = pending?.fingerprint === fingerprint ? pending.executionRequestId : crypto.randomUUID();
+    pendingMap.set(scope, { fingerprint, executionRequestId });
+    input.executionRequestId = executionRequestId;
 
-    const reqGen = modalGuard.capture();
+    const reqGen = dispatch.guard.capture();
     submittingRef.current = true;
-    setSubmittingLocal(true);
+    dispatch.setPendingId(executionRequestId);
     try {
-      const result = await dispatchCard.mutateAsync({ cardId: submittedCardId, input });
-      if (pendingMap.get(submittedCardId)?.executionRequestId === executionRequestId) {
-        pendingMap.delete(submittedCardId);
+      const result = await dispatchCard.mutateAsync({ cardId: card.id, input });
+      if (result.executionRequestId === executionRequestId && pendingMap.get(scope)?.executionRequestId === executionRequestId) {
+        pendingMap.delete(scope);
       }
-      if (!modalGuard.isCurrent(reqGen)) return;
+      if (!dispatch.acceptsResult(reqGen, result)) return;
       onDispatched?.(result);
       onClose();
     } catch (err) {
-      if (!modalGuard.isCurrent(reqGen)) return;
+      if (!dispatch.guard.isCurrent(reqGen)) return;
       if (err instanceof ApiError) {
         if (err.status === 409) {
           setError({
@@ -406,9 +352,7 @@ export function DispatchCardModal({
       }
     } finally {
       submittingRef.current = false;
-      if (modalGuard.isCurrent(reqGen)) {
-        setSubmittingLocal(false);
-      }
+      dispatch.setPendingId(null);
     }
   }
 
@@ -450,15 +394,17 @@ export function DispatchCardModal({
         </div>
       )}
     >
-      {cardBlocked && (
+      {cardBlocked && !dispatch.awaitingConfirmation && (
         <div className="cn-banner cn-banner-err" role="alert" style={{ marginBottom: 12 }}>
           <div className="cn-banner-h">Card unavailable for dispatch</div>
           <div className="cn-banner-p">
-            {card.archivedAt
-              ? "Archived cards cannot be dispatched."
-              : card.activeLeaseId
-                ? "Cards holding an active local lease cannot be dispatched."
-                : "Only cards in Pending dispatch can be dispatched."}
+            {staleDispatch
+              ? "Dispatch changed. Close this dialog and check the latest assignment before dispatching."
+              : card.archivedAt
+                ? "Archived cards cannot be dispatched."
+                : card.activeLeaseId
+                  ? "Cards holding an active local lease cannot be dispatched."
+                  : "Only cards in Pending dispatch can be dispatched."}
           </div>
         </div>
       )}
@@ -665,38 +611,8 @@ export function DispatchCardModal({
           </div>
         )}
 
-        {/* Builtin Harness & Model */}
         {targetMode === "Builtin" && (
-          <div className="brd-two-col-row">
-            <div className="wf-form-row">
-              <label className="wf-form-label" htmlFor="dispatch-harness">Harness</label>
-              <input
-                id="dispatch-harness"
-                className="wf-form-input brd-modal-input"
-                value={harness}
-                placeholder="codex-cli (default)"
-                disabled={cardBlocked || submitting}
-                onChange={(e) => {
-                  setHarness(e.target.value);
-                  clearError();
-                }}
-              />
-            </div>
-            <div className="wf-form-row">
-              <label className="wf-form-label" htmlFor="dispatch-model">Model</label>
-              <input
-                id="dispatch-model"
-                className="wf-form-input brd-modal-input"
-                value={model}
-                placeholder="Harness default"
-                disabled={cardBlocked || submitting}
-                onChange={(e) => {
-                  setModel(e.target.value);
-                  clearError();
-                }}
-              />
-            </div>
-          </div>
+          <BuiltinDispatchFields builtin={builtin} disabled={cardBlocked || submitting} clearError={clearError} />
         )}
 
         {/* Dispatch Timeout Preset */}

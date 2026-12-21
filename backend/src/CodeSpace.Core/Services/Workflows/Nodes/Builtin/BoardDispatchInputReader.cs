@@ -39,10 +39,12 @@ internal static class BoardDispatchInputReader
         dispatchInput = null;
         if (!BoardNodeHelpers.TryEnsureNoSecretsInFields(context,
             ["dispatchMode", "targetAgentInstanceId", "executionRequestId", "dispatchDeadlineAt",
-             "dispatchTimeoutSeconds", "commitSha", "acceptanceCriteria", "harness", "model"], out error))
+             "dispatchTimeoutSeconds", "commitSha", "acceptanceCriteria", "agentDefinitionId", "harness", "model"], out error))
             return false;
 
         if (!BoardNodeHelpers.TryReadOptionalEnumToken(context, "dispatchMode", out var rawMode, out error))
+            return false;
+        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "agentDefinitionId", out var agentDefinitionId, out error, failOnBoundEmpty: true))
             return false;
         if (!BoardNodeHelpers.TryReadOptionalGuid(context, "targetAgentInstanceId", out var targetInstanceId, out error))
             return false;
@@ -61,6 +63,20 @@ internal static class BoardDispatchInputReader
             return false;
         if (!BoardNodeHelpers.TryReadOptionalString(context, "model", out var model, out error))
             return false;
+
+        if (agentDefinitionId.HasValue)
+        {
+            if (!string.Equals(rawMode, AgentDispatchTargetModes.Builtin, StringComparison.OrdinalIgnoreCase))
+            {
+                error = "Input 'agentDefinitionId' requires 'dispatchMode' to be Builtin.";
+                return false;
+            }
+            if (harness != null || model != null)
+            {
+                error = "Input 'agentDefinitionId' cannot be combined with 'harness' or 'model'.";
+                return false;
+            }
+        }
 
         var hasWp5DispatchFields = rawMode != null
             || targetInstanceId.HasValue
@@ -100,6 +116,7 @@ internal static class BoardDispatchInputReader
             TargetMode = resolvedMode,
             TargetUserId = isMember ? assigneeUserId : null,
             TargetAgentInstanceId = targetInstanceId,
+            AgentDefinitionId = agentDefinitionId,
             ExecutionRequestId = executionRequestId,
             DispatchDeadlineAt = deadlineAt,
             DispatchTimeoutSeconds = timeoutSeconds,

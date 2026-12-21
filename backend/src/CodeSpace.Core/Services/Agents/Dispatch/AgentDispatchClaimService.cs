@@ -354,10 +354,12 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
     }
 
     private static async Task<(AgentRun? Run, string? Error)> CreateRunAsync(ILifetimeScope scope, AgentTask task,
-        Guid teamId, CancellationToken cancellationToken, AgentRunInstanceTarget? target = null)
+        Guid teamId, CancellationToken cancellationToken, AgentRunInstanceTarget? target = null, Guid? workflowRunId = null)
     {
         try
         {
+            if (workflowRunId is { } sourceId)
+                return (await scope.Resolve<AgentRunService>().CreateWorkflowBoardRunAsync(task, teamId, sourceId, cancellationToken), null);
             var run = target == null
                 ? await scope.Resolve<IAgentRunService>().CreateAsync(task, teamId, null, null, cancellationToken: cancellationToken)
                 : await scope.Resolve<IExternalAgentRunService>().CreateExternalAsync(task, teamId, target, cancellationToken);
