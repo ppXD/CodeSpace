@@ -135,7 +135,9 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
   }, [instancesQuery.data]);
 
   const membersLoaded = !membersQuery.isLoading && !membersQuery.isError && membersQuery.data != null;
-  const instancesLoaded = !instancesQuery.isLoading && instancesQuery.data != null;
+  const isRefreshingInstances = instancesQuery.isFetching && !instancesQuery.isFetchingNextPage;
+  const hasInstancesLoadError = instancesQuery.isError && !instancesQuery.isFetchNextPageError;
+  const instancesLoaded = !isRefreshingInstances && !hasInstancesLoadError && instancesQuery.data != null;
   const hasMoreInstances = Boolean(instancesQuery.hasNextPage);
   const targetInLoadedList = Boolean(
     targetAgentInstanceId && loadedActiveInstances.some((inst) => inst.id === targetAgentInstanceId),
@@ -236,6 +238,19 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
     () => allActiveInstances.find((inst) => inst.id === effectiveTargetInstanceId) ?? null,
     [allActiveInstances, effectiveTargetInstanceId],
   );
+  const selectedInstanceMissingRepo = Boolean(
+    selectedInstance
+    && card.repositoryId
+    && selectedInstance.repositoryIds !== undefined
+    && !selectedInstance.repositoryIds.includes(card.repositoryId),
+  );
+  const selectedInstanceMissingLabels = useMemo(() => {
+    if (!selectedInstance || card.labels.length === 0 || selectedInstance.labels === undefined) {
+      return [];
+    }
+    const labelSet = new Set(selectedInstance.labels.map((l) => l.trim().toLowerCase()));
+    return card.labels.filter((l) => !labelSet.has(l.trim().toLowerCase()));
+  }, [selectedInstance, card.labels]);
 
   const timeoutOptions: Option[] = useMemo(
     () => DISPATCH_TIMEOUT_OPTIONS.map((o) => ({ value: o.value, label: o.label })),
@@ -265,7 +280,7 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
       setError({ title: "Target required", message: "Select a team member before dispatching." });
       return;
     }
-    if (targetMode === "Instance" && !effectiveTargetInstanceId) {
+    if (targetMode === "Instance" && (!instancesLoaded || verifyingPrefilledInstance || !effectiveTargetInstanceId)) {
       setError({ title: "Target required", message: "Select an agent instance before dispatching." });
       return;
     }
@@ -545,7 +560,7 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
                 </button>
               </div>
             )}
-            {instancesQuery.isError && !instancesQuery.data && (
+            {hasInstancesLoadError && (
               <div className="brd-inline-notice" data-tone="err" role="alert">
                 <span>
                   {instancesQuery.error instanceof ApiError
@@ -605,6 +620,20 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
                   {selectedInstance.lifecycleStatus === "Paused"
                     ? `${selectedInstance.displayName} is currently paused and cannot claim tasks until resumed.`
                     : `${selectedInstance.displayName} is currently ${selectedInstance.connectionStatus === "NeverConnected" ? "not connected yet" : "offline"}; it can claim this card once online before the deadline.`}
+                </span>
+              </div>
+            )}
+            {selectedInstance && selectedInstanceMissingRepo && (
+              <div className="brd-inline-notice" data-tone="warn">
+                <span>
+                  {`${selectedInstance.displayName} is not granted access to this card's repository yet. Grant repository access before it can claim the task.`}
+                </span>
+              </div>
+            )}
+            {selectedInstance && selectedInstanceMissingLabels.length > 0 && (
+              <div className="brd-inline-notice" data-tone="warn">
+                <span>
+                  {`${selectedInstance.displayName} is missing required card label${selectedInstanceMissingLabels.length === 1 ? "" : "s"}: ${selectedInstanceMissingLabels.join(", ")}.`}
                 </span>
               </div>
             )}
@@ -674,7 +703,15 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
   );
 }
 
-export function CloseCardDispatchModal({
+export function CloseCardDispatchModal(props: {
+  card: BoardCardDto;
+  onClose: () => void;
+  onClosed?: (result: CloseBoardCardDispatchResult) => void;
+}) {
+  return <CloseDispatchForm key={props.card.teamId + ":" + props.card.id} {...props} />;
+}
+
+function CloseDispatchForm({
   card,
   onClose,
   onClosed,
@@ -684,24 +721,14 @@ export function CloseCardDispatchModal({
   onClosed?: (result: CloseBoardCardDispatchResult) => void;
 }) {
   const { closeCardDispatch } = useBoardMutations();
-  const modalGuard = useModalInstanceGuard(card.id);
+  const modalGuard = useModalInstanceGuard(card.teamId + ":" + card.id);
 
-  const [scopeCardId, setScopeCardId] = useState(card.id);
-  const [initialRequestId, setInitialRequestId] = useState(() => card.currentExecutionRequestId?.trim() || null);
+  const [initialRequestId] = useState(() => card.currentExecutionRequestId?.trim() || null);
   const [reason, setReason] = useState("");
   const [returnToPending, setReturnToPending] = useState(true);
   const [error, setError] = useState<{ title: string; message: string } | null>(null);
   const [closingLocal, setClosingLocal] = useState(false);
   const submittingRef = useRef(false);
-
-  if (scopeCardId !== card.id) {
-    setScopeCardId(card.id);
-    setInitialRequestId(card.currentExecutionRequestId?.trim() || null);
-    setReason("");
-    setReturnToPending(true);
-    setError(null);
-    setClosingLocal(false);
-  }
 
   const closing = closeCardDispatch.isPending || closingLocal;
   const liveRequestId = card.currentExecutionRequestId?.trim() || null;
@@ -758,8 +785,8 @@ export function CloseCardDispatchModal({
         });
       }
     } finally {
-      submittingRef.current = false;
       if (modalGuard.isCurrent(reqGen)) {
+        submittingRef.current = false;
         setClosingLocal(false);
       }
     }

@@ -96,7 +96,7 @@ public sealed partial class ExecutionAuthorityService : IScopedDependency
         if (agent.Status is not (AgentRunStatus.Queued or AgentRunStatus.Running)) throw Denied("agent-terminal");
         var task = JsonSerializer.Deserialize<AgentTask>(agent.TaskJson, AgentJson.Options) ?? throw Denied("unreadable-task");
         var receipt = task.ExecutionAuthority;
-        var boardSource = agent.WorkflowRunId == null && agent.AgentDefinitionId.HasValue
+        var boardSource = agent.WorkflowRunId == null
             && task.BoardCardId is { } cardId && task.ExecutionRequestId is { } requestId
             ? await BoardWorkflowSource.FindAsync(_db, teamId, cardId, requestId, agentRunId, cancellationToken).ConfigureAwait(false)
             : null;

@@ -44,7 +44,7 @@ public sealed class BoardAssignCardNode : INodeRuntime
                 "targetAgentInstanceId": { "type": "string", "format": "uuid", "description": "Optional target agent instance UUID (required for Instance mode)." },
                 "executionRequestId": { "type": "string", "format": "uuid", "description": "Optional stable execution request ID for idempotent WP5 dispatch retries." },
                 "dispatchDeadlineAt": { "type": "string", "format": "date-time", "description": "Optional ISO-8601 dispatch deadline timestamp." },
-                "dispatchTimeoutSeconds": { "type": "integer", "minimum": 1, "description": "Optional WP5 dispatch window in seconds when dispatchDeadlineAt is omitted." },
+                "dispatchTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Optional WP5 dispatch window in seconds when dispatchDeadlineAt is omitted." },
                 "commitSha": { "type": "string", "description": "Optional pinned git commit SHA (requires card repositoryId)." },
                 "acceptanceCriteria": { "type": "string", "x-long": true, "description": "Optional acceptance criteria forwarded to the WP5 executor." },
                 "agentDefinitionId": { "type": "string", "format": "uuid", "x-selector": "agent", "description": "Select a team Agent with dispatchMode set to Builtin. Leave harness and model empty to use the Agent's configuration." },

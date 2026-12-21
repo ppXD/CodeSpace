@@ -409,7 +409,7 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
         CancellationToken cancellationToken)
     {
         var policy = NormalizeCompletionPolicy(context.Card.CompletionPolicy);
-        if (!IsBoundToRun(context))
+        if (!IsBoundToRun(context) && !context.DetachedAfterClose)
             return await WriteHistoryOnlyAsync(context, PendingDispatch, policy, cancellationToken).ConfigureAwait(false);
 
         var eventTime = NormalizeTime(context.Envelope.CreatedAt);
@@ -437,7 +437,7 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
         CancellationToken cancellationToken)
     {
         var policy = NormalizeCompletionPolicy(context.Card.CompletionPolicy);
-        if (!IsBoundToRun(context))
+        if (!IsBoundToRun(context) && !context.DetachedAfterClose)
             return await WriteHistoryOnlyAsync(context, PendingDispatch, policy, cancellationToken).ConfigureAwait(false);
 
         var eventTime = NormalizeTime(context.Envelope.CreatedAt);
@@ -466,7 +466,7 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
         CancellationToken cancellationToken)
     {
         var policy = NormalizeCompletionPolicy(context.Card.CompletionPolicy);
-        if (!IsBoundToRun(context))
+        if (!IsBoundToRun(context) && !context.DetachedAfterClose)
             return await WriteHistoryOnlyAsync(context, PendingDispatch, policy, cancellationToken).ConfigureAwait(false);
 
         var eventTime = NormalizeTime(context.Envelope.CreatedAt);
@@ -733,24 +733,44 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
         DateTimeOffset closedAt,
         CancellationToken cancellationToken)
     {
-        var updated = await _db.Database.ExecuteSqlInterpolatedAsync($"""
-            UPDATE board_card
-            SET status = 'PendingDispatch',
-                active_lease_id = NULL,
-                current_execution_request_id = NULL,
-                current_agent_run_id = NULL,
-                dispatch_closed_at = {closedAt},
-                dispatch_closed_reason = {reason},
-                delivered_at = NULL,
-                delivery_summary = NULL,
-                pr_url = NULL,
-                last_modified_date = {closedAt}
-            WHERE team_id = {context.Assignment.TeamId}
-              AND id = {context.Assignment.CardId}
-              AND current_execution_request_id = {context.Assignment.ExecutionRequestId}
-              AND assignment_revision = {context.Assignment.AssignmentRevision}
-              AND current_agent_run_id = {context.Envelope.AgentRunId}
-            """, cancellationToken).ConfigureAwait(false);
+        var updated = context.DetachedAfterClose
+            ? await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE board_card
+                SET status = 'PendingDispatch',
+                    active_lease_id = NULL,
+                    current_execution_request_id = NULL,
+                    current_agent_run_id = NULL,
+                    dispatch_closed_at = COALESCE(dispatch_closed_at, {closedAt}),
+                    dispatch_closed_reason = COALESCE(dispatch_closed_reason, {reason}),
+                    delivered_at = NULL,
+                    delivery_summary = NULL,
+                    pr_url = NULL,
+                    last_modified_date = {closedAt}
+                WHERE team_id = {context.Assignment.TeamId}
+                  AND id = {context.Assignment.CardId}
+                  AND current_execution_request_id IS NULL
+                  AND assignment_revision = {context.Assignment.AssignmentRevision}
+                  AND current_agent_run_id = {context.Envelope.AgentRunId}
+                  AND status = 'InProgress'
+                """, cancellationToken).ConfigureAwait(false)
+            : await _db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE board_card
+                SET status = 'PendingDispatch',
+                    active_lease_id = NULL,
+                    current_execution_request_id = NULL,
+                    current_agent_run_id = NULL,
+                    dispatch_closed_at = {closedAt},
+                    dispatch_closed_reason = {reason},
+                    delivered_at = NULL,
+                    delivery_summary = NULL,
+                    pr_url = NULL,
+                    last_modified_date = {closedAt}
+                WHERE team_id = {context.Assignment.TeamId}
+                  AND id = {context.Assignment.CardId}
+                  AND current_execution_request_id = {context.Assignment.ExecutionRequestId}
+                  AND assignment_revision = {context.Assignment.AssignmentRevision}
+                  AND current_agent_run_id = {context.Envelope.AgentRunId}
+                """, cancellationToken).ConfigureAwait(false);
         return updated == 1;
     }
 

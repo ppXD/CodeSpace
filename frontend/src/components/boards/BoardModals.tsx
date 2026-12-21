@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { Ic } from "@/_imported/ai-code-space/icons";
@@ -19,24 +19,7 @@ import { useRepositories } from "@/hooks/use-repositories";
 import { TeamPermissions } from "@/hooks/use-team-management";
 import { useTeamMembers } from "@/hooks/use-team-members";
 
-function useModalInstanceGuard(targetIdentity?: string) {
-  const generationRef = useRef(0);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    generationRef.current += 1;
-    return () => {
-      mountedRef.current = false;
-      generationRef.current += 1;
-    };
-  }, [targetIdentity]);
-
-  return {
-    capture: () => generationRef.current,
-    isCurrent: (captured: number) => mountedRef.current && generationRef.current === captured,
-  };
-}
+import { useModalInstanceGuard } from "./boardDispatchUtils";
 
 function canClaimBoardCards(member: TeamMemberSummary): boolean {
   if (member.isBot) return false;

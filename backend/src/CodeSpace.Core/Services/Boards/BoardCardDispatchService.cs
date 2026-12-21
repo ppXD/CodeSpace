@@ -135,18 +135,33 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         var checkpoint = _postCommit.CreateCheckpoint();
         CreateAndDispatchBoardCardsResult result;
 
+        var hasExplicitRequestId = dispatchInput.ExecutionRequestId is { } explicitRequestId && explicitRequestId != Guid.Empty;
         try
         {
             await using var tx = await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false);
 
             var created = await _boardService.CreateCardAsync(teamId, createInput, actor, cancellationToken).ConfigureAwait(false);
-            if (dispatchInput.ExecutionRequestId is { } explicitRequestId && explicitRequestId != Guid.Empty && created.Cards.Count > 1)
+            if (hasExplicitRequestId && created.Cards.Count > 1)
                 throw BoardException.Invalid("executionRequestId cannot be reused across multiple split cards; set splitMode='single' or omit executionRequestId.");
 
             var dispatches = new List<DispatchBoardCardResult>(created.Cards.Count);
             var updatedCards = new List<BoardCardDto>(created.Cards.Count);
             foreach (var card in created.Cards)
             {
+                if (!hasExplicitRequestId
+                    && (created.Deduplicated
+                        || card.DispatchManaged
+                        || card.Status != BoardCardStatus.PendingDispatch
+                        || card.CurrentExecutionRequestId.HasValue
+                        || card.ActiveLeaseId.HasValue))
+                {
+                    var existingDispatch = await BuildExistingDispatchResultAsync(teamId, card, normalizedMode, cancellationToken)
+                        .ConfigureAwait(false);
+                    dispatches.Add(existingDispatch);
+                    updatedCards.Add(card);
+                    continue;
+                }
+
                 var dispatched = await DispatchWithinTransactionAsync(teamId, card.Id, normalizedMode, dispatchInput, actor, cancellationToken).ConfigureAwait(false);
                 dispatches.Add(dispatched);
                 updatedCards.Add(dispatched.Card);
@@ -187,23 +202,40 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
 
         await using var tx = await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false);
 
-        var card = await _db.BoardCard.AsNoTracking()
-            .Where(c => c.TeamId == teamId && c.Id == cardId && c.DeletedDate == null)
-            .Select(c => new { c.Id, c.CurrentExecutionRequestId })
+        var card = await (
+                from c in _db.BoardCard.AsNoTracking()
+                join b in _db.Board.AsNoTracking() on c.BoardId equals b.Id
+                join g in _db.BoardGroup.AsNoTracking() on b.GroupId equals g.Id
+                where c.TeamId == teamId && c.Id == cardId
+                    && c.DeletedDate == null && b.DeletedDate == null && g.DeletedDate == null
+                select new { c.Id, c.CurrentExecutionRequestId, c.ArchivedAt })
             .SingleOrDefaultAsync(cancellationToken)
             .ConfigureAwait(false)
             ?? throw BoardException.NotFound("Board card not found.");
 
-        var requestId = input.ExecutionRequestId is { } supplied && supplied != Guid.Empty
-            ? supplied
-            : card.CurrentExecutionRequestId
-              ?? throw BoardException.Conflict("Card has no active WP5 dispatch to close.");
+        if (card.ArchivedAt != null)
+            throw BoardException.Conflict("Archived board cards cannot close dispatch.");
+
+        Guid requestId;
+        if (input.ExecutionRequestId is { } supplied && supplied != Guid.Empty)
+        {
+            if (card.CurrentExecutionRequestId != supplied)
+                throw BoardException.Conflict("Dispatch request does not match the active dispatch on this card.");
+            requestId = supplied;
+        }
+        else
+        {
+            requestId = card.CurrentExecutionRequestId
+                ?? throw BoardException.Conflict("Card has no active WP5 dispatch to close.");
+        }
 
         var closed = await _lifecycle.CloseAsync(
-            new CloseBoardDispatchCommand(teamId, requestId, input.Reason, input.ReturnToPending),
+            new CloseBoardDispatchCommand(teamId, requestId, input.Reason, input.ReturnToPending, cardId),
             cancellationToken).ConfigureAwait(false);
         if (closed.Error != null || closed.Dispatch == null)
             throw MapLifecycleError(closed.Error);
+        if (closed.Dispatch.CardId != cardId)
+            throw BoardException.Conflict("Dispatch request does not belong to this card.");
 
         var hydrated = await _boardService.GetCardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false)
             ?? throw BoardException.NotFound("Board card not found.");
@@ -230,8 +262,8 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
     {
         var effectiveDeadline = await ResolveEffectiveDeadlineAsync(teamId, input, cancellationToken).ConfigureAwait(false);
         var (auditUserId, actorType, actorId, actorName) = ResolveActor(actor);
-        var workflowRunId = input.AgentDefinitionId.HasValue && actor.Type == BoardEventActorType.Workflow
-            ? actor.Id ?? throw BoardException.Invalid("A workflow run is required to dispatch a team agent.")
+        var workflowRunId = normalizedMode == AgentDispatchTargetModes.Builtin && actor.Type == BoardEventActorType.Workflow
+            ? actor.Id ?? throw BoardException.Invalid("A workflow run is required to dispatch a builtin task.")
             : (Guid?)null;
 
         var created = await _lifecycle.CreateAsync(new CreateBoardDispatchCommand(
@@ -262,9 +294,8 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
                     .Select(run => run.AgentDefinitionId)
                     .SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false)
                 : null;
-            var originalSource = originalDefinition.HasValue
-                ? await BoardWorkflowSource.FindAsync(_db, teamId, cardId, view.ExecutionRequestId, agentRunId, cancellationToken)
-                : null;
+            var originalSource = await BoardWorkflowSource.FindAsync(_db, teamId, cardId, view.ExecutionRequestId, agentRunId, cancellationToken)
+                .ConfigureAwait(false);
             if (originalDefinition != input.AgentDefinitionId || originalSource != workflowRunId)
                 throw BoardException.Conflict("The original dispatch used a different agent definition or workflow run.");
         }
@@ -327,6 +358,59 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
             CommitSha = view.CommitSha,
             AcceptanceCriteria = view.AcceptanceCriteria,
             AgentRunId = agentRunId,
+        };
+    }
+
+    private async Task<DispatchBoardCardResult> BuildExistingDispatchResultAsync(
+        Guid teamId,
+        BoardCardDto card,
+        string fallbackMode,
+        CancellationToken cancellationToken)
+    {
+        BoardDispatchView? existing = null;
+        if (card.CurrentExecutionRequestId is { } currentRequestId && currentRequestId != Guid.Empty)
+        {
+            existing = await _lifecycle.GetAsync(teamId, currentRequestId, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            var latest = await _db.AgentDispatchBoardAssignment.AsNoTracking()
+                .Where(row => row.TeamId == teamId && row.CardId == card.Id)
+                .OrderByDescending(row => row.AssignmentRevision)
+                .FirstOrDefaultAsync(cancellationToken)
+                .ConfigureAwait(false);
+            if (latest != null)
+            {
+                existing = new BoardDispatchView(
+                    latest.ExecutionRequestId,
+                    latest.TeamId,
+                    latest.BoardId,
+                    latest.CardId,
+                    latest.AssignmentRevision,
+                    latest.DispatchMode,
+                    latest.TargetAssigneeUserId,
+                    latest.TargetAgentInstanceId,
+                    latest.DispatchDeadlineAt,
+                    latest.CommitSha,
+                    latest.AcceptanceCriteria,
+                    latest.CurrentAgentRunId,
+                    latest.ClosedAt,
+                    latest.CloseReason);
+            }
+        }
+
+        return new DispatchBoardCardResult
+        {
+            Card = card,
+            ExecutionRequestId = existing?.ExecutionRequestId ?? card.CurrentExecutionRequestId ?? Guid.Empty,
+            AssignmentRevision = existing?.AssignmentRevision ?? card.AssignmentRevision,
+            DispatchMode = existing?.DispatchMode ?? card.DispatchMode ?? fallbackMode,
+            TargetAssigneeUserId = existing?.TargetAssigneeUserId ?? card.AssigneeUserId,
+            TargetAgentInstanceId = existing?.TargetAgentInstanceId ?? card.TargetAgentInstanceId,
+            DispatchDeadlineAt = existing?.DispatchDeadlineAt ?? card.DispatchDeadlineAt ?? DateTimeOffset.UtcNow,
+            CommitSha = existing?.CommitSha,
+            AcceptanceCriteria = existing?.AcceptanceCriteria,
+            AgentRunId = existing?.CurrentAgentRunId ?? card.CurrentAgentRunId,
         };
     }
 

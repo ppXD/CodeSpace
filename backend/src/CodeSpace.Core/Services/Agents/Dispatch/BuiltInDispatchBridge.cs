@@ -111,7 +111,7 @@ public sealed partial class AgentDispatchService
         }
         var task = BuildTaskSnapshot(effectiveAssignment, boardAssignment, command.ExecutionRequestId,
             AgentHostTypes.BuiltIn, fallbackHarness: null);
-        if (command.WorkflowRunId is { } sourceId && (boardAssignment == null || !task.AgentDefinitionId.HasValue
+        if (command.WorkflowRunId is { } sourceId && (boardAssignment == null
             || await BoardWorkflowSource.FindAsync(db, command.TeamId, assignment.SourceId,
                 command.ExecutionRequestId, null, cancellationToken) != sourceId))
         {
