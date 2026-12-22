@@ -94,7 +94,7 @@ public sealed class RefreshLockSelfTestFlowTests
             verdict.Detail.ShouldContain("did not hold");
         }
 
-        (await AdvisoryLocksHeldInThisDatabaseAsync()).ShouldBe(before, "closing the sessions released the lock the misrouted unlocks left behind");
+        await AdvisoryLocksSettleAsync(before).ConfigureAwait(false);
     }
 
     [Fact]
@@ -113,6 +113,26 @@ public sealed class RefreshLockSelfTestFlowTests
 
     private static RefreshLockSelfTest NewSelfTest(IAdvisoryLockSessions sessions) =>
         new(sessions, TimeProvider.System, Microsoft.Extensions.Logging.Abstractions.NullLogger<RefreshLockSelfTest>.Instance);
+
+    /// <summary>
+    /// Closing a connection sends Postgres its Terminate message without waiting for the backend to exit, and the backend
+    /// only releases the session's advisory locks a moment later. Wait, bounded, for the count to settle so the assertion
+    /// measures whether closing the sessions released the misrouted lock rather than how quickly the server scheduled them.
+    /// </summary>
+    private async Task AdvisoryLocksSettleAsync(long expected)
+    {
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+
+        while (true)
+        {
+            var held = await AdvisoryLocksHeldInThisDatabaseAsync();
+
+            if (held == expected) return;
+            if (DateTimeOffset.UtcNow > deadline) held.ShouldBe(expected, "closing the sessions released the lock the misrouted unlocks left behind");
+
+            await Task.Delay(10).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>The advisory locks any session holds in the fixture's own database. The suite's tests in this collection run one at a time, so before and after are comparable.</summary>
     private async Task<long> AdvisoryLocksHeldInThisDatabaseAsync()
