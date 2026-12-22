@@ -85,7 +85,7 @@ describe("Builtin dispatch", () => {
     fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "custom-cli" } });
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "custom-model" } });
     expect(agentsApi.listAgentDefinitions).not.toHaveBeenCalled();
-    switchTo("Team agent");
+    switchTo("Agent");
     expect(submit()).toBeDisabled();
     expect(screen.queryByLabelText("Model")).toBeNull();
     await pick(/API Reviewer/);
@@ -94,9 +94,9 @@ describe("Builtin dispatch", () => {
     const first = dispatch.mock.calls[0][0].input;
     expect(first).toEqual({ targetMode: "Builtin", dispatchTimeoutSeconds: 86400,
       agentDefinitionId: "a1", executionRequestId: expect.any(String) });
-    switchTo("Custom");
+    switchTo("Custom execution");
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "edited-model" } });
-    switchTo("Team agent");
+    switchTo("Agent");
     await waitFor(() => expect(submit()).toBeEnabled());
     fireEvent.click(submit());
     await screen.findByRole("alert");
@@ -107,7 +107,7 @@ describe("Builtin dispatch", () => {
     const second = dispatch.mock.calls[2][0].input;
     expect(second.agentDefinitionId).toBe("a2");
     expect(second.executionRequestId).not.toBe(first.executionRequestId);
-    switchTo("Custom");
+    switchTo("Custom execution");
     fireEvent.click(submit());
     await screen.findByRole("alert");
     expect(dispatch.mock.calls[3][0].input).toEqual({ targetMode: "Builtin", dispatchTimeoutSeconds: 86400,
@@ -153,7 +153,7 @@ describe("Builtin dispatch", () => {
     expect(submit()).toBeDisabled();
     await screen.findByText(/no team agents/i);
     expect(submit()).toBeDisabled();
-    switchTo("Custom");
+    switchTo("Custom execution");
     fireEvent.click(submit());
     await waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
     expect(dispatch.mock.calls[0][0].input).not.toHaveProperty("agentDefinitionId");
@@ -179,7 +179,7 @@ describe("Builtin dispatch", () => {
   it("does not send the Builtin target in Member mode", async () => {
     open({ ...expired, assigneeUserId: "member" });
     await screen.findByText("API Reviewer");
-    switchTo("Member");
+    switchTo("Team member");
     fireEvent.click(submit());
     await waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
     expect(dispatch.mock.calls[0][0].input).toEqual({ targetMode: "Member", targetUserId: "member",
@@ -228,7 +228,7 @@ describe("Builtin dispatch", () => {
   it("blocks a superseded assignment and ignores its in-flight completion", async () => {
     const { update, onClose, onDispatched, card, result, finish } = await beginRedispatch();
     expect(dispatch.mock.calls[0][0].input.agentDefinitionId).toBe("a1");
-    expect(screen.getByRole("radio", { name: "Custom" })).toBeDisabled();
+    expect(screen.getByRole("radio", { name: "Custom execution" })).toBeDisabled();
     update(card);
     update({ ...card, assignmentRevision: 3, currentExecutionRequestId: "req-3" });
     await act(async () => finish(result));

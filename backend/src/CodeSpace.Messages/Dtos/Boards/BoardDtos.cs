@@ -86,10 +86,15 @@ public sealed record BoardCardDto
     public string? DispatchMode { get; init; }
     public Guid? TargetAgentInstanceId { get; init; }
     public string? TargetAgentInstanceName { get; init; }
+    public Guid? TargetAssigneeUserId { get; init; }
+    public string? TargetAssigneeUserName { get; init; }
     public Guid? AgentDefinitionId { get; init; }
     public string? AgentDefinitionName { get; init; }
     public DateTimeOffset? DispatchDeadlineAt { get; init; }
+    public DateTimeOffset? DispatchClosedAt { get; init; }
+    public string? DispatchClosedReason { get; init; }
     public Guid? CurrentAgentRunId { get; init; }
+    public Guid? LastAgentRunId { get; init; }
     public string? LastAgentName { get; init; }
     public long LatestEventSequence { get; init; }
     public DateTimeOffset? DeliveredAt { get; init; }
@@ -192,4 +197,33 @@ public sealed record CloseBoardCardDispatchResult
     public required long AssignmentRevision { get; init; }
     public required DateTimeOffset ClosedAt { get; init; }
     public required string CloseReason { get; init; }
+}
+
+public sealed record CreateAndDispatchBoardCardResult
+{
+    public required BoardCardDto Card { get; init; }
+    public required Guid ExecutionRequestId { get; init; }
+    public required long AssignmentRevision { get; init; }
+    public required string DispatchMode { get; init; }
+    public Guid? TargetAssigneeUserId { get; init; }
+    public Guid? TargetAgentInstanceId { get; init; }
+    public required DateTimeOffset DispatchDeadlineAt { get; init; }
+    public string? CommitSha { get; init; }
+    public string? AcceptanceCriteria { get; init; }
+    public Guid? AgentRunId { get; init; }
+    public bool Deduplicated { get; init; }
+}
+
+public sealed record ConfirmBoardCardReviewResult
+{
+    public required BoardCardDto Card { get; init; }
+    public required BoardCardStatus PreviousStatus { get; init; }
+    public required bool AlreadyCompleted { get; init; }
+}
+
+public sealed record ReturnBoardCardReviewResult
+{
+    public required BoardCardDto Card { get; init; }
+    public required BoardCardStatus PreviousStatus { get; init; }
+    public required bool AlreadyReturned { get; init; }
 }

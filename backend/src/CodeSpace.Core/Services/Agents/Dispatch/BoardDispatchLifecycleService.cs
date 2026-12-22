@@ -190,7 +190,6 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                     current_agent_run_id = NULL,
                     dispatch_closed_at = NULL,
                     dispatch_closed_reason = NULL,
-                    assignee_user_id = {target.AssigneeUserId},
                     status = 'PendingDispatch',
                     last_modified_date = {now},
                     last_modified_by = {command.ActorUserId}

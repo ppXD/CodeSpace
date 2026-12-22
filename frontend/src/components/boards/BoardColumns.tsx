@@ -171,8 +171,13 @@ function BoardCardTile({
   const showPrTag = card.status === "PendingReview" && Boolean(prTag);
   const showDone = card.status === "Done";
   const showQueuedAgent = card.status === "PendingDispatch" && Boolean(queuedAgentName);
+  const showAwaitingClaim = card.status === "PendingDispatch"
+    && card.dispatchManaged === true
+    && Boolean(card.currentExecutionRequestId)
+    && !dispatchExpired
+    && (card.dispatchMode === "Member" || card.dispatchMode === "Instance");
   const showArchived = Boolean(card.archivedAt);
-  const hasFooter = showActiveAgent || showHistoricalAgent || showPrTag || showDone || showQueuedAgent || dispatchExpired || showArchived;
+  const hasFooter = showActiveAgent || showHistoricalAgent || showPrTag || showDone || showQueuedAgent || showAwaitingClaim || dispatchExpired || showArchived;
 
   return (
     <button
@@ -255,6 +260,13 @@ function BoardCardTile({
             >
               <AgentAvatar name={queuedAgentName} muted />
               <span className="brd-card-agent-name">{queuedAgentName}</span>
+            </span>
+          )}
+
+          {showAwaitingClaim && (
+            <span className="brd-card-chip" data-tone="queued" title="Waiting for a matching team member or agent instance to claim">
+              <Ic.Zap size={11} />
+              Awaiting claim
             </span>
           )}
 

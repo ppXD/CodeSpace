@@ -10,10 +10,9 @@ using Microsoft.Extensions.Logging;
 namespace CodeSpace.Api.Controllers;
 
 /// <summary>
-/// Card detail and live SSE timeline endpoints for the Web AI Board.
-/// Manual card creation is served by <c>POST /api/boards/{boardId}/cards</c>; card updates,
-/// comments, archive/restore and status transitions are governed by workflow nodes (<c>board.*</c>)
-/// and dispatch endpoints.
+/// Card detail, edit, archive, review-decision and live SSE timeline endpoints for the Web AI Board.
+/// Manual card creation is served by <c>POST /api/boards/{boardId}/cards</c> (and
+/// <c>…/cards/create-and-dispatch</c>); workflow nodes (<c>board.*</c>) retain their own entry points.
 /// </summary>
 [ApiController]
 [Route("api/board-cards")]
@@ -30,6 +29,46 @@ public class BoardCardsController : ControllerBase
     {
         var result = await _mediator.Send(new GetBoardCardDetailQuery { CardId = cardId }, cancellationToken).ConfigureAwait(false);
         return result == null ? NotFound() : Ok(result);
+    }
+
+    [HttpPut("{cardId:guid}")]
+    public async Task<IActionResult> Update(
+        [FromRoute] Guid cardId,
+        [FromBody] UpdateBoardCardCommand command,
+        CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(command with { CardId = cardId }, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
+
+    [HttpPost("{cardId:guid}/archive")]
+    public async Task<IActionResult> Archive(
+        [FromRoute] Guid cardId,
+        [FromBody] ArchiveBoardCardCommand command,
+        CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(command with { CardId = cardId }, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
+
+    [HttpPost("{cardId:guid}/review/confirm")]
+    public async Task<IActionResult> ConfirmReview(
+        [FromRoute] Guid cardId,
+        [FromBody] ConfirmBoardCardReviewCommand command,
+        CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(command with { CardId = cardId }, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
+
+    [HttpPost("{cardId:guid}/review/return")]
+    public async Task<IActionResult> ReturnReview(
+        [FromRoute] Guid cardId,
+        [FromBody] ReturnBoardCardReviewCommand command,
+        CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(command with { CardId = cardId }, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
     }
 
     [HttpPost("{cardId:guid}/dispatch")]

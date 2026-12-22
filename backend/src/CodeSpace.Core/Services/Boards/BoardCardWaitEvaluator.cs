@@ -41,7 +41,7 @@ public readonly record struct BoardCardWaitMatch(
 /// </summary>
 public static class BoardCardWaitEvaluator
 {
-    private static readonly string[] TransitionEventTypes = ["Delivered", "StatusChanged", "Completed"];
+    private static readonly string[] TransitionEventTypes = ["Delivered", "StatusChanged", "Completed", "ReviewReturned"];
 
     public static bool IsSatisfiedBeforeDeadline(DateTimeOffset? satisfiedAt, DateTimeOffset? deadlineAt) =>
         satisfiedAt.HasValue && (!deadlineAt.HasValue || satisfiedAt.Value <= deadlineAt.Value);
@@ -260,6 +260,9 @@ public static class BoardCardWaitEvaluator
             if (string.Equals(ev.EventType, "Delivered", StringComparison.OrdinalIgnoreCase))
                 return true;
 
+            if (string.Equals(ev.EventType, "ReviewReturned", StringComparison.OrdinalIgnoreCase))
+                return true;
+
             if (string.Equals(ev.EventType, "StatusChanged", StringComparison.OrdinalIgnoreCase))
             {
                 var target = TryReadStringProperty(ev.PayloadJson, "to");
@@ -299,6 +302,23 @@ public static class BoardCardWaitEvaluator
         foreach (var ev in ordered)
         {
             if (IsHistoryOnlyEvent(ev.PayloadJson)) continue;
+            if (string.Equals(ev.EventType, "ReviewReturned", StringComparison.OrdinalIgnoreCase))
+            {
+                // Returning a delivery to PendingDispatch resets the same round state as rework.
+                reachedPendingReviewOrDoneAt = null;
+                latestPendingReviewOrDoneSeq = 0;
+                reachedDoneAt = null;
+                latestDoneSeq = 0;
+                roundStatus = BoardCardStatus.PendingDispatch;
+                roundPrUrl = null;
+                hasRoundPrUrl = false;
+                roundDeliverySummary = null;
+                roundDeliveredAt = null;
+                hasDeliveryEvent = false;
+                roundCompletedAt = null;
+                roundAgentName = null;
+                continue;
+            }
             if (string.Equals(ev.EventType, "StatusChanged", StringComparison.OrdinalIgnoreCase))
             {
                 var target = TryReadStringProperty(ev.PayloadJson, "to");

@@ -140,6 +140,53 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         {
             await using var tx = await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false);
 
+            if (hasExplicitRequestId)
+            {
+                var existingView = await _lifecycle.GetAsync(teamId, dispatchInput.ExecutionRequestId!.Value, cancellationToken).ConfigureAwait(false);
+                if (existingView != null)
+                {
+                    if (existingView.TeamId != teamId || existingView.BoardId != createInput.BoardId)
+                        throw BoardException.Conflict("executionRequestId is already bound to another board or card.");
+                    if (!MatchesExistingDispatchRequest(existingView, dispatchInput))
+                        throw BoardException.Conflict("executionRequestId was already used with different dispatch parameters.");
+
+                    var existingCard = await _boardService.GetCardAsync(teamId, existingView.CardId, cancellationToken).ConfigureAwait(false)
+                        ?? throw BoardException.Conflict("The card created for this executionRequestId is no longer available.");
+                    if (!MatchesExistingCreateRequest(existingCard, createInput))
+                        throw BoardException.Conflict("executionRequestId was already used with different card parameters.");
+                    if (!await MatchesExistingBuiltinOptionsAsync(teamId, existingView, dispatchInput, cancellationToken).ConfigureAwait(false))
+                        throw BoardException.Conflict("executionRequestId was already used with different dispatch parameters.");
+                    var existingDispatch = new DispatchBoardCardResult
+                    {
+                        Card = existingCard,
+                        ExecutionRequestId = existingView.ExecutionRequestId,
+                        AssignmentRevision = existingView.AssignmentRevision,
+                        DispatchMode = existingView.DispatchMode,
+                        TargetAssigneeUserId = existingView.TargetAssigneeUserId,
+                        TargetAgentInstanceId = existingView.TargetAgentInstanceId,
+                        DispatchDeadlineAt = existingView.DispatchDeadlineAt,
+                        CommitSha = existingView.CommitSha,
+                        AcceptanceCriteria = existingView.AcceptanceCriteria,
+                        AgentRunId = existingView.CurrentAgentRunId,
+                    };
+                    result = new CreateAndDispatchBoardCardsResult
+                    {
+                        Created = new CreateBoardCardResult
+                        {
+                            Card = existingCard,
+                            Cards = [existingCard],
+                            SplitBatchId = existingCard.SplitBatchId,
+                            Deduplicated = true,
+                        },
+                        Dispatches = [existingDispatch],
+                    };
+                    await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    if (ownsTx)
+                        await _postCommit.RunAllAsync(cancellationToken).ConfigureAwait(false);
+                    return result;
+                }
+            }
+
             var created = await _boardService.CreateCardAsync(teamId, createInput, actor, cancellationToken).ConfigureAwait(false);
             if (hasExplicitRequestId && created.Cards.Count > 1)
                 throw BoardException.Invalid("executionRequestId cannot be reused across multiple split cards; set splitMode='single' or omit executionRequestId.");
@@ -433,6 +480,93 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         }
 
         return DateTimeOffset.UtcNow.AddSeconds(input.DispatchTimeoutSeconds.Value);
+    }
+
+    private static bool MatchesExistingDispatchRequest(BoardDispatchView existing, DispatchBoardCardInput input)
+    {
+        if (!string.Equals(existing.DispatchMode, input.TargetMode, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (string.Equals(existing.DispatchMode, AgentDispatchTargetModes.Member, StringComparison.OrdinalIgnoreCase)
+            && existing.TargetAssigneeUserId != input.TargetUserId)
+            return false;
+        if (string.Equals(existing.DispatchMode, AgentDispatchTargetModes.Instance, StringComparison.OrdinalIgnoreCase)
+            && existing.TargetAgentInstanceId != input.TargetAgentInstanceId)
+            return false;
+        if (string.Equals(existing.DispatchMode, AgentDispatchTargetModes.Builtin, StringComparison.OrdinalIgnoreCase)
+            && (input.TargetUserId.HasValue || input.TargetAgentInstanceId.HasValue))
+            return false;
+
+        var commitSha = string.IsNullOrWhiteSpace(input.CommitSha) ? null : input.CommitSha.Trim().ToLowerInvariant();
+        var acceptance = string.IsNullOrWhiteSpace(input.AcceptanceCriteria) ? null : input.AcceptanceCriteria.Trim();
+        return string.Equals(existing.CommitSha, commitSha, StringComparison.Ordinal)
+            && string.Equals(existing.AcceptanceCriteria, acceptance, StringComparison.Ordinal);
+    }
+
+    private static bool MatchesExistingCreateRequest(
+        BoardCardDto existingCard,
+        CreateBoardCardInput createInput)
+    {
+        var expectedTitle = (createInput.Title ?? string.Empty).Trim();
+        var expectedDescription = createInput.DescriptionMd ?? string.Empty;
+        if (!string.Equals(existingCard.Title, expectedTitle, StringComparison.Ordinal)
+            || !string.Equals(existingCard.DescriptionMd, expectedDescription, StringComparison.Ordinal)
+            || existingCard.RepositoryId != createInput.RepositoryId
+            || existingCard.AssigneeUserId != createInput.AssigneeUserId)
+            return false;
+
+        var expectedLabels = BoardCardStateMachine.NormalizeLabels(createInput.Labels);
+        var existingLabels = existingCard.Labels ?? [];
+        if (!expectedLabels.SequenceEqual(existingLabels, StringComparer.Ordinal))
+            return false;
+
+        return !createInput.CompletionPolicyOverride.HasValue
+            || existingCard.CompletionPolicy == createInput.CompletionPolicyOverride.Value;
+    }
+
+    private async Task<bool> MatchesExistingBuiltinOptionsAsync(
+        Guid teamId,
+        BoardDispatchView existing,
+        DispatchBoardCardInput input,
+        CancellationToken cancellationToken)
+    {
+        if (!string.Equals(existing.DispatchMode, AgentDispatchTargetModes.Builtin, StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (existing.CurrentAgentRunId is not { } runId) return true;
+
+        var run = await _db.AgentRun.AsNoTracking()
+            .Where(r => r.Id == runId && r.TeamId == teamId)
+            .Select(r => new { r.AgentDefinitionId, r.Harness, r.TaskJson })
+            .SingleOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (run == null) return true;
+        if (run.AgentDefinitionId != input.AgentDefinitionId) return false;
+
+        if (input.AgentDefinitionId.HasValue)
+            return string.IsNullOrWhiteSpace(input.Harness) && string.IsNullOrWhiteSpace(input.Model);
+
+        var expectedHarness = string.IsNullOrWhiteSpace(input.Harness) ? "codex-cli" : input.Harness.Trim();
+        if (!string.Equals(run.Harness, expectedHarness, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string? taskModel = null;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(run.TaskJson);
+            if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("model", out var modelProp)
+                && modelProp.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                taskModel = string.IsNullOrWhiteSpace(modelProp.GetString()) ? null : modelProp.GetString()!.Trim();
+            }
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+
+        var expectedModel = string.IsNullOrWhiteSpace(input.Model) ? null : input.Model.Trim();
+        return string.Equals(taskModel, expectedModel, StringComparison.Ordinal);
     }
 
     private static string NormalizeTargetMode(string? raw)

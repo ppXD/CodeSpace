@@ -2,16 +2,21 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient, type InfiniteD
 
 import {
   boardsApi,
+  type ArchiveBoardCardInput,
   type BoardCardDto,
   type BoardCardPage,
   type BoardCardStatus,
   type BoardGroupDetail,
   type BoardSummary,
   type CloseBoardCardDispatchInput,
+  type ConfirmBoardCardReviewInput,
+  type CreateAndDispatchBoardCardInput,
   type CreateBoardCardInput,
   type CreateBoardGroupInput,
   type CreateBoardInput,
   type DispatchBoardCardInput,
+  type ReturnBoardCardReviewInput,
+  type UpdateBoardCardInput,
   type UpdateBoardGroupInput,
   type UpdateBoardInput,
 } from "@/api/boards";
@@ -543,6 +548,31 @@ export function useBoardMutations() {
       mutationFn: ({ boardId, input }: { boardId: string; input: CreateBoardCardInput }) =>
         boardsApi.createCard(boardId, input),
       onSuccess: () => invalidate("board-cards", "board-cards-page", "board-group", "boards", "board-groups"),
+    }),
+    createAndDispatchCard: useMutation({
+      mutationFn: ({ boardId, input }: { boardId: string; input: CreateAndDispatchBoardCardInput }) =>
+        boardsApi.createAndDispatchCard(boardId, input),
+      onSuccess: () => onCardDispatchChanged(),
+    }),
+    updateCard: useMutation({
+      mutationFn: ({ cardId, input }: { cardId: string; input: UpdateBoardCardInput }) =>
+        boardsApi.updateCard(cardId, input),
+      onSuccess: () => onCardDispatchChanged(),
+    }),
+    archiveCard: useMutation({
+      mutationFn: ({ cardId, input }: { cardId: string; input?: ArchiveBoardCardInput }) =>
+        boardsApi.archiveCard(cardId, input),
+      onSuccess: () => onCardDispatchChanged(),
+    }),
+    confirmCardReview: useMutation({
+      mutationFn: ({ cardId, input }: { cardId: string; input: ConfirmBoardCardReviewInput }) =>
+        boardsApi.confirmCardReview(cardId, input),
+      onSuccess: () => onCardDispatchChanged(),
+    }),
+    returnCardReview: useMutation({
+      mutationFn: ({ cardId, input }: { cardId: string; input: ReturnBoardCardReviewInput }) =>
+        boardsApi.returnCardReview(cardId, input),
+      onSuccess: () => onCardDispatchChanged(),
     }),
     reorderBoards: useMutation({
       mutationFn: ({

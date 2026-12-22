@@ -9,7 +9,10 @@ import {
   isCardDispatchExpired,
   isEligibleBoardDispatchMember,
   resolveActiveAgentName,
+  resolveDispatchResultStatusLabel,
+  resolveDispatchTargetLabel,
   resolveHistoricalAgentName,
+  resolvePendingDispatchResolution,
   resolveQueuedTargetLabel,
 } from "./boardDispatchUtils";
 
@@ -316,5 +319,80 @@ describe("boardDispatchUtils", () => {
     expect(isEligibleBoardDispatchMember({ ...baseMember, role: "Admin" })).toBe(true);
     expect(isEligibleBoardDispatchMember({ ...baseMember, role: "Viewer" })).toBe(false);
     expect(isEligibleBoardDispatchMember({ ...baseMember, role: null })).toBe(false);
+  });
+
+  it("distinguishes pending, expired, closed, review-returned, blocked and needs_input dispatch states with reasons and next steps", () => {
+    const base = makeCard({
+      status: "PendingDispatch",
+      dispatchManaged: true,
+      currentExecutionRequestId: "req-1",
+      dispatchDeadlineAt: "2099-01-01T00:00:00Z",
+    });
+    expect(resolvePendingDispatchResolution(base, [], Date.parse("2026-01-01T00:00:00Z"))?.state).toBe("pending");
+
+    const expired = resolvePendingDispatchResolution(
+      { ...base, dispatchDeadlineAt: "2026-01-01T00:00:00Z" },
+      [],
+      Date.parse("2026-01-02T00:00:00Z"),
+    );
+    expect(expired).toMatchObject({
+      state: "expired",
+      label: "Dispatch expired — re-dispatch required",
+      reason: "Dispatch deadline expired without a claim.",
+    });
+    expect(expired?.nextStep).toMatch(/Re-dispatch/i);
+
+    const closedCard = { ...base, currentExecutionRequestId: null, dispatchClosedReason: "Cancelled by user" };
+    const event = (eventType: string, payload: Record<string, unknown>, bodyMd: string | null = null) => ({
+      eventType,
+      payloadJson: JSON.stringify(payload),
+      bodyMd,
+      sequence: 1,
+      createdDate: "2026-01-01T00:00:00Z",
+    });
+    expect(resolvePendingDispatchResolution(closedCard, [event("DispatchClosed", { reason: "Operator closed" })]))
+      .toMatchObject({ state: "closed", label: "WP5 dispatch · Closed", reason: "Operator closed" });
+    expect(resolvePendingDispatchResolution(closedCard, [event("ReviewReturned", { reason: "Fix tests" }, "Fix tests")]))
+      .toMatchObject({ state: "returned_review", label: "WP5 dispatch · Returned for re-dispatch", reason: "Fix tests" });
+    expect(resolvePendingDispatchResolution(closedCard, [event("Failed", { outcome: "blocked", reason: "Waiting on API key" })]))
+      .toMatchObject({ state: "returned_blocked", label: "WP5 dispatch · Returned (blocked)", reason: "Waiting on API key" });
+    expect(resolvePendingDispatchResolution(closedCard, [event("Failed", { outcome: "needs_input", reason: "Clarify scope" })]))
+      .toMatchObject({ state: "returned_needs_input", label: "WP5 dispatch · Returned (needs input)", reason: "Clarify scope" });
+    expect(resolvePendingDispatchResolution({ ...closedCard, dispatchClosedReason: "Expired" }, []))
+      .toMatchObject({ state: "expired", label: "Dispatch expired — re-dispatch required" });
+  });
+
+  it("resolves target labels independently from the card owner and maps direct-dispatch status wording", () => {
+    expect(resolveDispatchTargetLabel(makeCard({
+      dispatchMode: "Member",
+      assigneeUserName: "Alice",
+      targetAssigneeUserName: "Bob",
+    }))).toBe("Bob");
+    expect(resolveDispatchTargetLabel(makeCard({
+      dispatchMode: "Member",
+      assigneeUserName: "Alice",
+      targetAssigneeUserName: null,
+    }))).toBe("Alice");
+    expect(resolveDispatchTargetLabel(makeCard({
+      dispatchMode: "Instance",
+      targetAgentInstanceName: "Studio Mac",
+    }))).toBe("Studio Mac");
+    expect(resolveDispatchTargetLabel(makeCard({
+      dispatchMode: "Builtin",
+      agentDefinitionName: "API Reviewer",
+    }))).toBe("API Reviewer");
+
+    expect(resolveDispatchResultStatusLabel(makeCard({
+      status: "PendingDispatch", dispatchManaged: true, dispatchMode: "Member",
+    }))).toBe("Awaiting claim");
+    expect(resolveDispatchResultStatusLabel(makeCard({
+      status: "PendingDispatch", dispatchManaged: true, dispatchMode: "Instance",
+    }))).toBe("Awaiting claim");
+    expect(resolveDispatchResultStatusLabel(makeCard({
+      status: "PendingDispatch", dispatchManaged: true, dispatchMode: "Builtin",
+    }))).toBe("Queued");
+    expect(resolveDispatchResultStatusLabel(makeCard({
+      status: "InProgress", dispatchManaged: true, dispatchMode: "Member",
+    }))).toBe("In progress");
   });
 });

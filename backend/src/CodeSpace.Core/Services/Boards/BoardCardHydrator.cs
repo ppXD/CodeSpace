@@ -31,6 +31,7 @@ internal static class BoardCardHydrator
     private sealed class CardLastWp5RunRow
     {
         public Guid CardId { get; set; }
+        public Guid AgentRunId { get; set; }
         public long? AssignmentRevision { get; set; }
         public Guid? AgentDefinitionId { get; set; }
         public string? AgentDefinitionName { get; set; }
@@ -55,6 +56,10 @@ internal static class BoardCardHydrator
         var cardIds = cards.Select(c => c.Id).Distinct().ToArray();
         var repoIds = cards.Where(c => c.RepositoryId.HasValue).Select(c => c.RepositoryId!.Value).Distinct().ToList();
         var userIds = cards.Where(c => c.AssigneeUserId.HasValue).Select(c => c.AssigneeUserId!.Value).Distinct().ToList();
+        foreach (var targetUserId in cards.Where(c => c.TargetAssigneeUserId.HasValue).Select(c => c.TargetAssigneeUserId!.Value))
+        {
+            if (!userIds.Contains(targetUserId)) userIds.Add(targetUserId);
+        }
         var leaseIds = cards.Where(c => c.ActiveLeaseId.HasValue).Select(c => c.ActiveLeaseId!.Value).Distinct().ToList();
         var instanceIds = cards.Where(c => c.TargetAgentInstanceId.HasValue).Select(c => c.TargetAgentInstanceId!.Value).Distinct().ToList();
 
@@ -197,10 +202,13 @@ internal static class BoardCardHydrator
                     ? ResolveWp5LastAgentName(c.Id) ?? lastAgentByCard.GetValueOrDefault(c.Id)
                     : lastAgentByCard.GetValueOrDefault(c.Id));
 
-            var definitionRun = c.DispatchMode == AgentDispatchTargetModes.Builtin
-                && lastWp5RunByCard.TryGetValue(c.Id, out var latest)
-                && latest.AssignmentRevision == c.AssignmentRevision && latest.AgentDefinitionId.HasValue
+            var matchingRun = lastWp5RunByCard.TryGetValue(c.Id, out var latest)
+                && latest.AssignmentRevision == c.AssignmentRevision
                 ? latest : null;
+
+            var definitionRun = c.DispatchMode == AgentDispatchTargetModes.Builtin
+                && matchingRun != null && matchingRun.AgentDefinitionId.HasValue
+                ? matchingRun : null;
 
             return new BoardCardDto
             {
@@ -235,8 +243,15 @@ internal static class BoardCardHydrator
                 TargetAgentInstanceName = c.TargetAgentInstanceId.HasValue
                     ? ResolveInstanceDisplayName(c.TargetAgentInstanceId.Value)
                     : null,
+                TargetAssigneeUserId = c.TargetAssigneeUserId,
+                TargetAssigneeUserName = c.TargetAssigneeUserId.HasValue
+                    ? users.GetValueOrDefault(c.TargetAssigneeUserId.Value)
+                    : null,
                 DispatchDeadlineAt = c.DispatchDeadlineAt,
+                DispatchClosedAt = c.DispatchClosedAt,
+                DispatchClosedReason = c.DispatchClosedReason,
                 CurrentAgentRunId = c.CurrentAgentRunId,
+                LastAgentRunId = matchingRun?.AgentRunId,
                 LastAgentName = lastAgentName,
                 LatestEventSequence = latestEventSeqByCard.GetValueOrDefault(c.Id),
                 DeliveredAt = c.DeliveredAt,
@@ -301,6 +316,7 @@ internal static class BoardCardHydrator
             const string sql = """
                 SELECT DISTINCT ON (d.source_id)
                        d.source_id AS card_id,
+                       d.agent_run_id,
                        d.assignment_revision,
                        r.agent_definition_id,
                        CASE WHEN jsonb_typeof(r.task_jsonb -> 'agentDefinitionName') = 'string'
@@ -335,6 +351,7 @@ internal static class BoardCardHydrator
             select new CardLastWp5RunRow
             {
                 CardId = d.SourceId,
+                AgentRunId = d.AgentRunId,
                 AssignmentRevision = d.AssignmentRevision,
                 AgentDefinitionId = r.AgentDefinitionId,
                 AgentDefinitionName = r.AgentDefinitionId.HasValue ? ReadDefinitionName(r.TaskJson) : null,

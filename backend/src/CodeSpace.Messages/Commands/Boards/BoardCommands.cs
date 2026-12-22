@@ -159,6 +159,109 @@ public sealed record CreateBoardCardCommand : ICommand<BoardCardDto>, IRequireTe
     public Guid? AssigneeUserId { get; init; }
 }
 
+public sealed record CreateAndDispatchBoardCardDispatchInput
+{
+    public required string TargetMode { get; init; }
+    public Guid? TargetUserId { get; init; }
+    public Guid? TargetAgentInstanceId { get; init; }
+    public Guid? AgentDefinitionId { get; init; }
+    public Guid? ExecutionRequestId { get; init; }
+    public DateTimeOffset? DispatchDeadlineAt { get; init; }
+    public int? DispatchTimeoutSeconds { get; init; }
+    public string? CommitSha { get; init; }
+    public string? AcceptanceCriteria { get; init; }
+    public string? Harness { get; init; }
+    public string? Model { get; init; }
+}
+
+public sealed record CreateAndDispatchBoardCardCommand : ICommand<CreateAndDispatchBoardCardResult>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid BoardId { get; init; }
+    public required string Title { get; init; }
+    public string? DescriptionMd { get; init; }
+    public IReadOnlyList<string>? Labels { get; init; }
+    public BoardCompletionPolicy? CompletionPolicyOverride { get; init; }
+    public Guid? RepositoryId { get; init; }
+    public Guid? AssigneeUserId { get; init; }
+    public required CreateAndDispatchBoardCardDispatchInput Dispatch { get; init; }
+}
+
+public sealed record UpdateBoardCardCommand : ICommand<BoardCardDto>, IRequireTeamPermission
+{
+    private Guid? _repositoryId;
+    private bool _repositoryAssigned;
+    private bool? _repositoryProvided;
+    private string? _prUrl;
+    private bool _prUrlAssigned;
+    private bool? _prUrlProvided;
+
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid CardId { get; init; }
+    public string? Title { get; init; }
+    public string? DescriptionMd { get; init; }
+    public IReadOnlyList<string>? Labels { get; init; }
+
+    public Guid? RepositoryId
+    {
+        get => _repositoryId;
+        init
+        {
+            _repositoryId = value;
+            _repositoryAssigned = true;
+        }
+    }
+
+    [JsonIgnore]
+    public bool RepositoryIdProvided
+    {
+        get => _repositoryProvided ?? _repositoryAssigned;
+        init => _repositoryProvided = value;
+    }
+
+    public string? PrUrl
+    {
+        get => _prUrl;
+        init
+        {
+            _prUrl = value;
+            _prUrlAssigned = true;
+        }
+    }
+
+    [JsonIgnore]
+    public bool PrUrlProvided
+    {
+        get => _prUrlProvided ?? _prUrlAssigned;
+        init => _prUrlProvided = value;
+    }
+}
+
+public sealed record ArchiveBoardCardCommand : ICommand<BoardCardDto>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid CardId { get; init; }
+    public string? Reason { get; init; }
+}
+
+public sealed record ConfirmBoardCardReviewCommand : ICommand<ConfirmBoardCardReviewResult>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid CardId { get; init; }
+    public long ExpectedAssignmentRevision { get; init; }
+    public DateTimeOffset? ExpectedDeliveredAt { get; init; }
+    public string? Reason { get; init; }
+}
+
+public sealed record ReturnBoardCardReviewCommand : ICommand<ReturnBoardCardReviewResult>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid CardId { get; init; }
+    public long ExpectedAssignmentRevision { get; init; }
+    public DateTimeOffset? ExpectedDeliveredAt { get; init; }
+    public required string Reason { get; init; }
+}
+
 // ── Dispatch / Leases (Local Plugin) ───────────────────────────────────────────
 
 public sealed record ClaimBoardCardLeaseCommand : ICommand<ClaimBoardCardLeaseResult?>, IRequireTeamPermission
