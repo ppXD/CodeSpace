@@ -2,8 +2,11 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Auth;
 using CodeSpace.E2ETests.Infrastructure;
+using CodeSpace.Messages.Constants;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
@@ -137,14 +140,19 @@ public sealed class SessionCookieE2ETests : IClassFixture<TaskLaunchApiFactory>
     }
 
     /// <summary>
-    /// A page script rides the cookie and can send the CSRF header. Sign-in and password change return the session only
-    /// as an HttpOnly cookie when a browser cookie carried the request, while a bearer client reads it from the body.
+    /// A page script rides the cookie and can send the CSRF header, so it can call anything that mints a session. Were
+    /// the minted token in the body, the script would read a portable 24-hour bearer out of it — the very theft the
+    /// cookie exists to stop. The concrete path: any account opens a workspace and invites the victim's address; the
+    /// victim's page, signed in, accepts as the victim, and the response mints the victim a token. So a request the
+    /// cookie carried gets its session back only as the cookie; a header-carrying client still reads it from the body.
     /// </summary>
     [Theory]
     [InlineData("sign-in", true)]
     [InlineData("sign-in", false)]
     [InlineData("change-password", true)]
     [InlineData("change-password", false)]
+    [InlineData("accept", true, Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
+    [InlineData("accept", false, Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
     public async Task A_session_minted_for_a_request_the_cookie_carried_reaches_the_browser_only_as_the_cookie(string endpoint, bool ridesCookie)
     {
         var account = await AccountAsync();
@@ -174,6 +182,7 @@ public sealed class SessionCookieE2ETests : IClassFixture<TaskLaunchApiFactory>
     [Theory]
     [InlineData("sign-in")]
     [InlineData("change-password")]
+    [InlineData("accept", Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
     public async Task A_client_that_does_not_send_the_csrf_header_gets_its_session_in_the_body_and_never_a_cookie(string endpoint)
     {
         var account = await AccountAsync();
@@ -317,14 +326,43 @@ public sealed class SessionCookieE2ETests : IClassFixture<TaskLaunchApiFactory>
     }
 
     /// <summary>
-    /// The request that mints a session at <paramref name="endpoint"/> for the account at <paramref name="email"/>.
+    /// The request that mints a session at <paramref name="endpoint"/> for the account at <paramref name="email"/>. The
+    /// invitation goes through the product: another account opens a workspace and invites that address, which any
+    /// account may do — the step a script's author takes before planting the script.
     /// </summary>
     private async Task<(string Path, object Body)> SessionMintingRequestAsync(string endpoint, string email) => endpoint switch
     {
         "sign-in" => ("/api/auth/sign-in", new { name = email, password = Password }),
         "change-password" => ("/api/auth/change-password", new { currentPassword = Password, newPassword = "a-brand-new-passphrase" }),
+        "accept" => ($"/api/invitations/{await InvitationFromAnotherAccountAsync(email)}/accept", new { }),
         _ => throw new ArgumentOutOfRangeException(nameof(endpoint), endpoint, null)
     };
+
+    private async Task<string> InvitationFromAnotherAccountAsync(string email)
+    {
+        var inviter = await _tenants.AccountAsync();
+
+        await GrantEveryAccountsPermissionsAsync(inviter);
+
+        var workspace = await _tenants.SendAsync(HttpMethod.Post, "/api/teams", inviter, null, new { name = $"Workspace {Guid.NewGuid():N}"[..20] });
+        workspace.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(workspace));
+        var teamId = JsonDocument.Parse(await workspace.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetGuid();
+
+        var invitation = await _tenants.SendAsync(HttpMethod.Post, "/api/teams/invitations", inviter, teamId, new { email, role = "Member" });
+        invitation.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(invitation));
+        var inviteUrl = JsonDocument.Parse(await invitation.Content.ReadAsStringAsync()).RootElement.GetProperty("inviteUrl").GetString()!;
+
+        return inviteUrl[(inviteUrl.LastIndexOf('/') + 1)..];
+    }
+
+    /// <summary>What every account holds from the moment it exists — the right to open a workspace — which an account seeded straight to the row does not get by itself.</summary>
+    private async Task GrantEveryAccountsPermissionsAsync(Guid userId) => await _tenants.DbAsync(async db =>
+    {
+        foreach (var permissionId in await db.Permission.Where(p => Permissions.GrantedToEveryAccount.Contains(p.Name)).Select(p => p.Id).ToListAsync())
+            db.UserPermission.Add(new UserPermission { Id = Guid.NewGuid(), UserId = userId, PermissionId = permissionId, CreatedBy = SystemUsers.SeederId, LastModifiedBy = SystemUsers.SeederId });
+
+        return await db.SaveChangesAsync();
+    });
 
     /// <summary>Signs in as a browser does and returns the session cookie's value.</summary>
     private async Task<string> SignInAsync(string email) => CookieValue(SessionCookieOf(await SignInResponseAsync(email)).ShouldNotBeNull());
