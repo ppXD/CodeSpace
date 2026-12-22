@@ -112,7 +112,13 @@ public static class BoardDispatchEligibility
             return Not(Stale);
 
         var cardLabels = ParseLabels(state.Card.LabelsJson);
-        if (cardLabels.Count > 0)
+        if (cardLabels.Count == 0)
+        {
+            if (state.Assignment.DispatchMode == AgentDispatchTargetModes.Member
+                && state.Instance.RequireLabelMatch)
+                return Not(LabelMismatch);
+        }
+        else
         {
             var instanceLabels = state.InstanceLabels.ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (cardLabels.Any(label => !instanceLabels.Contains(label)))

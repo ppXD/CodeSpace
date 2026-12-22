@@ -1,6 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using CodeSpace.Core.Handlers.CommandHandlers.Agents;
+using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Commands.Agents;
@@ -37,8 +39,8 @@ public sealed class AgentInstanceContractTests
         page.GetProperty("nextCursor").GetString().ShouldBe("cursor");
         var item = page.GetProperty("items")[0];
         OnlyFields(item, "id", "displayName", "deviceLabel", "agentHostType", "os", "harness", "model",
-            "lifecycleStatus", "pauseReason", "autoAcceptEnabled", "lastSeenAt", "connectionStatus",
-            "acceptanceStatus", "labels", "repositoryIds", "allowedActions", "version");
+            "lifecycleStatus", "pauseReason", "autoAcceptEnabled", "requireLabelMatch", "lastSeenAt",
+            "connectionStatus", "acceptanceStatus", "labels", "repositoryIds", "allowedActions", "version");
         item.GetRawText().ShouldBe(JsonSerializer.Serialize(device, Web));
         item.GetProperty("lastSeenAt").ValueKind.ShouldBe(JsonValueKind.Null);
         item.GetProperty("autoAcceptEnabled").GetBoolean().ShouldBeFalse();
@@ -190,5 +192,94 @@ public sealed class AgentInstanceContractTests
             """{"hostAppId":"metis","hostAppName":"Metis","bindingKey":"k1","os":"macos","harness":"custom-agent","driverKey":"custom-driver","repositoryIds":[]}""",
             Web).ShouldNotBeNull();
         withDriver.DriverKey.ShouldBe("custom-driver");
+    }
+
+    [Fact]
+    public void Profile_metadata_serializes_non_sensitive_summary_and_rejects_invalid_values()
+    {
+        var dto = Device() with
+        {
+            Description = "Frontend specialist",
+            HostDeviceKey = "macbook-1",
+            RequireLabelMatch = true,
+            CapabilitiesSummary = new AgentInstanceCapabilitiesSummary
+            {
+                SkillNames = ["react-best-practices", "ui-ux"],
+                McpServerNames = ["figma"],
+            },
+        };
+        var json = JsonSerializer.SerializeToElement(dto, Web);
+        OnlyFields(json, "id", "displayName", "description", "hostDeviceKey", "deviceLabel",
+            "agentHostType", "os", "harness", "model", "lifecycleStatus", "pauseReason",
+            "autoAcceptEnabled", "requireLabelMatch", "capabilitiesSummary", "lastSeenAt",
+            "connectionStatus", "acceptanceStatus", "allowedActions", "version");
+        json.GetProperty("requireLabelMatch").GetBoolean().ShouldBeTrue();
+        json.GetProperty("description").GetString().ShouldBe("Frontend specialist");
+        json.GetProperty("hostDeviceKey").GetString().ShouldBe("macbook-1");
+
+        AgentInstanceProfileMetadata.NormalizeDisplayName("   ").ShouldBeNull();
+        AgentInstanceProfileMetadata.NormalizeDisplayName("  Reviewer  ").ShouldBe("Reviewer");
+        Should.Throw<AgentInstanceException>(() =>
+            AgentInstanceProfileMetadata.NormalizeDisplayName(new string('x', AgentInstanceProfileMetadata.MaxDisplayNameLength + 1)))
+            .Kind.ShouldBe(FailureKind.Invalid);
+        Should.Throw<AgentInstanceException>(() =>
+            AgentInstanceProfileMetadata.NormalizeDescription("bad\0desc"))
+            .Kind.ShouldBe(FailureKind.Invalid);
+
+        var serialized = AgentInstanceProfileMetadata.SerializeSummary(new AgentInstanceCapabilitiesSummary
+        {
+            SkillNames = ["  alpha  ", "alpha", "beta"],
+            McpServerNames = ["mcp-a", "mcp-a"],
+        });
+        var parsed = AgentInstanceProfileMetadata.ParseSummary(serialized).ShouldNotBeNull();
+        parsed.SkillNames.ShouldBe(["alpha", "beta"]);
+        parsed.McpServerNames.ShouldBe(["mcp-a"]);
+        AgentInstanceProfileMetadata.SummaryEquals(serialized, """{"skillNames": ["alpha", "beta"], "mcpServerNames": ["mcp-a"]}""")
+            .ShouldBeTrue();
+        AgentInstanceProfileMetadata.ParseSummary("{}").ShouldBeNull();
+        AgentInstanceProfileMetadata.SerializeSummary(new AgentInstanceCapabilitiesSummary { SkillNames = [], McpServerNames = [] })
+            .ShouldBe("{}");
+        Should.Throw<AgentInstanceException>(() =>
+            AgentInstanceProfileMetadata.SerializeSummary(new AgentInstanceCapabilitiesSummary { SkillNames = ["  "] }))
+            .Kind.ShouldBe(FailureKind.Invalid);
+        Should.Throw<AgentInstanceException>(() =>
+            AgentInstanceProfileMetadata.SerializeSummary(new AgentInstanceCapabilitiesSummary
+            {
+                SkillNames = Enumerable.Range(0, AgentInstanceProfileMetadata.MaxCapabilityItems + 1).Select(i => $"s-{i}").ToArray(),
+            }))
+            .Kind.ShouldBe(FailureKind.Invalid);
+    }
+
+    [Theory]
+    [InlineData("Member", true, "[]", false, BoardDispatchEligibility.LabelMismatch)]
+    [InlineData("Member", false, "[]", true, null)]
+    [InlineData("Member", true, "[\"frontend\"]", true, null)]
+    [InlineData("Member", true, "[\"backend\"]", false, BoardDispatchEligibility.LabelMismatch)]
+    [InlineData("Instance", true, "[]", true, null)]
+    public void Board_dispatch_eligibility_enforces_require_label_match_only_for_untagged_member_dispatch(
+        string dispatchMode, bool requireLabelMatch, string cardLabelsJson, bool expectedEligible, string? expectedReason)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var ownerId = Guid.NewGuid();
+        var instance = new AgentInstance
+        {
+            Id = Guid.NewGuid(), TeamId = Guid.NewGuid(), OwnerUserId = ownerId,
+            AgentHostType = AgentHostTypes.Client, Harness = "metis-work", DriverKey = "metis-host",
+            BindingKey = "k1", LifecycleStatus = "Active", AutoAcceptEnabled = true,
+            RequireLabelMatch = requireLabelMatch,
+        };
+        var assignment = new BoardEligibilityAssignment(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 1, dispatchMode,
+            ownerId, dispatchMode == "Instance" ? instance.Id : null,
+            now.AddMinutes(5), null, null);
+        var card = new BoardEligibilityCard(null, cardLabelsJson, "Card", "Goal", true);
+        var state = new BoardEligibilityState(
+            instance, assignment, card,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "frontend" },
+            new HashSet<Guid>(), InstanceBusy: false, WriterMember: true);
+
+        var verdict = BoardDispatchEligibility.Evaluate(state, AgentClaimModes.Auto, now, forClaim: false);
+        verdict.Eligible.ShouldBe(expectedEligible);
+        verdict.Reason.ShouldBe(expectedReason);
     }
 }

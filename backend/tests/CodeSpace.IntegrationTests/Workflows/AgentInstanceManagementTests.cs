@@ -725,4 +725,76 @@ public sealed partial class AgentInstanceManagementTests(PostgresFixture fixture
         nulPrompt.Code.ShouldBe(FailureCodes.InvalidRequest);
         pushedToB.ShouldBeEmpty();
     }
+
+    [Fact]
+    public async Task Multiple_profiles_share_device_key_sync_metadata_and_freeze_custom_display_name()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var summary = new AgentInstanceCapabilitiesSummary
+        {
+            SkillNames = [" react ", "react", "ts-standards"],
+            McpServerNames = ["figma"],
+        };
+        var first = await t.Send(new RegisterAgentInstanceCommand
+        {
+            HostAppId = "metis", HostAppName = "MetisWork", BindingKey = "dev-1:fe", Os = "macos",
+            Harness = "metis-work", RepositoryIds = [t.Repository], AutoAcceptEnabled = true,
+            DisplayName = "  Frontend Agent  ", Description = "Handles UI tasks",
+            HostDeviceKey = "device-1", RequireLabelMatch = true, CapabilitiesSummary = summary,
+        });
+        var second = await t.Send(new RegisterAgentInstanceCommand
+        {
+            HostAppId = "metis", HostAppName = "MetisWork", BindingKey = "dev-1:be", Os = "macos",
+            Harness = "metis-work", RepositoryIds = [t.Repository],
+            HostDeviceKey = "device-1",
+        });
+
+        first.InstanceId.ShouldNotBe(second.InstanceId);
+
+        var loaded = await t.Send(new GetAgentInstanceQuery(first.InstanceId));
+        loaded.DisplayName.ShouldBe("Frontend Agent");
+        loaded.Description.ShouldBe("Handles UI tasks");
+        loaded.HostDeviceKey.ShouldBe("device-1");
+        loaded.RequireLabelMatch.ShouldBeTrue();
+        loaded.CapabilitiesSummary.ShouldNotBeNull();
+        loaded.CapabilitiesSummary.SkillNames.ShouldBe(["react", "ts-standards"]);
+        loaded.CapabilitiesSummary.McpServerNames.ShouldBe(["figma"]);
+
+        // Idempotent replay with same metadata (different whitespace/duplication) does not bump version.
+        var sameVersion = await t.Send(new ChangeAgentInstanceStateCommand(
+            first.InstanceId, loaded.Version, "settings",
+            DisplayName: "Frontend Agent",
+            Description: "Handles UI tasks",
+            HostDeviceKey: "device-1",
+            RequireLabelMatch: true,
+            CapabilitiesSummary: new AgentInstanceCapabilitiesSummary
+            {
+                SkillNames = ["react", "ts-standards"],
+                McpServerNames = ["figma"],
+            }));
+        sameVersion.Version.ShouldBe(loaded.Version);
+
+        // CreateExternalAsync freezes the custom DisplayName into the run snapshot.
+        using (var scope = fixture.BeginScopeAs(t.Member, t.Id))
+        {
+            var runs = scope.Resolve<IExternalAgentRunService>();
+            var run = await runs.CreateExternalAsync(
+                new AgentTask { Goal = "Review PR", Harness = "metis-work", AgentHostType = AgentHostTypes.Client },
+                t.Id, new AgentRunInstanceTarget(first.InstanceId, t.Member));
+            var snapshot = JsonDocument.Parse(run.AgentInstanceSnapshotJson!).RootElement;
+            snapshot.GetProperty("displayName").GetString().ShouldBe("Frontend Agent");
+        }
+
+        // Clearing optional text fields with empty strings restores default fallback name.
+        var cleared = await t.Send(new ChangeAgentInstanceStateCommand(
+            first.InstanceId, loaded.Version, "settings",
+            DisplayName: "  ", Description: "", HostDeviceKey: "  ", RequireLabelMatch: false,
+            CapabilitiesSummary: new AgentInstanceCapabilitiesSummary()));
+        cleared.Version.ShouldBe(loaded.Version + 1);
+        cleared.DisplayName.ShouldEndWith("·MetisWork");
+        cleared.Description.ShouldBeNull();
+        cleared.HostDeviceKey.ShouldBeNull();
+        cleared.RequireLabelMatch.ShouldBeFalse();
+        cleared.CapabilitiesSummary.ShouldBeNull();
+    }
 }

@@ -202,4 +202,53 @@ public sealed class AgentInstanceMigrationTests(PostgresFixture fixture)
         error.SqlState.ShouldBe(PostgresErrorCodes.CheckViolation);
         error.MessageText.ShouldContain("invalid_agent_runs=2");
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Profile_metadata_migration_0268_is_idempotent_and_enforces_checks(bool existing)
+    {
+        await using var db = new NpgsqlConnection(fixture.ConnectionString);
+        await db.OpenAsync();
+        await using var transaction = await db.BeginTransactionAsync();
+        await PrepareAsync(db);
+        await ApplyAsync(db, InstanceMigration);
+        const string bind = """
+            INSERT INTO agent_instance (id,team_id,owner_user_id,agent_host_type,os,harness,driver_key,
+                host_app_id,host_app_name,binding_key,created_by,last_modified_by)
+            SELECT gen_random_uuid(),t.id,u.id,'client','macos','metis-work','metis-host',
+                'metis','MetisWork','install-1',u.id,u.id FROM team t CROSS JOIN app_user u LIMIT 1
+            """;
+        if (existing) await ExecuteAsync(db, bind);
+        await ApplyAsync(db, "0268_agent_instance_profile_metadata.sql");
+        await ApplyAsync(db, "0268_agent_instance_profile_metadata.sql");
+        if (!existing) await ExecuteAsync(db, bind);
+
+        await ExecuteAsync(db, """
+            UPDATE agent_instance
+            SET display_name='Frontend Reviewer',
+                description='Reviews React & CSS changes',
+                host_device_key='device-mac-1',
+                require_label_match=true,
+                profile_summary_jsonb='{"skillNames":["react"],"mcpServerNames":["figma"]}'::jsonb
+            """);
+
+        await RejectAsync(db, "UPDATE agent_instance SET display_name='   '",
+            PostgresErrorCodes.CheckViolation, "ck_agent_instance_client_identity");
+        await RejectAsync(db, "UPDATE agent_instance SET description='  '",
+            PostgresErrorCodes.CheckViolation, "ck_agent_instance_description");
+        await RejectAsync(db, "UPDATE agent_instance SET host_device_key='  '",
+            PostgresErrorCodes.CheckViolation, "ck_agent_instance_host_device_key");
+
+        await using var check = new NpgsqlCommand("""
+            SELECT display_name='Frontend Reviewer'
+               AND description='Reviews React & CSS changes'
+               AND host_device_key='device-mac-1'
+               AND require_label_match=true
+               AND EXISTS (SELECT FROM pg_index WHERE indrelid='agent_instance'::regclass
+                   AND pg_get_indexdef(indexrelid) LIKE '%(team_id, host_device_key)%')
+            FROM agent_instance
+            """, db);
+        (await check.ExecuteScalarAsync()).ShouldBe(true);
+    }
 }

@@ -194,11 +194,24 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
 
   const instanceOptions: Option[] = useMemo(
     () =>
-      allActiveInstances.map((inst) => ({
-        value: inst.id,
-        label: inst.displayName,
-        desc: [formatInstanceStatus(inst), inst.harness, inst.deviceLabel].filter(Boolean).join(" · "),
-      })),
+      allActiveInstances.map((inst) => {
+        const capParts: string[] = [];
+        const skills = inst.capabilitiesSummary?.skillNames ?? [];
+        const mcps = inst.capabilitiesSummary?.mcpServerNames ?? [];
+        if (skills.length > 0) capParts.push(`${skills.length} ${skills.length === 1 ? "skill" : "skills"}`);
+        if (mcps.length > 0) capParts.push(`${mcps.length} MCP`);
+        return {
+          value: inst.id,
+          label: inst.displayName,
+          desc: [
+            formatInstanceStatus(inst),
+            inst.harness,
+            inst.deviceLabel,
+            capParts.join(", ") || null,
+            inst.description || null,
+          ].filter(Boolean).join(" · "),
+        };
+      }),
     [allActiveInstances],
   );
 

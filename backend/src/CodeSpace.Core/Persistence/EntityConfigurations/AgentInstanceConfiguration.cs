@@ -12,11 +12,14 @@ public sealed class AgentInstanceConfiguration : IEntityTypeConfiguration<AgentI
         builder.HasKey(i => i.Id);
         builder.HasAlternateKey(i => new { i.TeamId, i.Id }).HasName("ak_agent_instance_team_id");
         builder.Property(i => i.DisplayName).HasMaxLength(128);
+        builder.Property(i => i.Description).HasMaxLength(500);
+        builder.Property(i => i.HostDeviceKey).HasMaxLength(128);
         builder.Property(i => i.AgentHostType).HasMaxLength(64);
         builder.Property(i => i.Os).HasMaxLength(32);
         builder.Property(i => i.Harness).HasMaxLength(64);
         builder.Property(i => i.Model).HasMaxLength(128);
         builder.Property(i => i.HostAppName).HasMaxLength(128);
+        builder.Property(i => i.ProfileSummaryJson).HasColumnName("profile_summary_jsonb").HasColumnType("jsonb");
         builder.Property(i => i.DriverConfigJson).HasColumnName("driver_config_jsonb").HasColumnType("jsonb");
         builder.Property(i => i.Version).IsConcurrencyToken();
         builder.HasOne<Team>().WithMany().HasForeignKey(i => i.TeamId).OnDelete(DeleteBehavior.Restrict);

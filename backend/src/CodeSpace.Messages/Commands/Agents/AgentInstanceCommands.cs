@@ -15,6 +15,11 @@ public sealed record RegisterAgentInstanceCommand : ICommand<AgentInstanceBindin
     public required string Harness { get; init; }
     public string? DriverKey { get; init; }
     public string? Model { get; init; }
+    public string? DisplayName { get; init; }
+    public string? Description { get; init; }
+    public string? HostDeviceKey { get; init; }
+    public bool RequireLabelMatch { get; init; }
+    public AgentInstanceCapabilitiesSummary? CapabilitiesSummary { get; init; }
     public required IReadOnlyList<Guid> RepositoryIds { get; init; }
     public bool AutoAcceptEnabled { get; init; }
     public override string ToString() => nameof(RegisterAgentInstanceCommand);
@@ -39,7 +44,10 @@ public sealed record ReplaceAgentInstanceGrantsCommand(Guid Id, long Version, IR
 }
 
 public sealed record ChangeAgentInstanceStateCommand(Guid Id, long Version, string Action,
-    string? PauseReason = null, bool? AutoAcceptEnabled = null, string? Model = null) : ICommand<AgentInstanceDto>, IRequireTeamPermission
+    string? PauseReason = null, bool? AutoAcceptEnabled = null, string? Model = null,
+    string? DisplayName = null, string? Description = null, string? HostDeviceKey = null,
+    bool? RequireLabelMatch = null, AgentInstanceCapabilitiesSummary? CapabilitiesSummary = null)
+    : ICommand<AgentInstanceDto>, IRequireTeamPermission
 {
     public string RequiredPermission => TeamPermissions.AgentsWrite;
 }

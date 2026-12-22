@@ -908,4 +908,22 @@ describe("CloseCardDispatchModal", () => {
     expect(onClosed).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it("shows instance description and capabilities summary in the instance picker", async () => {
+    listInstancesMock.mockResolvedValueOnce({
+      items: [makeInstance({
+        id: "inst-fe",
+        displayName: "Frontend Specialist",
+        description: "React and CSS reviewer",
+        capabilitiesSummary: { skillNames: ["react", "ui-ux"], mcpServerNames: ["figma"] },
+      })],
+      nextCursor: null,
+    });
+
+    renderWithQuery(<DispatchCardModal card={makeCard()} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("radio", { name: "Instance" }));
+    await waitFor(() => expect(listInstancesMock).toHaveBeenCalledTimes(1));
+    fireEvent.click(await screen.findByRole("button", { name: "Target agent instance" }));
+    expect(await screen.findByRole("option", { name: /Frontend Specialist.*2 skills, 1 MCP · React and CSS reviewer/i })).toBeInTheDocument();
+  });
 });
