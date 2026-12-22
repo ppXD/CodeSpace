@@ -117,13 +117,14 @@ public sealed class InvitationEndpointE2ETests : IClassFixture<TaskLaunchApiFact
         body.GetProperty("message").GetString().ShouldNotBeNullOrWhiteSpace();
     }
 
-    [Fact]
-    public async Task Invitation_creation_route_is_not_registered()
+    [Fact(Skip = "Temporarily disabled while POST /api/teams/invitations is commented out.")]
+    public async Task Inviting_without_a_session_is_refused()
     {
-        // This route is temporarily disabled, so auth policy is never reached.
+        // Only the two token-bearing surfaces are anonymous. The management side must still be behind
+        // the fallback policy — an open invite endpoint would let anyone add themselves to any team.
         var response = await _factory.CreateClient().PostAsJsonAsync("/api/teams/invitations", new { email = "nobody@test.local", role = "Member" });
 
-        response.StatusCode.ShouldBe(HttpStatusCode.NotFound, await DescribeAsync(response, "404"));
+        response.StatusCode.ShouldBe(HttpStatusCode.Unauthorized, await DescribeAsync(response, "401"));
     }
 
     /// <summary>

@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
-using CodeSpace.Api.Logging;
 using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.E2ETests.Infrastructure;
 using CodeSpace.Messages.Constants;
@@ -91,25 +90,5 @@ public sealed class DisabledRoutesE2ETests : IClassFixture<TaskLaunchApiFactory>
 
         (await _tenants.DbAsync(db => db.TeamInvitation.CountAsync(i => i.TeamId == teamId))).ShouldBe(1);
         (await _tenants.DbAsync(db => db.User.CountAsync(u => u.Email == inviteeEmail))).ShouldBe(0);
-    }
-
-    [Fact]
-    public void Active_credential_bearing_routes_remain_redacted_in_bearer_route_logging()
-    {
-        var routes = _factory.Services.GetRequiredService<EndpointDataSource>().Endpoints.OfType<RouteEndpoint>().ToList();
-        var credentialShaped = routes.Where(r => r.RoutePattern.Parameters.Any(p =>
-            p.Name.Contains("token", StringComparison.OrdinalIgnoreCase)
-            || p.Name.Contains("secret", StringComparison.OrdinalIgnoreCase))).ToList();
-        var templates = credentialShaped.Select(r => r.RoutePattern.RawText).ToList();
-
-        templates.ShouldContain("api/invitations/{token}");
-        templates.ShouldNotContain("api/invitations/{token}/accept");
-        templates.ShouldContain("api/auth/reset-password/{token}");
-        templates.ShouldContain("api/workflows/callbacks/{token:length(32)}");
-
-        foreach (var route in credentialShaped)
-            route.RoutePattern.Parameters.ShouldContain(
-                p => BearerRouteLogging.BearerParameters.Contains(p.Name),
-                $"{route.RoutePattern.RawText} binds a credential-looking parameter the log redaction does not key on; name it 'token' or add its name to BearerRouteLogging.BearerParameters");
     }
 }

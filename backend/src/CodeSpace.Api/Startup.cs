@@ -68,7 +68,7 @@ public class Startup
         // widening all live in CorsPolicyExtension.
         services.AddCorsPolicy(Configuration, Environment);
 
-        // services.AddOpenApi();
+        services.AddOpenApi();
         services.AddHttpContextAccessor();
         // OAuth clients (GitHub / GitLab) and any future outbound HTTP consumer go through
         // IHttpClientFactory so we get proper socket lifecycle management + connection pool reuse.

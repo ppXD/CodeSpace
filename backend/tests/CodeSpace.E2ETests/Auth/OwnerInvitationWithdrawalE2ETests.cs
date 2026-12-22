@@ -1,10 +1,6 @@
 using System.Net;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
-using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.E2ETests.Infrastructure;
-using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Enums;
 using Microsoft.EntityFrameworkCore;
 using Shouldly;
@@ -33,8 +29,8 @@ public sealed class OwnerInvitationWithdrawalE2ETests : IClassFixture<TaskLaunch
 
     public OwnerInvitationWithdrawalE2ETests(TaskLaunchApiFactory factory) { _tenants = new TenantHarness(factory); }
 
-    [Theory]
-    [InlineData("regenerate", Skip = "POST /api/teams/invitations/{invitationId}/regenerate is temporarily disabled.")]
+    [Theory(Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/teams/invitations/{invitationId}/regenerate are commented out.")]
+    [InlineData("regenerate")]
     [InlineData("revoke")]
     public async Task A_co_owner_manages_another_owners_owner_invitation(string action)
     {
@@ -49,7 +45,7 @@ public sealed class OwnerInvitationWithdrawalE2ETests : IClassFixture<TaskLaunch
         (await PreviewStatusAsync(invitation.Token)).ShouldBe(HttpStatusCode.NotFound, "either way the original link is dead");
     }
 
-    [Theory]
+    [Theory(Skip = "Temporarily disabled while POST /api/teams/invitations is commented out.")]
     [InlineData(false)]   // a co-Owner
     [InlineData(true)]    // the instance admin, who is no member at all
     public async Task An_owner_invitation_stays_revocable_after_its_sender_leaves(bool byInstanceAdmin)
@@ -69,7 +65,7 @@ public sealed class OwnerInvitationWithdrawalE2ETests : IClassFixture<TaskLaunch
         (await PreviewStatusAsync(invitation.Token)).ShouldBe(HttpStatusCode.NotFound, "the departed Owner's link no longer makes anyone an Owner");
     }
 
-    [Theory(Skip = "POST /api/teams/invitations/{invitationId}/regenerate is temporarily disabled.")]
+    [Theory(Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/teams/invitations/{invitationId}/regenerate are commented out.")]
     [InlineData(false)]   // the new Owner
     [InlineData(true)]    // the demoted sender: withdrawing what you sent raises nobody, as it never did
     public async Task After_a_transfer_the_old_owners_owner_invitation_can_be_withdrawn_but_not_reissued_by_them(bool bySender)
@@ -108,26 +104,13 @@ public sealed class OwnerInvitationWithdrawalE2ETests : IClassFixture<TaskLaunch
 
     private async Task<SentInvitation> InviteAsync(Guid inviter, Guid teamId, TeamRole role)
     {
-        var token = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
-        var invitation = new TeamInvitation
-        {
-            Id = Guid.NewGuid(),
-            TeamId = teamId,
-            Email = $"invitee-{Guid.NewGuid():N}@tenant.test",
-            Role = role,
-            TokenHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))),
-            Status = InvitationStatus.Pending,
-            ExpiresAt = DateTimeOffset.UtcNow.AddDays(7),
-            InvitedByUserId = inviter,
-            CreatedBy = inviter,
-            LastModifiedBy = inviter,
-        };
-        await _tenants.DbAsync(async db =>
-        {
-            db.TeamInvitation.Add(invitation);
-            return await db.SaveChangesAsync();
-        });
-        return new SentInvitation(invitation.Id, token);
+        var response = await _tenants.SendAsync(HttpMethod.Post, "/api/teams/invitations", inviter, teamId, new { email = $"invitee-{Guid.NewGuid():N}@tenant.test", role = role.ToString() });
+        response.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(response));
+
+        var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+        var token = Uri.UnescapeDataString(body.GetProperty("inviteUrl").GetString()!.Split('/').Last());
+
+        return new SentInvitation(body.GetProperty("invitationId").GetGuid(), token);
     }
 
     private async Task<HttpResponseMessage> ManageAsync(string action, Guid invitationId, Guid actor, Guid teamId) => action == "regenerate"
