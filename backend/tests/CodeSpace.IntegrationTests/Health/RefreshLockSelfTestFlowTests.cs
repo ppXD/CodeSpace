@@ -94,7 +94,7 @@ public sealed class RefreshLockSelfTestFlowTests
             verdict.Detail.ShouldContain("did not hold");
         }
 
-        await AdvisoryLocksSettleAsync(before).ConfigureAwait(false);
+        await AdvisoryLocksSettleAsync(before);
     }
 
     [Fact]
