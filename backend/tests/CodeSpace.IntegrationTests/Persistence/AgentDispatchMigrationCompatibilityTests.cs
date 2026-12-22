@@ -23,6 +23,11 @@ public sealed class AgentDispatchMigrationCompatibilityTests
     private const int FixedUnionScriptCount = 266;
     private const string IntegrationEnsureScript = "0267_ensure_board_dispatch_integration.sql";
 
+    private static readonly string[] PostIntegrationScripts =
+    [
+        "0268_agent_instance_profile_metadata.sql",
+    ];
+
     private static readonly string[] Wp5PostBaselineScripts =
     [
         "0265_agent_dispatch_board_receipt.sql",
@@ -238,9 +243,9 @@ public sealed class AgentDispatchMigrationCompatibilityTests
     /// <summary>
     /// 在本地 PostgreSQL 独立临时库验证全部 5 条正式集成升级路径：
     /// 1) 全新安装；
-    /// 2) 仅看板已有数据升级（0001–0252 + Board 0253–0259 → 全量至 0267）；
-    /// 3) 仅执行端已有数据升级（0001–0252 + WP5 0253–0266，模拟 0266 提前返回并已记账 → 全量含 Board + 0267）；
-    /// 4) 双向旧版本升级（旧版 Board 0253–0259 + 旧版 WP5 0253–0266 含存量数据 → 补装 0267）；
+    /// 2) 仅看板已有数据升级（0001–0252 + Board 0253–0259 → 全量至 0268）；
+    /// 3) 仅执行端已有数据升级（0001–0252 + WP5 0253–0266，模拟 0266 提前返回并已记账 → 全量含 Board + 0267–0268）；
+    /// 4) 双向旧版本升级（旧版 Board 0253–0259 + 旧版 WP5 0253–0266 含存量数据 → 补装 0267–0268）；
     /// 5) 最终版本重复执行 DbUpRunner（零新增、零报错、数据无损）+ 跨路径 Schema 元数据 100% 一致性校验。
     /// </summary>
     [Fact]
@@ -249,6 +254,8 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         var allProductionScripts = LoadAllProductionScripts();
         var expectedFinalScripts = DbUpRunner.DiscoverScriptNames();
         expectedFinalScripts.ShouldContain(IntegrationEnsureScript);
+        foreach (var script in PostIntegrationScripts)
+            expectedFinalScripts.ShouldContain(script);
 
         var snapshots = new Dictionary<string, SchemaSnapshot>(StringComparer.Ordinal);
 
@@ -272,7 +279,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             _output.WriteLine($"path=fresh-install; final={journal1.Count}; rerun_added=0; db={freshDb.Name}");
         }
 
-        // 路径 2：仅看板已有数据升级（0001–0252 + Board 0253–0259 → DbUpRunner 升至 0267）+ 路径 5
+        // 路径 2：仅看板已有数据升级（0001–0252 + Board 0253–0259 → DbUpRunner 升至 0268）+ 路径 5
         await using (var boardOnlyDb = await IsolatedDatabase.CreateAsync(_fixture))
         {
             var initialScripts = allProductionScripts
@@ -302,7 +309,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             _output.WriteLine($"path=board-only-upgrade; initial={initialScripts.Length}; final={journalAfterUpgrade.Count}; rerun_added=0; db={boardOnlyDb.Name}");
         }
 
-        // 路径 3：仅执行端已有数据升级（0001–0252 + WP5 0253–0266，模拟 0266 已记账但当时 board_card 尚不存在 → DbUpRunner 补装 Board + 0267）+ 路径 5
+        // 路径 3：仅执行端已有数据升级（0001–0252 + WP5 0253–0266，模拟 0266 已记账但当时 board_card 尚不存在 → DbUpRunner 补装 Board + 0267–0268）+ 路径 5
         await using (var dispatchOnlyDb = await IsolatedDatabase.CreateAsync(_fixture))
         {
             var initialScripts = allProductionScripts
@@ -333,7 +340,8 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             var journalAfterUpgrade = await ReadJournalAsync(dispatchOnlyDb.ConnectionString);
             journalAfterUpgrade.Count.ShouldBe(expectedFinalScripts.Count);
             journalAfterUpgrade.ShouldBe(expectedFinalScripts, ignoreOrder: true);
-            journalAfterUpgrade.Last().ShouldBe(IntegrationEnsureScript);
+            journalAfterUpgrade.ShouldContain(IntegrationEnsureScript);
+            journalAfterUpgrade.Last().ShouldBe(PostIntegrationScripts[^1]);
 
             await VerifyDispatchStateAsync(dispatchOnlyDb.ConnectionString, identity, dispatchMarker);
             await AssertKeyIndexesAsync(dispatchOnlyDb.ConnectionString);
@@ -349,7 +357,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             _output.WriteLine($"path=dispatch-only-upgrade; initial={initialScripts.Length}; final={journalAfterUpgrade.Count}; rerun_added=0; db={dispatchOnlyDb.Name}");
         }
 
-        // 路径 4：双向旧版本升级（旧版 Board 0253–0259 + 旧版 WP5 0253–0266 交叉并存且有存量数据 → 补装 0267）+ 路径 5
+        // 路径 4：双向旧版本升级（旧版 Board 0253–0259 + 旧版 WP5 0253–0266 交叉并存且有存量数据 → 补装 0267–0268）+ 路径 5
         await using (var dualLegacyDb = await IsolatedDatabase.CreateAsync(_fixture))
         {
             var initialScripts = allProductionScripts
@@ -357,6 +365,8 @@ public sealed class AgentDispatchMigrationCompatibilityTests
                 .OrderBy(s => s.Name, StringComparer.Ordinal)
                 .ToArray();
             initialScripts.Select(s => s.Name).ShouldNotContain(IntegrationEnsureScript);
+            foreach (var script in PostIntegrationScripts)
+                initialScripts.Select(s => s.Name).ShouldNotContain(script);
             await ApplyInitialSubsetAsync(dualLegacyDb.ConnectionString, initialScripts);
 
             var identity = await SeedIdentityAsync(dualLegacyDb.ConnectionString);
@@ -376,7 +386,8 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             new DbUpRunner(dualLegacyDb.ConnectionString).Run();
             var journalAfterUpgrade = await ReadJournalAsync(dualLegacyDb.ConnectionString);
             journalAfterUpgrade.Count.ShouldBe(expectedFinalScripts.Count);
-            journalAfterUpgrade.Last().ShouldBe(IntegrationEnsureScript);
+            journalAfterUpgrade.ShouldContain(IntegrationEnsureScript);
+            journalAfterUpgrade.Last().ShouldBe(PostIntegrationScripts[^1]);
             journalAfterUpgrade.Take(initialScripts.Length)
                 .ShouldBe(initialScripts.Select(s => s.Name).ToArray(), ignoreOrder: false);
 
@@ -573,6 +584,11 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             else if (name == IntegrationEnsureScript)
             {
                 origin = ScriptOrigin.Integration;
+                contents = File.ReadAllBytes(fullPath);
+            }
+            else if (PostIntegrationScripts.Contains(name, StringComparer.Ordinal))
+            {
+                origin = ScriptOrigin.PostIntegration;
                 contents = File.ReadAllBytes(fullPath);
             }
             else
@@ -2153,6 +2169,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         Board,
         Dispatch,
         Integration,
+        PostIntegration,
     }
 
     private sealed record ScriptFile(string Name, byte[] Contents, ScriptOrigin Origin);
