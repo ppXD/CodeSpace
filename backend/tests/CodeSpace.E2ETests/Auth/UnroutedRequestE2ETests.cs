@@ -52,6 +52,14 @@ public sealed class UnroutedRequestE2ETests : IClassFixture<TaskLaunchApiFactory
         response.StatusCode.ShouldBe(HttpStatusCode.NotFound);
     }
 
+    [Fact]
+    public async Task The_openapi_document_is_not_registered()
+    {
+        var response = await _factory.CreateClient().GetAsync("/openapi/v1.json");
+
+        response.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+    }
+
     /// <summary>
     /// The guard. A real endpoint with no explicit attribute still meets the fallback policy — this
     /// is what stops the change above from turning into anonymous access.

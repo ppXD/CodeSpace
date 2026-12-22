@@ -2,20 +2,22 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Core.Services.Credentials;
 using CodeSpace.E2ETests.Infrastructure;
 using CodeSpace.IntegrationTests.Workflows.Infrastructure;
 using CodeSpace.Messages.Dtos.ModelCredentials;
 using CodeSpace.Messages.Enums;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
 namespace CodeSpace.E2ETests.Agents;
 
 /// <summary>
-/// A team's model key is write-only to every member — nobody reads it back, and nobody can make the platform carry it
-/// somewhere it was not entered for. Driven as a client drives it: the real HTTP surface (routing, JWT, X-Team-Id,
-/// model binding, the controller, the GlobalExceptionFilter, MediatR) over real Postgres, with loopback gateways that
-/// record every connection they accept and echo the credentials they are presented.
+/// The model-key creation and update routes are unavailable. The remaining read and refresh routes keep masking stored
+/// credentials and use the seeded key only at its configured gateway.
 ///
 /// <para>Fidelity: HIGH. The production <c>ModelCredentialService</c>, the production reflector over its production
 /// named client, the production engine and <c>OpenAiClient</c> — only the gateways are stubs, and they are real sockets.</para>
@@ -34,7 +36,7 @@ public sealed class ModelKeyExposureE2ETests : IClassFixture<TaskLaunchApiFactor
     }
 
     [Fact]
-    public async Task An_admin_cannot_repoint_a_credential_to_take_its_key_somewhere_else()
+    public async Task Credential_creation_and_update_routes_are_not_registered()
     {
         var key = Canary("OWNER-KEY");
         await using var legit = LoopbackResponder.Start(_ => ModelList());
@@ -42,9 +44,12 @@ public sealed class ModelKeyExposureE2ETests : IClassFixture<TaskLaunchApiFactor
         var world = await SeedAsync();
         var id = await AddCredentialAsync(world.Owner, world.Team, key, $"http://127.0.0.1:{legit.Port}/v1");
 
-        var repoint = await _tenants.SendAsync(HttpMethod.Put, $"/api/model-credentials/{id}", world.Admin, world.Team, new { displayName = "gateway", baseUrl = $"http://127.0.0.1:{attacker.Port}/v1" });
-        repoint.StatusCode.ShouldBe(HttpStatusCode.BadRequest, await TenantHarness.DescribeAsync(repoint));
-        (await repoint.Content.ReadAsStringAsync()).ShouldContain("model_endpoint_key_required");
+        using var create = await _tenants.SendAsync(HttpMethod.Post, "/api/model-credentials", world.Admin, world.Team,
+            new { provider = "Custom", displayName = "gateway", apiKey = key, baseUrl = $"http://127.0.0.1:{attacker.Port}/v1" });
+        using var repoint = await _tenants.SendAsync(HttpMethod.Put, $"/api/model-credentials/{id}", world.Admin, world.Team,
+            new { displayName = "gateway", baseUrl = $"http://127.0.0.1:{attacker.Port}/v1" });
+        create.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        repoint.StatusCode.ShouldBe(HttpStatusCode.NotFound);
 
         var refresh = await _tenants.SendAsync(HttpMethod.Post, $"/api/model-credentials/{id}/models/refresh", world.Admin, world.Team);
         refresh.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(refresh));
@@ -52,12 +57,13 @@ public sealed class ModelKeyExposureE2ETests : IClassFixture<TaskLaunchApiFactor
         attacker.Accepted.ShouldBe(0, "the refused repoint stored nothing, so the refresh after it went to the endpoint the key was entered for — check the credential's base_url row if this fails");
         legit.Requests.ShouldContain(head => head.Contains($"Bearer {key}"), "fixture check: the refresh really presented the key, to its own endpoint");
 
-        var moved = await _tenants.SendAsync(HttpMethod.Put, $"/api/model-credentials/{id}", world.Admin, world.Team, new { displayName = "gateway", apiKey = "sk-admins-own-key-0123456789", baseUrl = $"http://127.0.0.1:{attacker.Port}/v1" });
-        moved.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(moved));
+        using var changed = await _tenants.SendAsync(HttpMethod.Put, $"/api/model-credentials/{id}", world.Admin, world.Team,
+            new { displayName = "gateway", apiKey = "sk-admins-own-key-0123456789", baseUrl = $"http://127.0.0.1:{attacker.Port}/v1" });
+        changed.StatusCode.ShouldBe(HttpStatusCode.NotFound);
         (await _tenants.SendAsync(HttpMethod.Post, $"/api/model-credentials/{id}/models/refresh", world.Admin, world.Team)).StatusCode.ShouldBe(HttpStatusCode.OK);
 
-        attacker.Requests.ShouldNotBeEmpty("fixture check: a repoint WITH a key is the supported way to move a credential");
-        attacker.Requests.ShouldAllBe(head => !head.Contains(key), "the new endpoint only ever sees the key entered with the move");
+        attacker.Accepted.ShouldBe(0);
+        (await _tenants.DbAsync(db => db.ModelCredential.AsNoTracking().SingleAsync(c => c.Id == id))).BaseUrl.ShouldBe($"http://127.0.0.1:{legit.Port}/v1");
     }
 
     [Theory]
@@ -82,16 +88,17 @@ public sealed class ModelKeyExposureE2ETests : IClassFixture<TaskLaunchApiFactor
     }
 
     [Fact]
-    public async Task An_edit_form_that_sends_back_what_it_was_shown_keeps_the_stored_url()
+    public async Task A_credential_update_route_is_not_registered_and_keeps_the_stored_url()
     {
         var stored = $"https://svc:{Canary("URL-PASSWORD")}@gw.example/v1";
         var world = await SeedAsync();
         var id = await AddCredentialAsync(world.Owner, world.Team, Canary("KEY"), stored);
         var shown = (await (await _tenants.SendAsync(HttpMethod.Get, "/api/model-credentials", world.Admin, world.Team)).Content.ReadFromJsonAsync<ModelCredentialSummary[]>(Json))!.Single();
 
-        var save = await _tenants.SendAsync(HttpMethod.Put, $"/api/model-credentials/{id}", world.Admin, world.Team, new { displayName = "renamed", apiKey = (string?)null, baseUrl = shown.BaseUrl });
+        using var save = await _tenants.SendAsync(HttpMethod.Put, $"/api/model-credentials/{id}", world.Admin, world.Team,
+            new { displayName = "renamed", apiKey = (string?)null, baseUrl = shown.BaseUrl });
 
-        save.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(save));
+        save.StatusCode.ShouldBe(HttpStatusCode.NotFound);
         (await _tenants.DbAsync(db => db.ModelCredential.AsNoTracking().SingleAsync(c => c.Id == id))).BaseUrl.ShouldBe(stored, "the masked round-trip keeps the credentials the platform needs to reach the gateway");
     }
 
@@ -148,10 +155,24 @@ public sealed class ModelKeyExposureE2ETests : IClassFixture<TaskLaunchApiFactor
 
     private async Task<Guid> AddCredentialAsync(Guid owner, Guid team, string key, string baseUrl)
     {
-        var added = await _tenants.SendAsync(HttpMethod.Post, "/api/model-credentials", owner, team, new { provider = "Custom", displayName = "gateway", apiKey = key, baseUrl });
-        added.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(added));
-
-        return (await added.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("id").GetGuid();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
+        var encryptor = scope.ServiceProvider.GetRequiredService<IPayloadEncryptor>();
+        var id = Guid.NewGuid();
+        db.ModelCredential.Add(new ModelCredential
+        {
+            Id = id,
+            TeamId = team,
+            Provider = "Custom",
+            DisplayName = "gateway",
+            EncryptedApiKey = encryptor.Encrypt(key),
+            BaseUrl = baseUrl,
+            Status = CredentialStatus.Active,
+            CreatedBy = owner,
+            LastModifiedBy = owner,
+        });
+        await db.SaveChangesAsync();
+        return id;
     }
 
     private async Task<World> SeedAsync()

@@ -13,11 +13,9 @@ namespace CodeSpace.E2ETests.Auth;
 /// accounts at one address in different letter case before migration 0245 — which then creates no index and warns
 /// instead of refusing to start.
 ///
-/// <para>The regression this pins: sign-in and invitations assumed an address names one row, so on such a deployment
-/// both accounts got 400 "Sequence contains more than one element" for their own correct password — the raw exception
-/// text on the wire — and so did every invitation to the address. Each account must keep signing in with its own
-/// spelling, a spelling that matches neither exactly must sign in nobody, and the address must stay invitable without
-/// a third account ever being created at it.</para>
+/// <para>The regression this pins is sign-in matching an address to the wrong row when two accounts differ only by
+/// letter case. Each account must keep signing in with its own spelling, while an ambiguous spelling names nobody.
+/// The invitation endpoints are also checked as unavailable.</para>
 ///
 /// <para>This class's factory owns its database, so it drops <c>ux_app_user_email_lower</c> there to stand in for that
 /// deployment.</para>
@@ -55,36 +53,33 @@ public sealed class CaseDuplicateAddressE2ETests : IClassFixture<TaskLaunchApiFa
     }
 
     [Fact]
-    public async Task The_address_stays_invitable_and_a_signed_in_holder_accepts_while_an_anonymous_accept_creates_nothing()
+    public async Task Disabled_invitation_routes_do_not_create_an_account()
     {
-        // Invitations store the address lower-cased; neither account is spelled that way, so the address is ambiguous.
+        // These rows differ only by case, and the disabled acceptance route must not create another account.
         var pair = await SeedPairAsync("Dup.{0}@Corp.test", "DUP.{0}@corp.TEST");
         var owner = await _tenants.AccountAsync();
         var workspace = await _tenants.TeamAsync((owner, TeamRole.Owner));
 
-        var invite = await InviteAsync(owner, workspace, pair.LowerEmail);
-        invite.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(invite));
-        var token = await TokenOfAsync(invite);
+        using var invite = await InviteAsync(owner, workspace, pair.LowerEmail);
+        using var accept = await _tenants.Client().PostAsJsonAsync($"/api/invitations/{Guid.NewGuid():N}/accept",
+            new { name = $"Third {Guid.NewGuid():N}", password = "correct-horse-battery" });
 
-        var anonymous = await _tenants.Client().PostAsJsonAsync($"/api/invitations/{token}/accept", new { name = $"Third {Guid.NewGuid():N}", password = "correct-horse-battery" });
-        anonymous.StatusCode.ShouldBe(HttpStatusCode.Unauthorized, await TenantHarness.DescribeAsync(anonymous));
+        invite.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        accept.StatusCode.ShouldBe(HttpStatusCode.NotFound);
         (await _tenants.DbAsync(db => db.User.CountAsync(u => u.DeletedDate == null && u.Email.ToLower() == pair.LowerEmail.ToLower()))).ShouldBe(2, "no third account at an address two accounts already hold");
-
-        var accepted = await _tenants.SendAsync(HttpMethod.Post, $"/api/invitations/{token}/accept", pair.Upper, teamId: null, new { });
-        accepted.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(accepted));
-        (await _tenants.DbAsync(db => db.TeamMembership.AnyAsync(m => m.TeamId == workspace && m.UserId == pair.Upper))).ShouldBeTrue();
     }
 
     [Fact]
-    public async Task Inviting_the_exact_spelling_of_one_account_of_the_pair_does_not_throw()
+    public async Task A_user_creation_route_is_not_registered()
     {
-        var pair = await SeedPairAsync("Dup.{0}@Corp.test", "dup.{0}@corp.test");
-        var owner = await _tenants.AccountAsync();
-        var workspace = await _tenants.TeamAsync((owner, TeamRole.Owner));
+        using var response = await _tenants.Client().PostAsJsonAsync("/api/users", new
+        {
+            email = $"new-{Guid.NewGuid():N}@tenant.test",
+            name = "New account",
+            password = "correct-horse-battery",
+        });
 
-        var invite = await InviteAsync(owner, workspace, pair.LowerEmail);
-
-        invite.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(invite));
+        response.StatusCode.ShouldBe(HttpStatusCode.NotFound);
     }
 
     // ─── Plumbing ────────────────────────────────────────────────────────────────
@@ -112,6 +107,4 @@ public sealed class CaseDuplicateAddressE2ETests : IClassFixture<TaskLaunchApiFa
     private static async Task<Guid> SignedInIdAsync(HttpResponseMessage response) =>
         JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("user").GetProperty("id").GetGuid();
 
-    private static async Task<string> TokenOfAsync(HttpResponseMessage invite) =>
-        Uri.UnescapeDataString(JsonDocument.Parse(await invite.Content.ReadAsStringAsync()).RootElement.GetProperty("inviteUrl").GetString()!.Split('/').Last());
 }

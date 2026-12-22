@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Reflection;
 using CodeSpace.Api.Controllers;
 using CodeSpace.Api.Extensions;
 using CodeSpace.Api.Http;
@@ -8,10 +7,6 @@ using CodeSpace.Messages.Queries.Workflows;
 using CodeSpace.Messages.Dtos.Workflows;
 using MediatR;
 using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Http.Metadata;
-using Microsoft.AspNetCore.RateLimiting;
 using Autofac;
 using CodeSpace.IntegrationTests.Infrastructure;
 using CodeSpace.Core.Persistence.Db;
@@ -48,26 +43,9 @@ public sealed class ExternalTriggerIngressContractTests(PostgresFixture fixture)
     }
 
     [Fact]
-    public void The_ext_route_is_anonymous_bounded_and_rate_limited_like_webhook_ingress()
+    public void The_ext_route_is_not_registered()
     {
-        var controller = typeof(ExternalTriggersController);
-        controller.GetCustomAttribute<AllowAnonymousAttribute>().ShouldNotBeNull();
-        controller.GetCustomAttribute<RouteAttribute>().ShouldNotBeNull().Template.ShouldBe("api/ext");
-        var method = controller.GetMethod("Run").ShouldNotBeNull();
-        method.GetCustomAttribute<HttpPostAttribute>().ShouldNotBeNull().Template.ShouldBe("{triggerId:guid}/run");
-        ((IRequestSizeLimitMetadata)method.GetCustomAttribute<RequestSizeLimitAttribute>().ShouldNotBeNull()).MaxRequestBodySize.ShouldBe(1_048_577);
-        controller.GetCustomAttribute<EnableRateLimitingAttribute>().ShouldNotBeNull().PolicyName.ShouldBe(WebhookIngressRateLimitExtension.PolicyName);
-        method.GetParameters().ShouldNotContain(p => p.Name == "key" && p.GetCustomAttribute<FromQueryAttribute>() != null);
-    }
-
-    [Fact]
-    public async Task Failed_authentication_does_not_read_the_request_stream()
-    {
-        using var scope = fixture.BeginScope();
-        var context = new DefaultHttpContext();
-        context.Request.Body = new UnreadableStream();
-        var controller = new ExternalTriggersController(scope.Resolve<IMediator>()) { ControllerContext = new ControllerContext { HttpContext = context } };
-        (await controller.Run(Guid.NewGuid(), CancellationToken.None)).ShouldBeOfType<UnauthorizedObjectResult>();
+        typeof(ExternalTriggersController).GetMethod("Run").ShouldBeNull();
     }
 
     [Theory]
@@ -115,12 +93,6 @@ public sealed class ExternalTriggerIngressContractTests(PostgresFixture fixture)
         WebhookIngressRateLimitExtension.PartitionKey(a).ShouldBe(WebhookIngressRateLimitExtension.PartitionKey(b));
         a.Request.RouteValues["triggerId"] = Guid.NewGuid();
         WebhookIngressRateLimitExtension.PartitionKey(a).ShouldNotBe(WebhookIngressRateLimitExtension.PartitionKey(b));
-    }
-
-    private sealed class UnreadableStream : MemoryStream
-    {
-        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => throw new InvalidOperationException("Unauthenticated body was read.");
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => throw new InvalidOperationException("Unauthenticated body was read.");
     }
 
     private sealed class AuthenticationReads : DbCommandInterceptor

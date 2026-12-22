@@ -23,14 +23,8 @@ using Shouldly;
 namespace CodeSpace.E2ETests.Auth;
 
 /// <summary>
-/// Invitation, password-reset and workflow-callback tokens are bearer credentials that travel in URL PATHS. Every request
-/// used to write its raw path to the console and Seq — in Serilog's completion line and as <c>RequestPath</c> on every
-/// event logged while it ran — so anyone who could read the logs could join a team, take over an account or resume a run.
-/// This drives each of those routes through the real pipeline, on success and on failure, with the process logger built
-/// the way <c>Program.BuildLogger</c> builds it (the shipped <c>Serilog</c> settings and <c>Enrich.FromLogContext</c>), and
-/// reads back every event the sink received. It also sends each token where no bearer route answers — a GET or HEAD on
-/// the callback URL, a wrong method, the SPA's links on the API origin — and as the first request of a fresh
-/// non-Development pod, whose https-port warning is logged before routing.
+/// Invitation, password-reset and workflow-callback tokens travel in URL paths. This drives live and unmatched paths
+/// through the real pipeline and verifies that their token segments stay out of logs, including before routing.
 ///
 /// <para>Tier: High fidelity. The real app host and its middleware order, real Postgres, the real engine drained for the
 /// callback run, the real invitation, reset and callback services. The sink is the only addition: it replaces console
@@ -42,7 +36,7 @@ namespace CodeSpace.E2ETests.Auth;
 public sealed class BearerUrlTokenLogE2ETests
 {
     [Fact]
-    public async Task Invitation_reset_and_callback_tokens_in_url_paths_reach_no_log_event_on_success_or_failure()
+    public async Task Bearer_tokens_on_live_and_unmatched_routes_are_redacted_from_logs()
     {
         var sink = new CapturedEvents();
         var previous = Log.Logger;
@@ -55,10 +49,9 @@ public sealed class BearerUrlTokenLogE2ETests
             var world = await SeedWorldAsync(factory);
             var anonymous = factory.CreateClient();
 
-            var invitation = TokenAfterLastSlash(await ReadStringAsync(await SendAsync(factory, HttpMethod.Post, "/api/teams/invitations", world, new { email = $"invitee-{world.Suffix}@test.local", role = "Member" }), "inviteUrl"));
-            (await anonymous.GetAsync($"/api/invitations/{invitation}")).StatusCode.ShouldBe(HttpStatusCode.OK, "preview");
-            (await anonymous.PostAsJsonAsync($"/api/invitations/{invitation}/accept", new { name = "Too Short", password = "x" })).StatusCode.ShouldBe(HttpStatusCode.BadRequest, "a refused accept leaves the token valid — the case where a logged token is still usable");
-            (await anonymous.PostAsJsonAsync($"/api/invitations/{invitation}/accept", new { name = $"Joined {world.Suffix}", password = "correct-horse-battery" })).StatusCode.ShouldBe(HttpStatusCode.OK, "accept");
+            var invitation = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
+            (await anonymous.GetAsync($"/api/invitations/{invitation}")).StatusCode.ShouldBe(HttpStatusCode.NotFound, "the route is live, while this token is not");
+            (await anonymous.PostAsJsonAsync($"/api/invitations/{invitation}/accept", new { name = "New account", password = "correct-horse-battery" })).StatusCode.ShouldBe(HttpStatusCode.NotFound, "accept is disabled");
 
             var reset = TokenAfterLastSlash((await IssueResetLinkAsync(factory, world.MemberId)).ResetUrl);
             (await anonymous.PostAsJsonAsync($"/api/auth/reset-password/{reset}", new { newPassword = "short" })).StatusCode.ShouldBe(HttpStatusCode.BadRequest, "a refused reset leaves the token valid");
@@ -75,7 +68,6 @@ public sealed class BearerUrlTokenLogE2ETests
             sink.CompletionPaths().ShouldContain("/api/invitations/{token}/accept");
             sink.CompletionPaths().ShouldContain("/api/auth/reset-password/{token}");
             sink.CompletionPaths().ShouldContain("/api/workflows/callbacks/{token:length(32)}");
-            sink.Events.ShouldContain(e => e.Properties.ContainsKey("RequestName") && e.Properties["RequestPath"].ToString() == "\"/api/invitations/{token}/accept\"", "a mediator line inside the accept carries the template as its hosting-scope RequestPath");
 
             foreach (var (name, token) in new[] { ("invitation", invitation), ("reset", reset), ("callback", callback), ("guessed callback", guessed) })
                 sink.Rendered.ShouldNotContain(token, customMessage: $"the {name} token from a URL path reached a log event:\n{sink.LinesContaining(token)}");
@@ -104,19 +96,19 @@ public sealed class BearerUrlTokenLogE2ETests
             var world = await SeedWorldAsync(factory);
             var anonymous = factory.CreateClient();
 
-            var invitation = TokenAfterLastSlash(await ReadStringAsync(await SendAsync(factory, HttpMethod.Post, "/api/teams/invitations", world, new { email = $"invitee-{world.Suffix}@test.local", role = "Member" }), "inviteUrl"));
+            var invitation = Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N");
             var reset = TokenAfterLastSlash((await IssueResetLinkAsync(factory, world.MemberId)).ResetUrl);
             var callbackPath = await ParkCallbackAndRevealAsync(factory, world);
             var callback = TokenAfterLastSlash(callbackPath);
 
             await anonymous.GetAsync(callbackPath);
             await anonymous.SendAsync(new HttpRequestMessage(HttpMethod.Head, callbackPath));
-            await anonymous.GetAsync($"/api/invitations/{invitation}/accept");
+            (await anonymous.GetAsync($"/api/invitations/{invitation}/accept")).StatusCode.ShouldBe(HttpStatusCode.NotFound);
             await anonymous.GetAsync($"/api/auth/reset-password/{reset}");
             await anonymous.GetAsync($"/invite/{invitation}");
             await anonymous.GetAsync($"/reset-password/{reset}");
 
-            (await anonymous.GetAsync($"/api/invitations/{invitation}")).StatusCode.ShouldBe(HttpStatusCode.OK, "the invitation token stayed valid");
+            (await anonymous.GetAsync($"/api/invitations/{invitation}")).StatusCode.ShouldBe(HttpStatusCode.NotFound, "the preview route still answers for an unusable token");
             (await anonymous.PostAsync(callbackPath, Json("""{"status":"done"}"""))).StatusCode.ShouldBe(HttpStatusCode.OK, "the callback token stayed valid");
 
             var paths = sink.CompletionPaths();
@@ -185,7 +177,7 @@ public sealed class BearerUrlTokenLogE2ETests
             var templates = credentialShaped.Select(r => r.RoutePattern.RawText).ToList();
 
             templates.ShouldContain("api/invitations/{token}");
-            templates.ShouldContain("api/invitations/{token}/accept");
+            templates.ShouldNotContain("api/invitations/{token}/accept");
             templates.ShouldContain("api/auth/reset-password/{token}");
             templates.ShouldContain("api/workflows/callbacks/{token:length(32)}");
 
@@ -200,7 +192,7 @@ public sealed class BearerUrlTokenLogE2ETests
 
     // ─── World ──────────────────────────────────────────────────────────────────
 
-    private sealed record World(Guid TeamId, Guid OwnerId, Guid MemberId, string Suffix);
+    private sealed record World(Guid TeamId, Guid OwnerId, Guid MemberId);
 
     /// <summary>The process logger as <c>Program.BuildLogger</c> makes it: shipped levels, <c>Enrich.FromLogContext</c>, and a sink in place of console + Seq.</summary>
     private static Serilog.ILogger ProductionShapedLogger(ILogEventSink sink)
@@ -226,7 +218,7 @@ public sealed class BearerUrlTokenLogE2ETests
             return userId;
         }
 
-        var world = new World(teamId, Member(TeamRole.Owner), Member(TeamRole.Member), suffix);
+        var world = new World(teamId, Member(TeamRole.Owner), Member(TeamRole.Member));
         await db.SaveChangesAsync();
 
         return world;
