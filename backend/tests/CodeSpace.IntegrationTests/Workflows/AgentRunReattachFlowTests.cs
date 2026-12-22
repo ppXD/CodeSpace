@@ -1996,7 +1996,11 @@ public sealed class AgentRunReattachFlowTests : IDisposable
         await File.WriteAllBytesAsync(payloadPath, spoolBytes);
 
         var teamId = await SeedTeamAsync();
-        var harness = new ScriptedCodexHarness($"cat '{payloadPath}'; exit 0");
+        var releasePath = Path.Combine(payloadDir, "release-exact-8mib-eof");
+        var hasUnterminatedEof = trailingNewline.Length == 0;
+        var harness = new ScriptedCodexHarness(hasUnterminatedEof
+            ? $"cat '{payloadPath}'; while [ ! -f '{releasePath}' ]; do sleep 0.01; done; exit 0"
+            : $"cat '{payloadPath}'; exit 0");
 
         // 1. Live execution through ExecuteAsync.
         Guid liveRunId;
@@ -2007,8 +2011,38 @@ public sealed class AgentRunReattachFlowTests : IDisposable
                 teamId, null, null, iterationKey: "", cancellationToken: CancellationToken.None)).Id;
         }
         using (var scope = _fixture.BeginScope())
-            await BuildExecutor(scope, harness, nativeRecords: scope.Resolve<INativeRecordPlane>(), sealer: GatedSealer(scope, everyLiveWorkerReadsSealedPayloads: true))
-                .ExecuteAsync(liveRunId, CancellationToken.None);
+        {
+            AgentRunExecutor executor;
+            AttachNotifyingRunner? notifyingRunner = null;
+            if (hasUnterminatedEof)
+            {
+                var innerRunner = scope.Resolve<ISandboxRunnerRegistry>().Resolve(LocalProcessRunner.LocalKind);
+                notifyingRunner = new AttachNotifyingRunner(innerRunner);
+                executor = BuildExecutor(scope, harness, nativeRecords: scope.Resolve<INativeRecordPlane>(), sealer: GatedSealer(scope, everyLiveWorkerReadsSealedPayloads: true), runners: new SingleRunnerRegistry(notifyingRunner));
+            }
+            else
+            {
+                executor = BuildExecutor(scope, harness, nativeRecords: scope.Resolve<INativeRecordPlane>(), sealer: GatedSealer(scope, everyLiveWorkerReadsSealedPayloads: true));
+            }
+
+            var executeTask = executor.ExecuteAsync(liveRunId, CancellationToken.None);
+            if (notifyingRunner is not null)
+            {
+                try
+                {
+                    var openingFrame = await notifyingRunner.FirstStdoutFrame.WaitAsync(TimeSpan.FromSeconds(30));
+                    openingFrame.SourceStartOffsetBytes.ShouldBe(0);
+                    openingFrame.SourceEndOffsetBytes.ShouldBe(readChunk);
+                    openingFrame.IsComplete.ShouldBeFalse("the live observer must capture the exact 8 MiB bytes while the producer is still held open");
+                }
+                finally
+                {
+                    await File.WriteAllTextAsync(releasePath, "go");
+                }
+            }
+
+            await executeTask;
+        }
 
         // 2. Re-attach execution after the exact same spool was checkpointed at EOF.
         Guid reattachRunId;
@@ -2298,8 +2332,10 @@ public sealed class AgentRunReattachFlowTests : IDisposable
     {
         private readonly ISandboxDurableRunner _durable = (ISandboxDurableRunner)inner;
         private readonly TaskCompletionSource<long> _attachEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<SandboxOutputFrame> _firstStdoutFrame = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task<long> AttachEntered => _attachEntered.Task;
+        public Task<SandboxOutputFrame> FirstStdoutFrame => _firstStdoutFrame.Task;
         public string Kind => inner.Kind;
         public Task<SandboxResult> RunAsync(SandboxSpec spec, CancellationToken cancellationToken) => inner.RunAsync(spec, cancellationToken);
         public Task<SandboxHandle> LaunchAsync(SandboxSpec spec, string spoolKey, CancellationToken cancellationToken) => _durable.LaunchAsync(spec, spoolKey, cancellationToken);
@@ -2309,7 +2345,11 @@ public sealed class AgentRunReattachFlowTests : IDisposable
         public Task<SandboxResult> AttachAsync(SandboxHandle handle, Func<SandboxOutputFrame, CancellationToken, Task> onStdoutFrame, CancellationToken cancellationToken, Func<long, CancellationToken, Task>? onCheckpoint = null)
         {
             _attachEntered.TrySetResult(handle.StdoutOffset);
-            return _durable.AttachAsync(handle, onStdoutFrame, cancellationToken, onCheckpoint);
+            return _durable.AttachAsync(handle, async (frame, token) =>
+            {
+                _firstStdoutFrame.TrySetResult(frame);
+                await onStdoutFrame(frame, token).ConfigureAwait(false);
+            }, cancellationToken, onCheckpoint);
         }
     }
 
