@@ -21,7 +21,7 @@ namespace CodeSpace.E2ETests.Auth;
 
 /// <summary>
 /// Pins the routes that are temporarily commented out (invitation creation/regeneration/acceptance,
-/// model-credential creation/update, external-trigger ingress and key management, and OpenAPI).
+/// model-credential creation/update, external-trigger key management, and OpenAPI).
 /// Delete this file and remove the matching <c>Skip</c> markers when those routes are re-enabled.
 /// </summary>
 [Trait("Category", "E2E")]
@@ -142,9 +142,9 @@ public sealed class DisabledRoutesE2ETests : IClassFixture<TaskLaunchApiFactory>
     }
 
     [Fact]
-    public async Task External_trigger_run_key_reveal_and_rotate_routes_are_not_registered()
+    public async Task External_trigger_run_stays_available_while_key_reveal_and_rotate_routes_are_not_registered()
     {
-        typeof(ExternalTriggersController).GetMethod("Run").ShouldBeNull();
+        typeof(ExternalTriggersController).GetMethod("Run").ShouldNotBeNull();
 
         var owner = await _tenants.AccountAsync();
         var teamId = await _tenants.TeamAsync((owner, TeamRole.Owner));
@@ -193,16 +193,19 @@ public sealed class DisabledRoutesE2ETests : IClassFixture<TaskLaunchApiFactory>
         using var rotate = await _tenants.SendAsync(HttpMethod.Post, $"/api/workflows/external-triggers/{triggerId}/rotate-key", owner, teamId);
         using var list = await _tenants.SendAsync(HttpMethod.Get, $"/api/workflows/external-triggers?workflowId={workflowId}", owner, teamId);
 
-        runAnonymous.StatusCode.ShouldBe(HttpStatusCode.NotFound);
-        runWithApiKey.StatusCode.ShouldBe(HttpStatusCode.NotFound);
-        runWithBearer.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        runAnonymous.StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
+        runWithApiKey.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        runWithBearer.StatusCode.ShouldBe(HttpStatusCode.Accepted);
+        var runResponse = await runWithApiKey.Content.ReadFromJsonAsync<JsonElement>();
+        runResponse.EnumerateObject().Select(property => property.Name).Order().ShouldBe(new[] { "deduplicated", "runId" });
+        runResponse.ToString().ShouldNotContain(key, Case.Sensitive, "the ingress response must not expose the supplied API key");
         reveal.StatusCode.ShouldBe(HttpStatusCode.NotFound);
         revealAnonymous.StatusCode.ShouldBe(HttpStatusCode.NotFound);
         rotate.StatusCode.ShouldBe(HttpStatusCode.NotFound);
-        list.StatusCode.ShouldBe(HttpStatusCode.OK, "metadata list route stays available while ingress and key routes are commented out");
+        list.StatusCode.ShouldBe(HttpStatusCode.OK, "the metadata list stays available while key reveal and rotation are disabled");
 
-        (await _tenants.DbAsync(db => db.WorkflowRunRequest.CountAsync(r => r.WorkflowId == workflowId))).ShouldBe(0);
-        (await _tenants.DbAsync(db => db.WorkflowRun.CountAsync(r => r.WorkflowId == workflowId))).ShouldBe(0);
+        (await _tenants.DbAsync(db => db.WorkflowRunRequest.CountAsync(r => r.WorkflowId == workflowId))).ShouldBe(2);
+        (await _tenants.DbAsync(db => db.WorkflowRun.CountAsync(r => r.WorkflowId == workflowId))).ShouldBe(2);
 
         using (var scope = _factory.Services.CreateScope())
         {

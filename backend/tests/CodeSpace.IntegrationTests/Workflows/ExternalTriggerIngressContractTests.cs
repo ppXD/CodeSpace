@@ -47,7 +47,7 @@ public sealed class ExternalTriggerIngressContractTests(PostgresFixture fixture)
         scope.Resolve<CodeSpaceDbContext>().Database.CurrentTransaction.ShouldBeNull();
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public void The_ext_route_is_anonymous_bounded_and_rate_limited_like_webhook_ingress()
     {
         var controller = typeof(ExternalTriggersController);
@@ -60,16 +60,15 @@ public sealed class ExternalTriggerIngressContractTests(PostgresFixture fixture)
         method.GetParameters().ShouldNotContain(p => p.Name == "key" && p.GetCustomAttribute<FromQueryAttribute>() != null);
     }
 
-    // Temporarily commented out (calls ExternalTriggersController.Run directly) while POST /api/ext/{triggerId}/run is commented out.
-    // [Fact]
-    // public async Task Failed_authentication_does_not_read_the_request_stream()
-    // {
-    //     using var scope = fixture.BeginScope();
-    //     var context = new DefaultHttpContext();
-    //     context.Request.Body = new UnreadableStream();
-    //     var controller = new ExternalTriggersController(scope.Resolve<IMediator>()) { ControllerContext = new ControllerContext { HttpContext = context } };
-    //     (await controller.Run(Guid.NewGuid(), CancellationToken.None)).ShouldBeOfType<UnauthorizedObjectResult>();
-    // }
+    [Fact]
+    public async Task Failed_authentication_does_not_read_the_request_stream()
+    {
+        using var scope = fixture.BeginScope();
+        var context = new DefaultHttpContext();
+        context.Request.Body = new UnreadableStream();
+        var controller = new ExternalTriggersController(scope.Resolve<IMediator>()) { ControllerContext = new ControllerContext { HttpContext = context } };
+        (await controller.Run(Guid.NewGuid(), CancellationToken.None)).ShouldBeOfType<UnauthorizedObjectResult>();
+    }
 
     [Theory]
     [InlineData(0)]
@@ -118,11 +117,11 @@ public sealed class ExternalTriggerIngressContractTests(PostgresFixture fixture)
         WebhookIngressRateLimitExtension.PartitionKey(a).ShouldNotBe(WebhookIngressRateLimitExtension.PartitionKey(b));
     }
 
-    // private sealed class UnreadableStream : MemoryStream
-    // {
-    //     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => throw new InvalidOperationException("Unauthenticated body was read.");
-    //     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => throw new InvalidOperationException("Unauthenticated body was read.");
-    // }
+    private sealed class UnreadableStream : MemoryStream
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => throw new InvalidOperationException("Unauthenticated body was read.");
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => throw new InvalidOperationException("Unauthenticated body was read.");
+    }
 
     private sealed class AuthenticationReads : DbCommandInterceptor
     {

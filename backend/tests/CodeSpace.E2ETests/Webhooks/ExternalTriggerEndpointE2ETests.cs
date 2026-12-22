@@ -70,7 +70,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         payload.GetProperty("triggers").EnumerateArray().ShouldBeEmpty();
     }
 
-    [Fact(Skip = "Temporarily disabled while GET /api/workflows/external-triggers/{triggerId}/key, POST /api/workflows/external-triggers/{triggerId}/rotate-key, and POST /api/ext/{triggerId}/run are commented out.")]
+    [Fact(Skip = "Temporarily disabled while the external-trigger key reveal and rotation routes are commented out.")]
     public async Task Management_reveals_and_rotates_without_changing_the_endpoint()
     {
         var seed = await SeedAsync();
@@ -112,7 +112,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         anonymous.StatusCode.ShouldBe(HttpStatusCode.Unauthorized);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task Independent_trigger_identities_have_independent_endpoints()
     {
         var first = await SeedAsync();
@@ -131,7 +131,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         response.StatusCode.ShouldBe(HttpStatusCode.NotFound);
     }
 
-    [Theory(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Theory]
     [InlineData(null)]
     [InlineData("ext_wrong")]
     [InlineData("Bearer ")]
@@ -143,7 +143,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Theory(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Theory]
     [InlineData("bearer")]
     [InlineData("mixed-bearer")]
     [InlineData("api-key")]
@@ -169,7 +169,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         payload.GetProperty("runId").GetGuid().ShouldBe(runs.ShouldHaveSingleItem());
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_key_in_the_query_string_is_not_accepted()
     {
         var seed = await SeedAsync();
@@ -178,7 +178,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_bearer_key_takes_precedence_over_other_key_forms()
     {
         var seed = await SeedAsync();
@@ -187,7 +187,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_body_over_the_limit_is_413()
     {
         var seed = await SeedAsync();
@@ -196,7 +196,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Theory(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Theory]
     [InlineData(0, HttpStatusCode.Accepted)]
     [InlineData(1, HttpStatusCode.RequestEntityTooLarge)]
     public async Task The_actual_body_byte_limit_is_one_MiB(int extra, HttpStatusCode expected)
@@ -208,7 +208,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         if (extra != 0) await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task Unknown_retired_missing_and_wrong_keys_have_the_same_public_failure()
     {
         var seed = await SeedAsync();
@@ -227,7 +227,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         }
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_contract_violation_is_400_with_the_ingress_errors_unchanged()
     {
         var seed = await SeedAsync();
@@ -242,7 +242,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Theory(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Theory]
     [InlineData("not json")]
     [InlineData("[]")]
     [InlineData("7")]
@@ -263,7 +263,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         response.StatusCode.ShouldBe(HttpStatusCode.NotFound);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_validated_endpoint_asks_for_retry_after_when_its_run_budget_is_exhausted()
     {
         var seed = await SeedAsync();
@@ -278,7 +278,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         refused.Headers.RetryAfter!.Delta.ShouldBe(ExternalTriggerRunAdmission.Window);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task The_request_limiter_returns_retry_after_for_canonical_UUID_targets()
     {
         var id = Guid.NewGuid();
@@ -294,7 +294,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         body.GetProperty("code").GetString().ShouldBe("rate_limited");
     }
 
-    [Theory(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task An_invalid_idempotency_key_is_400_and_starts_nothing(bool oversized)
@@ -307,7 +307,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Theory(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Theory]
     [InlineData(null)]
     [InlineData("")]
     [InlineData("   ")]
@@ -322,7 +322,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         (await RunsAsync(seed)).Length.ShouldBe(2);
     }
 
-    [Theory(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Theory]
     [InlineData("same-key", "same-key")]
     [InlineData("query-key", "header-key")]
     public async Task A_dedupe_key_and_idempotency_header_are_rejected_together(string dedupeKey, string idempotencyKey)
@@ -337,7 +337,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task An_invalid_dedupe_key_is_400_and_starts_nothing()
     {
         var seed = await SeedAsync();
@@ -352,7 +352,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task An_invalid_dedupe_key_is_rejected_before_the_body_is_read()
     {
         var seed = await SeedAsync();
@@ -364,7 +364,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_duplicate_dedupe_query_is_400_and_starts_nothing()
     {
         var seed = await SeedAsync();
@@ -376,7 +376,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_dedupe_key_is_not_a_credential()
     {
         var seed = await SeedAsync();
@@ -385,7 +385,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         await ShouldHaveNoRequestsAsync(seed);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task The_same_dedupe_key_is_scoped_to_each_trigger()
     {
         var firstSeed = await SeedAsync();
@@ -401,7 +401,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         (await RunsAsync(secondSeed)).ShouldHaveSingleItem().ShouldBe(secondRunId);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task Reusing_an_idempotency_header_with_different_body_is_422()
     {
         var seed = await SeedAsync();
@@ -414,7 +414,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         (await RunsAsync(seed)).ShouldHaveSingleItem();
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_dedupe_key_answers_200_with_the_first_run_id_even_when_the_body_changes()
     {
         var seed = await SeedAsync();
@@ -429,7 +429,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         (await RunsAsync(seed)).ShouldHaveSingleItem().ShouldBe(accepted.GetProperty("runId").GetGuid());
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_deduplicated_delivery_answers_200_with_the_first_run_id()
     {
         var seed = await SeedAsync();
@@ -444,7 +444,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         (await RunsAsync(seed)).ShouldHaveSingleItem().ShouldBe(accepted.GetProperty("runId").GetGuid());
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task An_authority_refusal_is_403_without_a_run()
     {
         var seed = await SeedAsync();
@@ -458,7 +458,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         (await RunsAsync(seed)).ShouldBeEmpty();
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_completion_policy_refusal_is_422_without_a_run()
     {
         var seed = await SeedAsync();
@@ -492,7 +492,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         (await RunsAsync(seed)).ShouldBeEmpty();
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/ext/{triggerId}/run is commented out.")]
+    [Fact]
     public async Task A_refusal_is_audited_once_per_trigger_reason_and_day()
     {
         var seed = await SeedAsync();
