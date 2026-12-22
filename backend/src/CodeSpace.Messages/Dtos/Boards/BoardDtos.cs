@@ -80,6 +80,16 @@ public sealed record BoardCardDto
     public string? AssigneeUserName { get; init; }
     public Guid? ActiveLeaseId { get; init; }
     public BoardCardLeaseDto? ActiveLease { get; init; }
+    public bool DispatchManaged { get; init; }
+    public Guid? CurrentExecutionRequestId { get; init; }
+    public long AssignmentRevision { get; init; }
+    public string? DispatchMode { get; init; }
+    public Guid? TargetAgentInstanceId { get; init; }
+    public string? TargetAgentInstanceName { get; init; }
+    public Guid? AgentDefinitionId { get; init; }
+    public string? AgentDefinitionName { get; init; }
+    public DateTimeOffset? DispatchDeadlineAt { get; init; }
+    public Guid? CurrentAgentRunId { get; init; }
     public string? LastAgentName { get; init; }
     public long LatestEventSequence { get; init; }
     public DateTimeOffset? DeliveredAt { get; init; }
@@ -159,4 +169,27 @@ public sealed record ReportBoardCardProgressResult
 {
     public required BoardCardEventDto Event { get; init; }
     public required BoardCardLeaseDto Lease { get; init; }
+}
+
+public sealed record DispatchBoardCardResult
+{
+    public required BoardCardDto Card { get; init; }
+    public required Guid ExecutionRequestId { get; init; }
+    public required long AssignmentRevision { get; init; }
+    public required string DispatchMode { get; init; }
+    public Guid? TargetAssigneeUserId { get; init; }
+    public Guid? TargetAgentInstanceId { get; init; }
+    public required DateTimeOffset DispatchDeadlineAt { get; init; }
+    public string? CommitSha { get; init; }
+    public string? AcceptanceCriteria { get; init; }
+    public Guid? AgentRunId { get; init; }
+}
+
+public sealed record CloseBoardCardDispatchResult
+{
+    public required BoardCardDto Card { get; init; }
+    public required Guid ExecutionRequestId { get; init; }
+    public required long AssignmentRevision { get; init; }
+    public required DateTimeOffset ClosedAt { get; init; }
+    public required string CloseReason { get; init; }
 }

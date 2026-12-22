@@ -3,6 +3,9 @@ using Autofac;
 using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Mediation;
 using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Services.Agents.Dispatch.BoardEvents;
+using CodeSpace.Core.Services.Agents.Dispatch.Ports;
+using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.Core.Services.Identity;
 using CodeSpace.Core.Services.Providers.Modules;
 using CodeSpace.Core.Services.Workflows.Artifacts.Providers;
@@ -55,6 +58,13 @@ public class CodeSpaceModule : Autofac.Module
         RegisterLLMProviderModules(builder);
         RegisterFirstPartyAgentTools(builder);
         RegisterDependency(builder);
+        builder.RegisterType<UnavailableInstancePorts>().AsImplementedInterfaces()
+            .InstancePerLifetimeScope().PreserveExistingDefaults();
+        builder.RegisterType<BoardExecutionEventSink>().As<IBoardExecutionEventSink>()
+            .InstancePerLifetimeScope().PreserveExistingDefaults();
+        builder.RegisterType<Services.Workflows.Engine.WorkflowResumeAgentRunCompletionNotifier>()
+            .AsSelf().As<Services.Agents.IAgentRunCompletionConsumer>()
+            .InstancePerLifetimeScope();
         RegisterDecorators(builder);
         RegisterCurrentUser(builder);
         RegisterAmbient(builder);
@@ -304,7 +314,9 @@ public class CodeSpaceModule : Autofac.Module
         foreach (var type in typeof(IDependency).Assembly.GetTypes()
                      .Where(t => t.IsClass && !t.IsAbstract && typeof(IDependency).IsAssignableFrom(t)))
         {
-            if (typeof(IScopedDependency).IsAssignableFrom(type))
+            if (type == typeof(AgentInstancePorts))
+                builder.RegisterType(type).AsSelf().AsImplementedInterfaces().InstancePerLifetimeScope().PreserveExistingDefaults();
+            else if (typeof(IScopedDependency).IsAssignableFrom(type))
                 builder.RegisterType(type).AsSelf().AsImplementedInterfaces().InstancePerLifetimeScope();
             else if (typeof(ISingletonDependency).IsAssignableFrom(type))
                 builder.RegisterType(type).AsSelf().AsImplementedInterfaces().SingleInstance();

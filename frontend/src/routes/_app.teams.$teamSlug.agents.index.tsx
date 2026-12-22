@@ -111,7 +111,7 @@ function AgentsListPage() {
 
   return (
     <section className="ct">
-      <div className="ct-head" style={{ paddingBottom: 18 }}>
+      <div className="ct-head">
         <div className="ct-crumbs">
           <span className="cur">Agents</span>
         </div>

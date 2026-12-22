@@ -1,5 +1,5 @@
 import { Outlet } from "@tanstack/react-router";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { MeResponse, MeTeam } from "@/api/types";
@@ -12,6 +12,7 @@ import { Sidebar } from "@/_imported/ai-code-space/sidebar";
 // The sidebar reads the router (active-nav highlight, navigation) and the /me query, so it is
 // mounted where the app mounts it — inside the real route tree, standing in for the shell.
 vi.mock("@/components/AppShell", () => ({ AppShell: () => <><Sidebar /><Outlet /></> }));
+vi.mock("@/components/agents/AgentLearningTrendPanel", () => ({ AgentLearningTrendPanel: () => null }));
 
 /**
  * The team switcher's footer.
@@ -89,5 +90,83 @@ describe("sidebar team switcher", () => {
     expect(cleared?.[1]?.credentials).toBe("include");
     expect(localStorage.getItem("codespace.session")).toBeNull();
     expect(localStorage.getItem("codespace.activeTeamId")).toBeNull();
+  });
+});
+
+describe("sidebar agent navigation", () => {
+  const team: MeTeam = {
+    id: "t-1", slug: "platform-team", name: "Platform Team", kind: "Workspace",
+    role: "Owner", permissions: [], memberCount: 1, repositoryCount: 0, projectCount: 0, workflowCount: 0,
+  };
+
+  const me: MeResponse = {
+    id: "u-1", email: "v@test.local", name: "Viewer", passwordMustChange: false, permissions: [], teams: [team],
+  };
+
+  function setup(initialPath: string) {
+    stubFetch({
+      "/api/users/me": me,
+      "/api/agents": [],
+      "/api/agents/stats": { agents: [] },
+      "/api/agent-instances/device-one/runs": { items: [], nextCursor: null },
+      "/api/agent-instances/device-one": {
+        id: "device-one", displayName: "Dev Mac", deviceLabel: "MacBook", agentHostType: "client", os: "macos",
+        harness: "codex-cli", model: null, lifecycleStatus: "Active", pauseReason: null, autoAcceptEnabled: false,
+        lastSeenAt: null, connectionStatus: "Online", acceptanceStatus: "Manual", labels: [], repositoryIds: [],
+        allowedActions: [], version: 1,
+      },
+      "/api/agent-instances": { items: [], nextCursor: null },
+      "/api/repositories": [],
+    });
+    localStorage.setItem("codespace.activeTeamId", team.id);
+    return renderRoute(initialPath);
+  }
+
+  afterEach(() => { localStorage.clear(); vi.unstubAllGlobals(); });
+
+  it("navigates to Agent instances from sidebar and separates active state from Agents", async () => {
+    const { router } = await setup("/teams/platform-team/agents");
+    await waitFor(() => expect(screen.getAllByText("Platform Team").length).toBeGreaterThan(0));
+
+    const agentsNav = document.querySelector('.sb-nav-item[title="Agents"]') as HTMLElement;
+    const instancesNav = document.querySelector('.sb-nav-item[title="Agent instances"]') as HTMLElement;
+    expect(agentsNav).toBeTruthy();
+    expect(instancesNav).toBeTruthy();
+    expect(agentsNav.getAttribute("data-active")).toBe("true");
+    expect(instancesNav.getAttribute("data-active")).toBe("false");
+
+    fireEvent.click(instancesNav);
+    await waitFor(() => expect(router.state.location.pathname).toBe("/teams/platform-team/agents/instances"));
+    expect(agentsNav.getAttribute("data-active")).toBe("false");
+    expect(instancesNav.getAttribute("data-active")).toBe("true");
+  });
+
+  it("highlights Agent instances (and not Agents) on instance detail routes", async () => {
+    await setup("/teams/platform-team/agents/instances/device-one");
+    await waitFor(() => expect(screen.getAllByText("Platform Team").length).toBeGreaterThan(0));
+
+    const agentsNav = document.querySelector('.sb-nav-item[title="Agents"]') as HTMLElement;
+    const instancesNav = document.querySelector('.sb-nav-item[title="Agent instances"]') as HTMLElement;
+    expect(agentsNav.getAttribute("data-active")).toBe("false");
+    expect(instancesNav.getAttribute("data-active")).toBe("true");
+  });
+
+  it("supports keyboard navigation for Agent instances via Enter and Space", async () => {
+    const { router } = await setup("/teams/platform-team/agents");
+    await waitFor(() => expect(screen.getAllByText("Platform Team").length).toBeGreaterThan(0));
+
+    const instancesNav = screen.getByRole("button", { name: "Agent instances" });
+    expect(instancesNav.getAttribute("tabindex")).toBe("0");
+
+    fireEvent.keyDown(instancesNav, { key: "Enter" });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/teams/platform-team/agents/instances"));
+
+    await act(async () => {
+      await router.navigate({ to: "/teams/$teamSlug/agents", params: { teamSlug: "platform-team" } });
+    });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/teams/platform-team/agents"));
+
+    fireEvent.keyDown(instancesNav, { key: " " });
+    await waitFor(() => expect(router.state.location.pathname).toBe("/teams/platform-team/agents/instances"));
   });
 });

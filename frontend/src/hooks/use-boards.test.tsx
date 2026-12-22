@@ -10,7 +10,11 @@ import type {
   BoardGroupDetail,
   BoardGroupSummary,
   BoardSummary,
+  CloseBoardCardDispatchInput,
+  CloseBoardCardDispatchResult,
   CreateBoardCardInput,
+  DispatchBoardCardInput,
+  DispatchBoardCardResult,
   ListBoardCardsOptions,
 } from "@/api/boards";
 import { ApiError } from "@/api/request";
@@ -22,6 +26,8 @@ const mockListCardsPage = vi.fn<(boardId: string, opts?: ListBoardCardsOptions) 
 const mockCreateCard = vi.fn<(boardId: string, input: CreateBoardCardInput) => Promise<BoardCardDto>>();
 const mockGetCardDetail = vi.fn<(cardId: string) => Promise<BoardCardDetailDto>>();
 const mockReorderBoards = vi.fn<(groupId: string, boardIds: string[], expectedBoardIds?: string[]) => Promise<BoardSummary[]>>();
+const mockDispatchCard = vi.fn<(cardId: string, input: DispatchBoardCardInput) => Promise<DispatchBoardCardResult>>();
+const mockCloseCardDispatch = vi.fn<(cardId: string, input: CloseBoardCardDispatchInput) => Promise<CloseBoardCardDispatchResult>>();
 
 vi.mock("@/api/boards", () => ({
   boardsApi: {
@@ -33,6 +39,8 @@ vi.mock("@/api/boards", () => ({
     getCardDetail: (cardId: string) => mockGetCardDetail(cardId),
     reorderBoards: (groupId: string, boardIds: string[], expectedBoardIds?: string[]) =>
       mockReorderBoards(groupId, boardIds, expectedBoardIds),
+    dispatchCard: (cardId: string, input: DispatchBoardCardInput) => mockDispatchCard(cardId, input),
+    closeCardDispatch: (cardId: string, input: CloseBoardCardDispatchInput) => mockCloseCardDispatch(cardId, input),
   },
 }));
 
@@ -797,6 +805,87 @@ describe("useBoardMutations.reorderBoards serialization and cache isolation", ()
       ["boards", "team-1"],
       ["board-groups", "team-1"],
     ]));
+
+    unmount();
+  });
+});
+
+describe("useBoardMutations WP5 dispatch mutations", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("dispatchCard and closeCardDispatch call boardsApi and invalidate all 6 board query families", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+
+    const card = makeCard({ id: "card-9", dispatchManaged: true, currentExecutionRequestId: "req-1" });
+    mockDispatchCard.mockResolvedValueOnce({
+      card,
+      executionRequestId: "req-1",
+      assignmentRevision: 1,
+      dispatchMode: "Builtin",
+      targetAssigneeUserId: null,
+      targetAgentInstanceId: null,
+      dispatchDeadlineAt: "2026-12-19T00:00:00Z",
+      commitSha: null,
+      acceptanceCriteria: null,
+      agentRunId: "run-1",
+    });
+    mockCloseCardDispatch.mockResolvedValueOnce({
+      card: { ...card, currentExecutionRequestId: null },
+      executionRequestId: "req-1",
+      assignmentRevision: 1,
+      closedAt: "2026-12-18T12:00:00Z",
+      closeReason: "Done manually",
+    });
+
+    const { result, unmount } = renderHook(() => useBoardMutations(), { wrapper });
+
+    await act(async () => {
+      await result.current.dispatchCard.mutateAsync({
+        cardId: "card-9",
+        input: { targetMode: "Builtin", executionRequestId: "req-1", dispatchTimeoutSeconds: 86400 },
+      });
+    });
+
+    expect(mockDispatchCard).toHaveBeenCalledWith("card-9", {
+      targetMode: "Builtin",
+      executionRequestId: "req-1",
+      dispatchTimeoutSeconds: 86400,
+    });
+    const expectedFamilies = [
+      "board-card-detail",
+      "board-cards",
+      "board-cards-page",
+      "board-group",
+      "boards",
+      "board-groups",
+    ];
+    for (const family of expectedFamilies) {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: [family, "team-1"] });
+    }
+
+    invalidateSpy.mockClear();
+
+    await act(async () => {
+      await result.current.closeCardDispatch.mutateAsync({
+        cardId: "card-9",
+        input: { executionRequestId: "req-1", reason: "Done manually", returnToPending: true },
+      });
+    });
+
+    expect(mockCloseCardDispatch).toHaveBeenCalledWith("card-9", {
+      executionRequestId: "req-1",
+      reason: "Done manually",
+      returnToPending: true,
+    });
+    for (const family of expectedFamilies) {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: [family, "team-1"] });
+    }
 
     unmount();
   });

@@ -207,3 +207,31 @@ public sealed record ReportBoardCardProgressCommand : ICommand<ReportBoardCardPr
     public int? Percent { get; init; }
     public int? ExtendTtlSeconds { get; init; }
 }
+
+// ── WP5 Dispatch Entry ─────────────────────────────────────────────────────────
+
+public sealed record DispatchBoardCardCommand : ICommand<DispatchBoardCardResult>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid CardId { get; init; }
+    public required string TargetMode { get; init; }
+    public Guid? TargetUserId { get; init; }
+    public Guid? TargetAgentInstanceId { get; init; }
+    public Guid? AgentDefinitionId { get; init; }
+    public Guid? ExecutionRequestId { get; init; }
+    public DateTimeOffset? DispatchDeadlineAt { get; init; }
+    public int? DispatchTimeoutSeconds { get; init; }
+    public string? CommitSha { get; init; }
+    public string? AcceptanceCriteria { get; init; }
+    public string? Harness { get; init; }
+    public string? Model { get; init; }
+}
+
+public sealed record CloseBoardCardDispatchCommand : ICommand<CloseBoardCardDispatchResult>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid CardId { get; init; }
+    public Guid? ExecutionRequestId { get; init; }
+    public required string Reason { get; init; }
+    public bool ReturnToPending { get; init; } = true;
+}

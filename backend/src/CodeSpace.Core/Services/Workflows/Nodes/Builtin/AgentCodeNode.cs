@@ -58,6 +58,7 @@ public sealed class AgentCodeNode : INodeRuntime
                 "allowedModelIds": { "type": "array", "items": { "type": "string", "format": "uuid" }, "description": "The operator's allowed model pool, as credentialed-model ids. Dispatch holds the agent to it: a model outside it, or one that can no longer run, moves to a pooled row and the move is named on the run's timeline; a pool with nothing runnable fails the run. Escalation never climbs outside it. Leave empty for the team's whole pool." },
                 "approvalConversationId": { "type": "string", "format": "uuid", "x-selector": "conversation", "description": "Conversation the run posts its tool-approval cards into. Leave empty for no approval surface." },
                 "tools":          { "type": "array", "items": { "type": "string" }, "description": "Tool allow-list the agent is restricted to (e.g. Read, Grep, Bash). Empty = the harness default. Added to (not replacing) the persona's tools; enforced by harnesses that support an allow-list (Claude Code), carried otherwise (Codex restricts via sandbox)." },
+                "agentHostType":  { "type": "string", "enum": ["builtin"], "default": "builtin", "x-advanced": true, "description": "Where the agent executes. Currently only CodeSpace's built-in executor is supported." },
                 "runnerKind":     { "type": "string", "description": "Sandbox runner (e.g. \"local\"). Empty → the deployment default, set by the Agents:DefaultRunnerKind configuration key (Agents__DefaultRunnerKind in the environment); \"local\" when that is unset." },
                 "cwdMode":        { "type": "string", "enum": ["Auto", "WorkspaceRoot", "PrimaryRepo"], "title": "Working directory", "x-control": "radioCards", "x-enumLabels": { "Auto": "Automatic (default)", "WorkspaceRoot": "Shared workspace root", "PrimaryRepo": "Primary repo root" }, "x-optionConsequence": { "Auto": "A one-repo run starts at the repo root; a many-repo run starts at the shared workspace root.", "WorkspaceRoot": "A multi-repo run starts at the shared root with every repo as a sibling folder (no effect on single-repo runs).", "PrimaryRepo": "A multi-repo run starts inside the primary repo, reaching the others by relative path (no effect on single-repo runs)." }, "description": "MULTI-repo only: where the agent's working directory points. Ignored for a single-repo run, which always runs at the repo root." },
                 "timeoutSeconds": { "type": "integer", "minimum": 1, "description": "Wall-clock cap for the run." },
@@ -143,6 +144,12 @@ public sealed class AgentCodeNode : INodeRuntime
         var displayTitle = ReadOptionalString(context.Config, "displayTitle");
         var harness = ReadString(context.Config, "harness");
 
+        var agentHostType = ReadOptionalString(context.Config, "agentHostType");
+        var invalidHostKind = context.Config.TryGetValue("agentHostType", out var host)
+            && host.ValueKind is not (JsonValueKind.String or JsonValueKind.Null);
+        if (invalidHostKind || (agentHostType is not null && !AgentHostTypes.IsBuiltIn(agentHostType)))
+            return Fail($"Config 'agentHostType' only supports '{AgentHostTypes.BuiltIn}'.");
+
         if (!TryReadAgentDefinitionId(context, out var agentDefinitionId)) return Fail("Config 'agentDefinitionId' must be an agent persona id (uuid).");
 
         if (!TryReadModelCredentialId(context, out var modelCredentialId)) return Fail("Config 'modelCredentialId' must be a model credential id (uuid).");
@@ -189,6 +196,7 @@ public sealed class AgentCodeNode : INodeRuntime
             Tools = ReadStringArray(context.Config, "tools"),
             RepositoryId = repositoryId,
             Workspace = workspace,
+            AgentHostType = agentHostType,
             RunnerKind = ReadOptionalString(context.Config, "runnerKind"),
             // A positive timeoutSeconds caps the run; an explicit ≤0 means NO wall-clock (unbounded — bounded only by
             // the stall watchdog + cost cap, the operator's "no timeout" choice); ABSENT → the bounded 1h default. Only

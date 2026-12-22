@@ -34,7 +34,8 @@ export function Sidebar() {
   const isProjectsActive = pathname === "/"
     || pathname.startsWith("/repositories")
     || /^\/teams\/[^/]+\/(repositories|projects)/.test(pathname);
-  const isAgentsActive = /^\/teams\/[^/]+\/agents/.test(pathname);
+  const isAgentInstancesActive = /^\/teams\/[^/]+\/agents\/instances(\/|$)/.test(pathname);
+  const isAgentsActive = /^\/teams\/[^/]+\/agents(\/|$)/.test(pathname) && !isAgentInstancesActive;
   const isLibraryActive = /^\/teams\/[^/]+\/library/.test(pathname);
   const isWorkflowsActive = /^\/teams\/[^/]+\/workflows/.test(pathname);
   const isRunsActive = /^\/teams\/[^/]+\/runs/.test(pathname);
@@ -319,6 +320,29 @@ export function Sidebar() {
           <span className="sb-nav-lbl">Agents</span>
           {/* No badge: MeTeam carries projectCount + workflowCount but no persona count yet.
               Adding agentDefinitionCount to /me is a separate backend change. */}
+        </div>
+        <div
+          className="sb-nav-item"
+          role="button"
+          tabIndex={0}
+          data-active={isAgentInstancesActive}
+          onClick={() => {
+            if (active) {
+              navigate({ to: "/teams/$teamSlug/agents/instances", params: { teamSlug: teamToUrlSlug(active) } });
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              if (active) {
+                navigate({ to: "/teams/$teamSlug/agents/instances", params: { teamSlug: teamToUrlSlug(active) } });
+              }
+            }
+          }}
+          title="Agent instances"
+        >
+          <span className="sb-nav-ic"><Ic.Server size={15} /></span>
+          <span className="sb-nav-lbl">Agent instances</span>
         </div>
         <div
           className="sb-nav-item"

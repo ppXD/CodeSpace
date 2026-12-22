@@ -47,6 +47,73 @@ public class AgentNodeFlowTests
     public AgentNodeFlowTests(PostgresFixture fixture) { _fixture = fixture; }
 
     [Fact]
+    public async Task Host_isolation_dispatches_only_builtin_waits_in_a_mixed_wave()
+    {
+        var (teamId, userId) = await WorkflowsTestSeed.SeedTeamAsync(_fixture);
+        var workflowId = await CreateWorkflowAsync(teamId, userId, AgentNodeDefinition(withErrorBranch: false));
+        var runId = await WorkflowsTestSeed.SeedManualRunAsync(_fixture, workflowId, teamId);
+        using var scope = _fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var remoteId = Guid.NewGuid();
+        var cloud = await AgentInstanceSeed.CreateAsync(_fixture, teamId, userId, AgentHostTypes.Cloud);
+        db.AgentRun.Add(new AgentRun
+        {
+            Id = remoteId, TeamId = teamId, WorkflowRunId = runId, NodeId = "remote", Harness = "codex-cli",
+            Status = AgentRunStatus.Queued, AgentHostType = AgentHostTypes.Cloud, AgentInstanceId = cloud.Id,
+            AgentInstanceSnapshotJson = """{"schemaVersion":1,"agentHostType":"cloud","harness":"codex-cli"}""",
+        });
+        db.WorkflowRunWait.Add(new WorkflowRunWait
+        {
+            Id = Guid.NewGuid(), RunId = runId, NodeId = "remote", Token = remoteId.ToString(),
+            WaitKind = WorkflowWaitKinds.AgentRun, Status = WorkflowWaitStatuses.Pending, CreatedAt = DateTimeOffset.UtcNow,
+        });
+        await db.SaveChangesAsync();
+        var jobs = ResolveJobClient();
+        using var manual = jobs.ManualExecution();
+        jobs.Clear();
+
+        await RunEngineAsync(runId);
+
+        var local = await db.AgentRun.AsNoTracking().SingleAsync(run => run.WorkflowRunId == runId && run.NodeId == "agent");
+        jobs.Calls.Where(call => call.ServiceType == typeof(IAgentRunExecutor)).Select(call => call.RunId).ShouldBe(new Guid?[] { local.Id });
+    }
+
+    [Theory]
+    [InlineData(AgentRunStatus.Queued)]
+    [InlineData(AgentRunStatus.Succeeded)]
+    public async Task Host_isolation_skips_queued_client_waits_but_resumes_terminal_ones(AgentRunStatus status)
+    {
+        var (teamId, userId) = await WorkflowsTestSeed.SeedTeamAsync(_fixture);
+        var workflowId = await CreateWorkflowAsync(teamId, userId, AgentNodeDefinition(withErrorBranch: false));
+        var runId = await WorkflowsTestSeed.SeedManualRunAsync(_fixture, workflowId, teamId);
+        var jobs = ResolveJobClient();
+        using var manual = jobs.ManualExecution();
+        await RunEngineAsync(runId);
+        var agentRunId = await GetAgentRunIdAsync(runId);
+        using var scope = _fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        var client = await AgentInstanceSeed.CreateAsync(_fixture, teamId, userId);
+        await db.AgentRun.Where(run => run.Id == agentRunId).ExecuteUpdateAsync(update => update
+            .SetProperty(run => run.AgentHostType, AgentHostTypes.Client)
+            .SetProperty(run => run.AgentInstanceId, client.Id)
+            .SetProperty(run => run.AgentInstanceSnapshotJson, """{"schemaVersion":1,"agentHostType":"client","harness":"codex-cli"}""")
+            .SetProperty(run => run.Status, status));
+        await BackdateColumnAsync(agentRunId, "created_date", AgentRunLiveness.Window + TimeSpan.FromMinutes(1));
+        jobs.Clear();
+
+        await ReconcileAsync();
+
+        jobs.Calls.ShouldNotContain(call => call.ServiceType == typeof(IAgentRunExecutor) && call.RunId == agentRunId);
+        var wait = await db.WorkflowRunWait.AsNoTracking().SingleAsync(item => item.RunId == runId);
+        if (status == AgentRunStatus.Queued)
+        {
+            wait.LastAgentRecoveryAttemptAt.ShouldBeNull();
+            wait.Status.ShouldBe(WorkflowWaitStatuses.Pending);
+        }
+        else wait.Status.ShouldBe(WorkflowWaitStatuses.Resolved);
+    }
+
+    [Fact]
     public async Task Agent_node_suspends_stages_the_run_then_resumes_with_its_result()
     {
         var (teamId, userId) = await WorkflowsTestSeed.SeedTeamAsync(_fixture);
@@ -1438,30 +1505,7 @@ public class AgentNodeFlowTests
         return definition with { Nodes = nodes };
     }
 
-    private async Task<Guid> SeedRepositoryAsync(Guid teamId)
-    {
-        using var scope = _fixture.BeginScope();
-        var db = scope.Resolve<CodeSpaceDbContext>();
-        var suffix = Guid.NewGuid().ToString("N")[..8];
-
-        var instance = new ProviderInstance
-        {
-            Id = Guid.NewGuid(), TeamId = teamId, Provider = ProviderKind.GitLab, DisplayName = "instance",
-            BaseUrl = $"https://git-{suffix}.local", OauthClientId = "client", OauthClientSecretEnc = "enc",
-        };
-        var repo = new Repository
-        {
-            Id = Guid.NewGuid(), TeamId = teamId, ProviderInstanceId = instance.Id,
-            ExternalId = $"ext-{suffix}", NamespacePath = "acme", Name = $"repo-{suffix}", FullPath = $"acme/repo-{suffix}",
-            DefaultBranch = "main", Visibility = RepositoryVisibility.Private, WebUrl = $"https://git.local/acme/repo-{suffix}", Status = RepositoryStatus.Active,
-        };
-
-        db.ProviderInstance.Add(instance);
-        db.Repository.Add(repo);
-        await db.SaveChangesAsync();
-
-        return repo.Id;
-    }
+    private Task<Guid> SeedRepositoryAsync(Guid teamId) => AgentInstanceSeed.CreateRepositoryAsync(_fixture, teamId);
 
     // manual → agent.run(Retry{maxAttempts, 0s}) → terminal — the respawn tests' definition (0s backoff so tests never sleep).
     private static WorkflowDefinition RetryingAgentNodeDefinition(int maxAttempts)

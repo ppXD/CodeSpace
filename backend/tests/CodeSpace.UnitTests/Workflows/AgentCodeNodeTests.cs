@@ -20,6 +20,63 @@ public class AgentCodeNodeTests
     public void Type_key_is_agent_code() => new AgentCodeNode().TypeKey.ShouldBe("agent.run");
 
     [Fact]
+    public void Host_schema_only_offers_builtin()
+    {
+        var host = new AgentCodeNode().Manifest.ConfigSchema.GetProperty("properties").GetProperty("agentHostType");
+        host.GetProperty("default").GetString().ShouldBe("builtin");
+        host.GetProperty("enum").EnumerateArray().Single().GetString().ShouldBe("builtin");
+        host.GetProperty("x-advanced").GetBoolean().ShouldBeTrue();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("null")]
+    [InlineData("\"\"")]
+    [InlineData("\"  \"")]
+    public async Task First_pass_suspends_without_a_host_in_the_payload_when_unset(string? json)
+    {
+        var config = RequiredConfig();
+        if (json is not null) config["agentHostType"] = JsonSerializer.Deserialize<JsonElement>(json);
+
+        var result = await new AgentCodeNode().RunAsync(BuildContext(config, resume: null), CancellationToken.None);
+
+        result.Status.ShouldBe(NodeStatus.Suspended);
+        result.SuspendUntil!.Payload.TryGetProperty("agentHostType", out _).ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task First_pass_preserves_explicit_builtin_in_the_payload()
+    {
+        var config = RequiredConfig();
+        config["agentHostType"] = Str("builtin");
+
+        var result = await new AgentCodeNode().RunAsync(BuildContext(config, resume: null), CancellationToken.None);
+
+        result.Status.ShouldBe(NodeStatus.Suspended);
+        result.SuspendUntil!.Payload.GetProperty("agentHostType").GetString().ShouldBe("builtin");
+    }
+
+    [Theory]
+    [InlineData("\"client\"")]
+    [InlineData("\"cloud\"")]
+    [InlineData("\"BuiltIn\"")]
+    [InlineData("\"unknown\"")]
+    [InlineData("\"builtin \"")]
+    [InlineData("42")]
+    public async Task First_pass_rejects_invalid_or_unsupported_host(string json)
+    {
+        var config = RequiredConfig();
+        config["agentHostType"] = JsonSerializer.Deserialize<JsonElement>(json);
+
+        var result = await new AgentCodeNode().RunAsync(BuildContext(config, resume: null), CancellationToken.None);
+
+        result.Status.ShouldBe(NodeStatus.Failure);
+        var error = result.Error.ShouldNotBeNull();
+        error.ShouldContain("agentHostType");
+        error.ShouldContain("builtin");
+    }
+
+    [Fact]
     public async Task First_pass_suspends_on_an_agent_run_wait_carrying_the_task_envelope()
     {
         var config = new Dictionary<string, JsonElement>

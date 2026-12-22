@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { Ic } from "@/_imported/ai-code-space/icons";
@@ -19,24 +19,7 @@ import { useRepositories } from "@/hooks/use-repositories";
 import { TeamPermissions } from "@/hooks/use-team-management";
 import { useTeamMembers } from "@/hooks/use-team-members";
 
-function useModalInstanceGuard(targetIdentity?: string) {
-  const generationRef = useRef(0);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    generationRef.current += 1;
-    return () => {
-      mountedRef.current = false;
-      generationRef.current += 1;
-    };
-  }, [targetIdentity]);
-
-  return {
-    capture: () => generationRef.current,
-    isCurrent: (captured: number) => mountedRef.current && generationRef.current === captured,
-  };
-}
+import { useModalInstanceGuard } from "./boardDispatchUtils";
 
 function canClaimBoardCards(member: TeamMemberSummary): boolean {
   if (member.isBot) return false;
@@ -86,13 +69,14 @@ const LEASE_TTL_UNIT_OPTIONS: Option[] = [
   { value: "seconds", label: "seconds" },
 ];
 
-function ModalShell({
+export function ModalShell({
   title,
   sub,
   width = 520,
   onClose,
   foot,
   escapeDisabled,
+  closeDisabled,
   children,
 }: {
   title: string;
@@ -101,26 +85,34 @@ function ModalShell({
   onClose: () => void;
   foot: ReactNode;
   escapeDisabled?: boolean;
+  closeDisabled?: boolean;
   children: ReactNode;
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !escapeDisabled) onClose();
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && !escapeDisabled && !closeDisabled) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, escapeDisabled]);
+  }, [onClose, escapeDisabled, closeDisabled]);
 
   return createPortal(
     <>
-      <div className="mdl-mask" onClick={onClose} />
+      <div className="mdl-mask" onClick={() => { if (!closeDisabled) onClose(); }} />
       <div className="mdl" role="dialog" aria-modal="true" aria-label={title} style={{ width, maxWidth: "94vw" }}>
         <div className="mdl-head">
           <div className="mdl-title-wrap">
             <div className="mdl-title">{title}</div>
             {sub && <div className="mdl-sub">{sub}</div>}
           </div>
-          <button type="button" className="mdl-x" onClick={onClose} title="Close" aria-label="Close">
+          <button
+            type="button"
+            className="mdl-x"
+            disabled={closeDisabled}
+            onClick={() => { if (!closeDisabled) onClose(); }}
+            title="Close"
+            aria-label="Close"
+          >
             <Ic.X size={14} />
           </button>
         </div>

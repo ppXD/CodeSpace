@@ -277,6 +277,8 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             return;
         }
 
+        await TrySyncBuiltInDispatchStartedAsync(agentRunId, cancellationToken).ConfigureAwait(false);
+
         var claimedEpoch = owner.Epoch;
 
         using var observerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -491,7 +493,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             // already reaches a declared MCP server's tools). Drives BuildInvocation off the augmented task.
             var hardening = new SpecHardening(modelBaseUrl, modelProvider, workspaceProvision, brokeredCredential);
 
-            SandboxSpec BuildSpec(AgentTask built) => HardenSpec(harness.BuildInvocation(AugmentToolsForMcp(built, mcp, mcpWiring)) with { Mcp = mcpWiring }, built, hardening);
+            SandboxSpec BuildSpec(AgentTask built) => HardenSpec(harness.BuildInvocation(AugmentToolsForMcp(WithBoardAcceptanceCriteria(built), mcp, mcpWiring)) with { Mcp = mcpWiring }, built, hardening);
 
             var spec = BuildSpec(effectiveTask);
 
@@ -593,6 +595,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
             var launchNotices = await AppendLaunchNoticesAsync(owner, spec, said: null, cancellationToken).ConfigureAwait(false);
 
             var result = await RunHarnessAsync(runContext, cancellationToken).ConfigureAwait(false);
+            if (result == null) return;
             result = AgentRunBudget.Apply(effectiveTask, result, modelPrices);
 
             spendClaim = await SettleInvocationSpendAsync(spendClaim, result, effectiveTask, modelPrices, cancellationToken).ConfigureAwait(false);
@@ -716,6 +719,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
                 launchNotices = await AppendLaunchNoticesAsync(owner, reviseSpec, launchNotices, cancellationToken).ConfigureAwait(false);
 
                 var roundResult = await RunHarnessAsync(runContext with { Spec = reviseSpec, Task = reviseTask, SpoolKey = ReviseSpoolKey(agentRunId, round) }, cancellationToken).ConfigureAwait(false);
+                if (roundResult == null) return;
                 result = AgentRunBudget.Apply(reviseTask with { BudgetSpentUsd = result.CumulativeCostUsd }, roundResult, modelPrices) with { TokenUsage = SumTokenUsage(priorUsage, roundResult.TokenUsage), ReviseRounds = round };
 
                 spendClaim = await SettleInvocationSpendAsync(spendClaim, InvocationObservation(result, roundResult), reviseTask, modelPrices, cancellationToken).ConfigureAwait(false);
@@ -1559,6 +1563,30 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         }
 
         await TerminalizeHarnessExecutionAsync(teamId, runId, expectedEpoch, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal static AgentTask WithBoardAcceptanceCriteria(AgentTask task) =>
+        string.IsNullOrWhiteSpace(task.AcceptanceCriteria)
+            ? task
+            : task with
+            {
+                Goal = $"{task.Goal}\n\n## Acceptance Criteria\n{task.AcceptanceCriteria.Trim()}"
+            };
+
+    private async Task TrySyncBuiltInDispatchStartedAsync(Guid agentRunId, CancellationToken cancellationToken)
+    {
+        if (_scopeFactory == null) return;
+        try
+        {
+            using var syncScope = _scopeFactory.CreateScope();
+            var dispatchService = syncScope.ServiceProvider.GetService<Dispatch.IAgentDispatchService>();
+            if (dispatchService != null)
+                await dispatchService.SyncBuiltInDispatchAsync(agentRunId, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Built-in board dispatch start sync failed for run {RunId}; reconciler will retry", agentRunId);
+        }
     }
 
     /// <summary>Whether observed accounting leaves no honest budget for another physical CLI invocation. Exactly-at-cap stops only further calls; the already-produced result still proceeds to its normal terminal fold.</summary>
@@ -4844,7 +4872,7 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         }
     }
 
-    private async Task<AgentRunResult> RunHarnessAsync(HarnessRunContext context, CancellationToken cancellationToken)
+    private async Task<AgentRunResult?> RunHarnessAsync(HarnessRunContext context, CancellationToken cancellationToken)
     {
         await _runs.AssertOwnershipAsync(context.Owner, cancellationToken).ConfigureAwait(false);
         var folder = context.Harness.CreateFolder();   // BOUNDED: the harness's OWN reductions, not the run's events — a long run must not be able to exhaust the heap here
@@ -4902,6 +4930,12 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
         try
         {
             sandbox = await RunSandboxAsync(context, PersistLineAsync, PersistFrameAsync, new HarnessSinks(writer, native, CheckpointTickFor(context.Task, new SessionCheckpointTick(context.TeamId, context.Harness, context.Spec.WorkingDirectory, facts, context.Redactor))), cancellationToken).ConfigureAwait(false);
+        }
+        catch (AgentAuthorityDeniedException ex) when (context.Task.BoardWorkflowGeneration.HasValue)
+        {
+            await native.CloseAsync(null, context.WorkerFenceEpoch, cancellationToken).ConfigureAwait(false);
+            await CompleteAndNotifyAsync(context.Owner, context.TeamId, AuthorityRefusalResult(ex), cancellationToken).ConfigureAwait(false);
+            return null;
         }
         finally
         {
@@ -5031,6 +5065,12 @@ public sealed class AgentRunExecutor : IAgentRunExecutor, IScopedDependency
     private async Task<SandboxResult> RunSandboxAsync(HarnessRunContext context, Func<string, Task> persistLine, Func<SandboxOutputFrame, Task> persistFrame, HarnessSinks sinks, CancellationToken cancellationToken)
     {
         await _runs.AssertOwnershipAsync(context.Owner, cancellationToken).ConfigureAwait(false);
+        if (context.Task.BoardWorkflowGeneration.HasValue)
+        {
+            using var scope = _scopeFactory.CreateScope();
+            await scope.ServiceProvider.GetRequiredService<Authority.ExecutionAuthorityService>()
+                .EnsureAgentActionAsync(context.RunId, context.TeamId, cancellationToken).ConfigureAwait(false);
+        }
         if (context.Runner is ISandboxDurableRunner durable)
             return await RunDurableAsync(context, durable, persistFrame, sinks, cancellationToken).ConfigureAwait(false);
 

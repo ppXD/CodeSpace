@@ -73,6 +73,8 @@ public class RequestAuthorizationInventoryTests
         ["ReconcileAgentRunLogCapturesCommand"] = "reconciles exact durable AgentRun log-capture health in bounded lease/fence batches; it is dispatched only by the system recurring job and never acts for a user or changes an AgentRun outcome.",
         ["ResumeAbandonedArtifactTransfersCommand"] = "finishes artifact transfers whose worker died mid-flight, across every team, in bounded fence/lease batches; a parked transfer is unreachable to the team that started it, so this is a question no team can ask on its own behalf, and it starts nothing — it only completes or closes what a caller already began.",
         ["ReconcileRunDataManifestsCommand"] = "un-states the expectations of terminal runs whose producers declared more records than any of them accounted for, across every team, in bounded batches; whether a run's record was ever established is a question no team can ask on its own behalf, and it removes a claim rather than making one — no run can come out of it reading more complete than it went in.",
+        ["DeliverAgentDispatchEventsCommand"] = "only the system outbox job retries unacknowledged board events across teams using their stored destinations.",
+        ["ReconcileAgentDispatchesCommand"] = "only the system reconciler sweeps expired leases and mirrors built-in run states across teams without a user request.",
         ["ReconcileStuckAgentRunsCommand"] = "sweep",
         ["ReconcileStuckRunsCommand"] = "sweep",
         ["DistillLessonsCommand"] = "sweep",

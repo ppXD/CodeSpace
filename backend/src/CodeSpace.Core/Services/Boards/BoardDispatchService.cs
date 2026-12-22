@@ -189,6 +189,9 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
                 select new
                 {
                     c.ActiveLeaseId,
+                    c.DispatchManaged,
+                    c.CurrentExecutionRequestId,
+                    c.CurrentAgentRunId,
                     c.DeletedDate,
                     c.ArchivedAt,
                     BoardDeletedDate = b.DeletedDate,
@@ -199,6 +202,8 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
 
         if (cardState == null || cardState.DeletedDate != null || cardState.ArchivedAt != null || cardState.BoardDeletedDate != null || cardState.GroupDeletedDate != null)
             throw BoardException.Conflict("Board card is no longer active and its lease cannot be renewed.");
+        if (cardState.DispatchManaged || cardState.CurrentExecutionRequestId.HasValue || cardState.CurrentAgentRunId.HasValue)
+            throw BoardException.Conflict("Card is managed by WP5 dispatch and cannot be renewed via legacy lease API.");
         if (cardState.ActiveLeaseId != lease.Id)
             throw BoardException.Conflict("This lease no longer owns the card.");
 
@@ -261,6 +266,8 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
 
         if (card == null || card.ArchivedAt != null || boardState == null || boardState.BoardDeletedDate != null || boardState.GroupDeletedDate != null)
             throw BoardException.Conflict("Board card is no longer active and cannot accept progress updates.");
+        if (card.DispatchManaged || card.CurrentExecutionRequestId.HasValue || card.CurrentAgentRunId.HasValue)
+            throw BoardException.Conflict("Card is managed by WP5 dispatch and cannot accept legacy lease progress.");
         if (card.ActiveLeaseId != lease.Id)
             throw BoardException.Conflict("This lease no longer owns the card.");
 
@@ -341,6 +348,8 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
             .FirstOrDefaultAsync(c => c.Id == lease.CardId && c.TeamId == teamId && c.DeletedDate == null, cancellationToken)
             .ConfigureAwait(false)
             ?? throw BoardException.NotFound("Board card not found.");
+        if (card.DispatchManaged || card.CurrentExecutionRequestId.HasValue || card.CurrentAgentRunId.HasValue)
+            throw BoardException.Conflict("Card is managed by WP5 dispatch and cannot be released via legacy lease API.");
 
         var now = DateTimeOffset.UtcNow;
         var agentName = lease.AgentName ?? lease.ClientInstanceId;
@@ -407,6 +416,8 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
             var now = DateTimeOffset.UtcNow;
             if (lease.ExpiresAt <= now)
                 throw BoardException.Conflict("Lease has already expired and cannot be delivered.");
+            if (card.DispatchManaged || card.CurrentExecutionRequestId.HasValue || card.CurrentAgentRunId.HasValue)
+                throw BoardException.Conflict("Card is managed by WP5 dispatch and cannot be delivered via legacy lease API.");
             if (card.ActiveLeaseId != lease.Id)
                 throw BoardException.Conflict("This lease no longer owns the card and cannot deliver it.");
 
@@ -617,6 +628,9 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
                   AND c.archived_at IS NULL
                   AND c.deleted_date IS NULL
                   AND c.active_lease_id IS NULL
+                  AND c.dispatch_managed = FALSE
+                  AND c.current_execution_request_id IS NULL
+                  AND c.current_agent_run_id IS NULL
                   AND (@hasBoardFilter = FALSE OR c.board_id = ANY(@boardIds))
                   AND c.labels_jsonb <@ @agentLabels::jsonb
                   AND (c.assignee_user_id = @ownerUserId OR (@allowTeamPool = TRUE AND c.assignee_user_id IS NULL))
@@ -654,6 +668,9 @@ public sealed class BoardDispatchService : IBoardDispatchService, IScopedDepende
                 && c.ArchivedAt == null
                 && c.DeletedDate == null
                 && c.ActiveLeaseId == null
+                && !c.DispatchManaged
+                && c.CurrentExecutionRequestId == null
+                && c.CurrentAgentRunId == null
                 && liveBoardIds.Contains(c.BoardId));
 
         if (boardIds is { Length: > 0 })

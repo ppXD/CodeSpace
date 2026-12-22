@@ -22,7 +22,7 @@ namespace CodeSpace.Core.Services.Workflows.Engine;
 /// and a resume failure is logged rather than thrown back into the executor — the agent run already
 /// committed its terminal result, and the stuck-run reconciler is the backstop for a lost resume.
 /// </summary>
-public sealed class WorkflowResumeAgentRunCompletionNotifier : IAgentRunCompletionNotifier, IScopedDependency
+public sealed class WorkflowResumeAgentRunCompletionNotifier : IAgentRunCompletionNotifier, IAgentRunCompletionConsumer
 {
     private readonly CodeSpaceDbContext _db;
     private readonly IWorkflowResumeService _resumeService;

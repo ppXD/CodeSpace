@@ -1,5 +1,7 @@
+using System.Text.Json;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Dtos.Boards;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
@@ -26,6 +28,21 @@ internal static class BoardCardHydrator
         public long MaxSequence { get; set; }
     }
 
+    private sealed class CardLastWp5RunRow
+    {
+        public Guid CardId { get; set; }
+        public long? AssignmentRevision { get; set; }
+        public Guid? AgentDefinitionId { get; set; }
+        public string? AgentDefinitionName { get; set; }
+        public Guid? AgentInstanceId { get; set; }
+        public string AgentHostType { get; set; } = string.Empty;
+        public string? AgentInstanceSnapshotJson { get; set; }
+    }
+
+    private sealed record SnapshotNames(string? DisplayName, string? AgentDefinitionName);
+
+    private static readonly JsonSerializerOptions SnapshotJsonOptions = new(JsonSerializerDefaults.Web);
+
     internal static async Task<IReadOnlyList<BoardCardDto>> HydrateAsync(
         CodeSpaceDbContext db,
         Guid teamId,
@@ -39,6 +56,7 @@ internal static class BoardCardHydrator
         var repoIds = cards.Where(c => c.RepositoryId.HasValue).Select(c => c.RepositoryId!.Value).Distinct().ToList();
         var userIds = cards.Where(c => c.AssigneeUserId.HasValue).Select(c => c.AssigneeUserId!.Value).Distinct().ToList();
         var leaseIds = cards.Where(c => c.ActiveLeaseId.HasValue).Select(c => c.ActiveLeaseId!.Value).Distinct().ToList();
+        var instanceIds = cards.Where(c => c.TargetAgentInstanceId.HasValue).Select(c => c.TargetAgentInstanceId!.Value).Distinct().ToList();
 
         var leases = leaseIds.Count == 0
             ? new Dictionary<Guid, BoardCardLease>()
@@ -56,6 +74,32 @@ internal static class BoardCardHydrator
         // at most one row per card using idx_board_card_lease_card instead of loading full history.
         var cardsWithoutActiveLease = cards.Where(c => !c.ActiveLeaseId.HasValue).Select(c => c.Id).Distinct().ToArray();
         var lastAgentByCard = await LoadLastAgentByCardAsync(db, teamId, cardsWithoutActiveLease, cancellationToken).ConfigureAwait(false);
+
+        var wp5CardsWithoutActiveLease = cards
+            .Where(c => c.DispatchManaged && !c.ActiveLeaseId.HasValue)
+            .Select(c => c.Id)
+            .Distinct()
+            .ToArray();
+        var lastWp5RunByCard = await LoadLastWp5RunByCardAsync(db, teamId, wp5CardsWithoutActiveLease, cancellationToken).ConfigureAwait(false);
+        foreach (var run in lastWp5RunByCard.Values)
+        {
+            if (run.AgentInstanceId.HasValue && !instanceIds.Contains(run.AgentInstanceId.Value))
+                instanceIds.Add(run.AgentInstanceId.Value);
+        }
+
+        var instances = instanceIds.Count == 0
+            ? new Dictionary<Guid, (string? DisplayName, Guid? OwnerUserId, string? HostAppName, string Harness)>()
+            : (await db.AgentInstance.AsNoTracking()
+                .Where(i => i.TeamId == teamId && instanceIds.Contains(i.Id))
+                .Select(i => new { i.Id, i.DisplayName, i.OwnerUserId, i.HostAppName, i.Harness })
+                .ToListAsync(cancellationToken).ConfigureAwait(false))
+                .ToDictionary(i => i.Id, i => (i.DisplayName, i.OwnerUserId, i.HostAppName, i.Harness));
+
+        foreach (var instance in instances.Values)
+        {
+            if (instance.OwnerUserId.HasValue && !userIds.Contains(instance.OwnerUserId.Value))
+                userIds.Add(instance.OwnerUserId.Value);
+        }
 
         // Single batch aggregation for unread watermark tracking on the board list. When the caller already
         // projected LatestEventSequence in the same SQL snapshot as the BoardCard row (e.g. GetCardAsync for
@@ -96,6 +140,35 @@ internal static class BoardCardHydrator
                 .Where(u => userIds.Contains(u.Id))
                 .ToDictionaryAsync(u => u.Id, u => u.Name, cancellationToken).ConfigureAwait(false);
 
+        string? ResolveInstanceDisplayName(Guid instanceId)
+        {
+            if (!instances.TryGetValue(instanceId, out var instance)) return null;
+            if (!string.IsNullOrWhiteSpace(instance.DisplayName)) return instance.DisplayName;
+            var ownerName = instance.OwnerUserId.HasValue
+                ? users.GetValueOrDefault(instance.OwnerUserId.Value)
+                : null;
+            var appName = !string.IsNullOrWhiteSpace(instance.HostAppName) ? instance.HostAppName : instance.Harness;
+            return $"{(string.IsNullOrWhiteSpace(ownerName) ? "成员" : ownerName)}·{appName}";
+        }
+
+        string? ResolveWp5LastAgentName(Guid cardId)
+        {
+            if (!lastWp5RunByCard.TryGetValue(cardId, out var run)) return null;
+            var snapshotName = TryReadSnapshotNames(run.AgentInstanceSnapshotJson)?.DisplayName;
+            if (!string.IsNullOrWhiteSpace(snapshotName)) return snapshotName.Trim();
+            if (run.AgentInstanceId.HasValue)
+            {
+                var instanceName = ResolveInstanceDisplayName(run.AgentInstanceId.Value);
+                if (!string.IsNullOrWhiteSpace(instanceName)) return instanceName;
+            }
+            return run.AgentHostType switch
+            {
+                AgentHostTypes.BuiltIn => "内置执行端",
+                AgentHostTypes.Cloud => "云端执行端",
+                _ => "执行端",
+            };
+        }
+
         return cards.Select(c =>
         {
             BoardCardLeaseDto? activeLeaseDto = null;
@@ -120,7 +193,14 @@ internal static class BoardCardHydrator
 
             var lastAgentName = activeLeaseDto != null
                 ? (activeLeaseDto.AgentName ?? activeLeaseDto.ClientInstanceId)
-                : lastAgentByCard.GetValueOrDefault(c.Id);
+                : (c.DispatchManaged
+                    ? ResolveWp5LastAgentName(c.Id) ?? lastAgentByCard.GetValueOrDefault(c.Id)
+                    : lastAgentByCard.GetValueOrDefault(c.Id));
+
+            var definitionRun = c.DispatchMode == AgentDispatchTargetModes.Builtin
+                && lastWp5RunByCard.TryGetValue(c.Id, out var latest)
+                && latest.AssignmentRevision == c.AssignmentRevision && latest.AgentDefinitionId.HasValue
+                ? latest : null;
 
             return new BoardCardDto
             {
@@ -145,6 +225,18 @@ internal static class BoardCardHydrator
                 AssigneeUserName = c.AssigneeUserId.HasValue ? users.GetValueOrDefault(c.AssigneeUserId.Value) : null,
                 ActiveLeaseId = c.ActiveLeaseId,
                 ActiveLease = activeLeaseDto,
+                DispatchManaged = c.DispatchManaged,
+                CurrentExecutionRequestId = c.CurrentExecutionRequestId,
+                AssignmentRevision = c.AssignmentRevision,
+                DispatchMode = c.DispatchMode,
+                AgentDefinitionId = definitionRun?.AgentDefinitionId,
+                AgentDefinitionName = definitionRun?.AgentDefinitionName,
+                TargetAgentInstanceId = c.TargetAgentInstanceId,
+                TargetAgentInstanceName = c.TargetAgentInstanceId.HasValue
+                    ? ResolveInstanceDisplayName(c.TargetAgentInstanceId.Value)
+                    : null,
+                DispatchDeadlineAt = c.DispatchDeadlineAt,
+                CurrentAgentRunId = c.CurrentAgentRunId,
                 LastAgentName = lastAgentName,
                 LatestEventSequence = latestEventSeqByCard.GetValueOrDefault(c.Id),
                 DeliveredAt = c.DeliveredAt,
@@ -194,6 +286,82 @@ internal static class BoardCardHydrator
         return list
             .GroupBy(l => l.CardId)
             .ToDictionary(g => g.Key, g => g.First().AgentName ?? g.First().ClientInstanceId);
+    }
+
+    private static async Task<Dictionary<Guid, CardLastWp5RunRow>> LoadLastWp5RunByCardAsync(
+        CodeSpaceDbContext db,
+        Guid teamId,
+        Guid[] cardIds,
+        CancellationToken cancellationToken)
+    {
+        if (cardIds.Length == 0) return new Dictionary<Guid, CardLastWp5RunRow>();
+
+        if (db.Database.IsNpgsql())
+        {
+            const string sql = """
+                SELECT DISTINCT ON (d.source_id)
+                       d.source_id AS card_id,
+                       d.assignment_revision,
+                       r.agent_definition_id,
+                       CASE WHEN jsonb_typeof(r.task_jsonb -> 'agentDefinitionName') = 'string'
+                            THEN r.task_jsonb ->> 'agentDefinitionName' END AS agent_definition_name,
+                       COALESCE(r.agent_instance_id, d.agent_instance_id) AS agent_instance_id,
+                       r.agent_host_type AS agent_host_type,
+                       r.agent_instance_snapshot_jsonb::text AS agent_instance_snapshot_json
+                FROM agent_run_dispatch d
+                JOIN agent_run r ON r.id = d.agent_run_id AND r.team_id = d.team_id
+                WHERE d.team_id = @teamId
+                  AND d.source_kind = @sourceKind
+                  AND d.source_id = ANY(@cardIds)
+                ORDER BY d.source_id, d.assignment_revision DESC NULLS LAST, d.created_at DESC, d.agent_run_id DESC
+                """;
+            var rows = await db.Database
+                .SqlQueryRaw<CardLastWp5RunRow>(sql,
+                    new NpgsqlParameter("teamId", teamId),
+                    new NpgsqlParameter("sourceKind", AgentDispatchSourceKinds.BoardCard),
+                    new NpgsqlParameter("cardIds", cardIds))
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            return rows.ToDictionary(r => r.CardId, r => r);
+        }
+
+        var list = await (from d in db.AgentRunDispatch.AsNoTracking()
+            join r in db.AgentRun.AsNoTracking() on d.AgentRunId equals r.Id
+            where d.TeamId == teamId
+                && r.TeamId == teamId
+                && d.SourceKind == AgentDispatchSourceKinds.BoardCard
+                && cardIds.Contains(d.SourceId)
+            orderby d.AssignmentRevision descending, d.CreatedAt descending, d.AgentRunId descending
+            select new CardLastWp5RunRow
+            {
+                CardId = d.SourceId,
+                AssignmentRevision = d.AssignmentRevision,
+                AgentDefinitionId = r.AgentDefinitionId,
+                AgentDefinitionName = r.AgentDefinitionId.HasValue ? ReadDefinitionName(r.TaskJson) : null,
+                AgentInstanceId = r.AgentInstanceId ?? d.AgentInstanceId,
+                AgentHostType = r.AgentHostType,
+                AgentInstanceSnapshotJson = r.AgentInstanceSnapshotJson,
+            })
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return list
+            .GroupBy(r => r.CardId)
+            .ToDictionary(g => g.Key, g => g.First());
+    }
+
+    private static string? ReadDefinitionName(string taskJson) => TryReadSnapshotNames(taskJson)?.AgentDefinitionName;
+
+    private static SnapshotNames? TryReadSnapshotNames(string? snapshotJson)
+    {
+        if (string.IsNullOrWhiteSpace(snapshotJson)) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<SnapshotNames>(snapshotJson, SnapshotJsonOptions);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private static async Task<Dictionary<Guid, long>> LoadLatestEventSeqByCardAsync(

@@ -1,5 +1,5 @@
 import { Outlet } from "@tanstack/react-router";
-import { waitFor } from "@testing-library/react";
+import { screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { MeResponse, MeTeam } from "@/api/types";
@@ -7,6 +7,7 @@ import { renderRoute, stubFetch } from "@/test/route-harness";
 import { validateAgentsSearch } from "./_app.teams.$teamSlug.agents.index";
 
 vi.mock("@/components/AppShell", () => ({ AppShell: () => <Outlet /> }));
+vi.mock("@/components/agents/AgentLearningTrendPanel", () => ({ AgentLearningTrendPanel: () => null }));
 
 /**
  * The Agents roster's view — search text, origin tab and stats window — is deep-linkable (?q=&origin=&window=)
@@ -34,6 +35,15 @@ describe("agents roster deep-link", () => {
     // validator coerces back to a string — asserted directly in the whitelist tests below.
     expect(router.state.location.search).toMatchObject({ origin: "Imported", q: "foo" });
     expect(String(router.state.location.search.window)).toBe("30");
+  });
+
+  it("does not render nested Roles / Agent instances section tabs", async () => {
+    stubFetch({ "/api/users/me": me, "/api/agents": [] });
+    await renderRoute("/teams/acme/agents");
+    await screen.findByRole("heading", { level: 1, name: "Agents" });
+    expect(screen.queryByRole("navigation", { name: "Agents" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Agent instances" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Roles" })).toBeNull();
   });
 
   describe("validateAgentsSearch whitelist", () => {

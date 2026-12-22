@@ -38,6 +38,9 @@ public class BoardCardConfiguration : IEntityTypeConfiguration<BoardCard>
         builder.Property(c => c.LabelsJson).HasColumnName("labels_jsonb").HasColumnType("jsonb");
         builder.Property(c => c.SourceType).HasMaxLength(64);
         builder.Property(c => c.SourceId).HasMaxLength(256);
+        builder.Property(c => c.DispatchMode).HasMaxLength(32);
+        builder.Property(c => c.DispatchCommitSha).HasMaxLength(128);
+        builder.Property(c => c.DispatchClosedReason).HasMaxLength(64);
         builder.Property(c => c.Xmin)
             .HasColumnName("xmin")
             .HasColumnType("xid")

@@ -2,6 +2,7 @@ using System.Reflection;
 using DbUp;
 using DbUp.Engine;
 using DbUp.ScriptProviders;
+using DbUp.Support;
 using Npgsql;
 
 namespace CodeSpace.Core.Persistence.Db;
@@ -89,7 +90,10 @@ public class DbUpRunner
     /// scripts at all, and finding each one twice under two provider-specific names.
     /// </summary>
     public static IReadOnlyList<string> DiscoverScriptNames() =>
-        new DbUpRunner(string.Empty).BuildEngine().GetDiscoveredScripts().Select(script => script.Name).ToList();
+        JournaledScripts(new DbUpRunner(string.Empty).BuildEngine()).Select(script => script.Name).ToList();
+
+    private static IEnumerable<SqlScript> JournaledScripts(UpgradeEngine engine) =>
+        engine.GetDiscoveredScripts().Where(script => script.SqlScriptOptions.ScriptType == ScriptType.RunOnce);
 
     private UpgradeEngine BuildEngine()
     {
@@ -100,6 +104,17 @@ public class DbUpRunner
             .WithScriptsFromFileSystem(
                 Path.Combine(assemblyLocation, ScriptFolder),
                 new FileSystemScriptOptions { IncludeSubDirectories = true })
+            // 看板可能晚于 0266 部署。每轮迁移末尾检查，已安装时不再对卡片表加 DDL 锁。
+            .WithScript("ensure_board_dispatch.sql", """
+                SELECT wp5_install_board_dispatch()
+                WHERE to_regclass('board_card') IS NOT NULL
+                  AND (NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('board_card')
+                                   AND attname = 'dispatch_managed' AND NOT attisdropped)
+                       OR NOT EXISTS (SELECT FROM pg_constraint WHERE conrelid = to_regclass('board_card')
+                                      AND conname = 'ck_board_card_dispatch_lease_exclusive')
+                       OR (SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('board_card')
+                           AND tgname IN ('trg_board_card_dispatch_guard', 'trg_board_card_dispatch_sync')) < 2)
+                """, new SqlScriptOptions { ScriptType = ScriptType.RunAlways, RunGroupOrder = int.MaxValue })
             // Disable $variable$ substitution — our PBKDF2 hash format uses '$' as a
             // section separator (pbkdf2$sha256$iter$salt$digest) and DbUp would otherwise
             // try to expand "$sha256$" as a variable lookup and abort.
@@ -125,9 +140,7 @@ public class DbUpRunner
     /// </summary>
     private static void EnsureScriptsWereFound(UpgradeEngine engine)
     {
-        var discovered = engine.GetDiscoveredScripts().Count;
-
-        if (discovered > 0) return;
+        if (JournaledScripts(engine).Any()) return;
 
         throw new InvalidOperationException(
             $"DbUp found no migration scripts. Expected them beside the assembly in '{ScriptFolder}' or embedded in " +
