@@ -1,9 +1,11 @@
 using System.Net;
 using System.Net.Http.Json;
 using CodeSpace.E2ETests.Infrastructure;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Shouldly;
 
 namespace CodeSpace.E2ETests.Auth;
@@ -55,9 +57,13 @@ public sealed class UnroutedRequestE2ETests : IClassFixture<TaskLaunchApiFactory
     [Fact]
     public async Task The_openapi_document_is_not_registered()
     {
-        var response = await _factory.CreateClient().GetAsync("/openapi/v1.json");
+        var routes = _factory.Services.GetRequiredService<EndpointDataSource>().Endpoints
+            .OfType<RouteEndpoint>()
+            .Select(endpoint => endpoint.RoutePattern.RawText)
+            .Where(route => route?.Contains("openapi", StringComparison.OrdinalIgnoreCase) == true)
+            .ToArray();
 
-        response.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+        routes.ShouldBeEmpty();
     }
 
     /// <summary>
