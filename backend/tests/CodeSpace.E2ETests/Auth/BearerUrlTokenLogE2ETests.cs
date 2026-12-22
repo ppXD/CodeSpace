@@ -170,7 +170,7 @@ public sealed class BearerUrlTokenLogE2ETests
         }
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/invitations/{token}/accept is commented out.")]
+    [Fact]
     public async Task Every_route_that_binds_a_credential_looking_parameter_is_redacted_from_the_log()
     {
         // The redaction is keyed on the route parameter's NAME. A new route that names a credential anything else would be
@@ -185,7 +185,7 @@ public sealed class BearerUrlTokenLogE2ETests
             var templates = credentialShaped.Select(r => r.RoutePattern.RawText).ToList();
 
             templates.ShouldContain("api/invitations/{token}");
-            templates.ShouldContain("api/invitations/{token}/accept");
+            templates.ShouldNotContain("api/invitations/{token}/accept");
             templates.ShouldContain("api/auth/reset-password/{token}");
             templates.ShouldContain("api/workflows/callbacks/{token:length(32)}");
 

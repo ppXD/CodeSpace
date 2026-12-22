@@ -15,21 +15,21 @@ public sealed class WorkflowExternalTriggersController(IMediator mediator) : Con
         var result = await mediator.Send(query, cancellationToken).ConfigureAwait(false);
         return result == null ? NotFound() : Ok(result);
     }
-    
-    // [HttpGet("{triggerId:guid}/key")]
-    // public async Task<IActionResult> Reveal([FromRoute] Guid triggerId, CancellationToken cancellationToken)
-    // {
-    //     Response.Headers.CacheControl = "private, no-store";
-    //     var key = await mediator.Send(new RevealExternalTriggerKeyCommand { TriggerId = triggerId }, cancellationToken).ConfigureAwait(false);
-    //     return Ok(new { key });
-    // }
-    //
-    // [HttpPost("{triggerId:guid}/rotate-key")]
-    // public async Task<IActionResult> Rotate([FromRoute] Guid triggerId, CancellationToken cancellationToken)
-    // {
-    //     Response.Headers.CacheControl = "private, no-store";
-    //     var key = await mediator.Send(new RotateExternalTriggerKeyCommand { TriggerId = triggerId }, cancellationToken).ConfigureAwait(false);
-    //     return Ok(new { key });
-    // }
+
+    [HttpGet("{triggerId:guid}/key")]
+    public async Task<IActionResult> Reveal([FromRoute] Guid triggerId, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var key = await mediator.Send(new RevealExternalTriggerKeyCommand { TriggerId = triggerId }, cancellationToken).ConfigureAwait(false);
+        return Ok(new { key });
+    }
+
+    [HttpPost("{triggerId:guid}/rotate-key")]
+    public async Task<IActionResult> Rotate([FromRoute] Guid triggerId, CancellationToken cancellationToken)
+    {
+        Response.Headers.CacheControl = "private, no-store";
+        var key = await mediator.Send(new RotateExternalTriggerKeyCommand { TriggerId = triggerId }, cancellationToken).ConfigureAwait(false);
+        return Ok(new { key });
+    }
 
 }

@@ -70,7 +70,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         payload.GetProperty("triggers").EnumerateArray().ShouldBeEmpty();
     }
 
-    [Fact(Skip = "Temporarily disabled while the external-trigger key reveal and rotation routes are commented out.")]
+    [Fact]
     public async Task Management_reveals_and_rotates_without_changing_the_endpoint()
     {
         var seed = await SeedAsync();
@@ -93,7 +93,7 @@ public sealed class ExternalTriggerEndpointE2ETests(WebhookApiFactory factory) :
         newUrl.StatusCode.ShouldBe(HttpStatusCode.Accepted);
     }
 
-    [Theory(Skip = "Temporarily disabled while GET /api/workflows/external-triggers/{triggerId}/key and POST /api/workflows/external-triggers/{triggerId}/rotate-key are commented out.")]
+    [Theory]
     [InlineData("key", "GET")]
     [InlineData("rotate-key", "POST")]
     public async Task Management_is_team_scoped_and_denies_viewers(string action, string method)

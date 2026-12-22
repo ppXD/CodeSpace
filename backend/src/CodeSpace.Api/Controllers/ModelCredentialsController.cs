@@ -22,20 +22,20 @@ public class ModelCredentialsController : ControllerBase
         return Ok(result);
     }
 
-    // [HttpPost]
-    // public async Task<IActionResult> Add([FromBody] AddModelCredentialCommand command, CancellationToken cancellationToken)
-    // {
-    //     var id = await _mediator.Send(command, cancellationToken).ConfigureAwait(false);
-    //     return Ok(new { id });
-    // }
-    //
-    // [HttpPut("{credentialId:guid}")]
-    // public async Task<IActionResult> Update([FromRoute] Guid credentialId, [FromBody] UpdateModelCredentialCommand command, CancellationToken cancellationToken)
-    // {
-    //     // Route id is authoritative; merge into the command so the body can't target a different credential.
-    //     var id = await _mediator.Send(command with { Id = credentialId }, cancellationToken).ConfigureAwait(false);
-    //     return Ok(new { id });
-    // }
+    [HttpPost]
+    public async Task<IActionResult> Add([FromBody] AddModelCredentialCommand command, CancellationToken cancellationToken)
+    {
+        var id = await _mediator.Send(command, cancellationToken).ConfigureAwait(false);
+        return Ok(new { id });
+    }
+
+    [HttpPut("{credentialId:guid}")]
+    public async Task<IActionResult> Update([FromRoute] Guid credentialId, [FromBody] UpdateModelCredentialCommand command, CancellationToken cancellationToken)
+    {
+        // Route id is authoritative; merge into the command so the body can't target a different credential.
+        var id = await _mediator.Send(command with { Id = credentialId }, cancellationToken).ConfigureAwait(false);
+        return Ok(new { id });
+    }
 
     [HttpPost("{credentialId:guid}/revoke")]
     public async Task<IActionResult> Revoke([FromRoute] Guid credentialId, CancellationToken cancellationToken)

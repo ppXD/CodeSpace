@@ -33,7 +33,7 @@ public sealed class ModelKeyExposureE2ETests : IClassFixture<TaskLaunchApiFactor
         _tenants = new TenantHarness(factory);
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/model-credentials and PUT /api/model-credentials/{credentialId} are commented out.")]
+    [Fact]
     public async Task An_admin_cannot_repoint_a_credential_to_take_its_key_somewhere_else()
     {
         var key = Canary("OWNER-KEY");
@@ -60,7 +60,7 @@ public sealed class ModelKeyExposureE2ETests : IClassFixture<TaskLaunchApiFactor
         attacker.Requests.ShouldAllBe(head => !head.Contains(key), "the new endpoint only ever sees the key entered with the move");
     }
 
-    [Theory(Skip = "Temporarily disabled while POST /api/model-credentials is commented out.")]
+    [Theory]
     [InlineData(TeamRole.Owner)]
     [InlineData(TeamRole.Admin)]
     [InlineData(TeamRole.Member)]
@@ -81,7 +81,7 @@ public sealed class ModelKeyExposureE2ETests : IClassFixture<TaskLaunchApiFactor
         JsonSerializer.Deserialize<ModelCredentialSummary[]>(body, Json)!.ShouldHaveSingleItem().BaseUrl.ShouldBe("https://***:***@gw.example/v1?api-key=***&api-version=2024-01-01");
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/model-credentials and PUT /api/model-credentials/{credentialId} are commented out.")]
+    [Fact]
     public async Task An_edit_form_that_sends_back_what_it_was_shown_keeps_the_stored_url()
     {
         var stored = $"https://svc:{Canary("URL-PASSWORD")}@gw.example/v1";
@@ -95,7 +95,7 @@ public sealed class ModelKeyExposureE2ETests : IClassFixture<TaskLaunchApiFactor
         (await _tenants.DbAsync(db => db.ModelCredential.AsNoTracking().SingleAsync(c => c.Id == id))).BaseUrl.ShouldBe(stored, "the masked round-trip keeps the credentials the platform needs to reach the gateway");
     }
 
-    [Fact(Skip = "Temporarily disabled while POST /api/model-credentials is commented out.")]
+    [Fact]
     public async Task A_viewer_reads_a_failed_run_without_the_key_the_gateway_echoed()
     {
         var key = Canary("RUN-KEY");
