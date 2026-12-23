@@ -12,6 +12,19 @@ interface InstanceEntry {
   items: AgentInstanceDto[];
 }
 
+function resolveGroupLabel(bucket: AgentInstanceDto[], key: string): string {
+  const connected = bucket.find((item) => item.lastSeenAt && item.deviceLabel?.trim());
+  if (connected?.deviceLabel?.trim()) return connected.deviceLabel.trim();
+
+  const nonFallback = bucket.find((item) => {
+    const label = item.deviceLabel?.trim();
+    return Boolean(label && label !== item.id.slice(-6));
+  });
+  if (nonFallback?.deviceLabel?.trim()) return nonFallback.deviceLabel.trim();
+
+  return bucket.find((item) => item.deviceLabel?.trim())?.deviceLabel?.trim() || key;
+}
+
 function buildEntries(items: AgentInstanceDto[]): InstanceEntry[] {
   const counts = new Map<string, number>();
   for (const item of items) {
@@ -31,13 +44,17 @@ function buildEntries(items: AgentInstanceDto[]): InstanceEntry[] {
         entries.push({
           kind: "group",
           key,
-          label: item.deviceLabel || key,
           items: bucket,
         });
       }
       bucket.push(item);
     } else {
       entries.push({ kind: "flat", key: item.id, items: [item] });
+    }
+  }
+  for (const entry of entries) {
+    if (entry.kind === "group") {
+      entry.label = resolveGroupLabel(entry.items, entry.key);
     }
   }
   return entries;

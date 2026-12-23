@@ -2685,9 +2685,9 @@ public sealed class AgentInstanceBoardDispatchFlowTests : IClassFixture<Postgres
             team, boardId, 3, "Untagged instance card", "Goal 3", "[]", null,
             "ExternalConfirm", DateTimeOffset.UtcNow, ct);
 
-        await DispatchRequiredAsync(team, untaggedMemberCard, AgentDispatchTargetModes.Member, team.Owner, null, ct);
-        await DispatchRequiredAsync(team, taggedMemberCard, AgentDispatchTargetModes.Member, team.Owner, null, ct);
-        await DispatchRequiredAsync(team, untaggedInstanceCard, AgentDispatchTargetModes.Instance, null, specialist.InstanceId, ct);
+        var untaggedDispatch = await DispatchRequiredAsync(team, untaggedMemberCard, AgentDispatchTargetModes.Member, team.Owner, null, ct);
+        var taggedDispatch = await DispatchRequiredAsync(team, taggedMemberCard, AgentDispatchTargetModes.Member, team.Owner, null, ct);
+        var instanceDispatch = await DispatchRequiredAsync(team, untaggedInstanceCard, AgentDispatchTargetModes.Instance, null, specialist.InstanceId, ct);
 
         var tasks = await team.Send(new ListAgentInstanceBoardTasksQuery(specialist.InstanceId, boardId, null, 20));
         var byCard = tasks.Items.ToDictionary(x => x.CardId);
@@ -2696,5 +2696,33 @@ public sealed class AgentInstanceBoardDispatchFlowTests : IClassFixture<Postgres
         byCard[untaggedMemberCard].IneligibleReason.ShouldBe(BoardDispatchEligibility.LabelMismatch);
         byCard[taggedMemberCard].CanClaim.ShouldBeTrue();
         byCard[untaggedInstanceCard].CanClaim.ShouldBeTrue();
+
+        // CheckClaimAsync and ListPendingNotificationsAsync enforce the same requireLabelMatch rule.
+        var verified = await VerifyDeviceAsync(specialist.RawToken!, ct);
+        using var scope = _fixture.BeginScope();
+        var lifecycle = scope.Resolve<BoardDispatchLifecycleService>();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+
+        var notifications = await lifecycle.ListPendingNotificationsAsync(verified, null, ct);
+        notifications.Ids.ShouldNotContain(untaggedDispatch.ExecutionRequestId);
+        notifications.Ids.ShouldContain(taggedDispatch.ExecutionRequestId);
+        notifications.Ids.ShouldContain(instanceDispatch.ExecutionRequestId);
+
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        var untaggedClaim = await lifecycle.CheckClaimAsync(
+            new AgentInstanceEligibilityQuery(verified, untaggedDispatch.ExecutionRequestId, AgentClaimModes.Auto), ct);
+        untaggedClaim.Assignment.ShouldBeNull();
+        untaggedClaim.Error.ShouldBe(BoardDispatchEligibility.LabelMismatch);
+
+        var taggedClaim = await lifecycle.CheckClaimAsync(
+            new AgentInstanceEligibilityQuery(verified, taggedDispatch.ExecutionRequestId, AgentClaimModes.Auto), ct);
+        taggedClaim.Error.ShouldBeNull();
+        taggedClaim.Assignment.ShouldNotBeNull();
+
+        var instanceClaim = await lifecycle.CheckClaimAsync(
+            new AgentInstanceEligibilityQuery(verified, instanceDispatch.ExecutionRequestId, AgentClaimModes.Auto), ct);
+        instanceClaim.Error.ShouldBeNull();
+        instanceClaim.Assignment.ShouldNotBeNull();
+        await tx.RollbackAsync(ct);
     }
 }

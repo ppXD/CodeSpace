@@ -12,12 +12,12 @@ Status: implemented
 
 - 放开 `ck_agent_instance_client_identity` 对 `client` 实例 `display_name IS NULL` 的限制，改为 `display_name IS NULL OR btrim(display_name) <> ''`；未填写时投影与运行快照仍回退到 `用户名·HostAppName`。
 - 新增可选列 `description`（`VARCHAR(500)`，非空时禁止纯空白）、`host_device_key`（`VARCHAR(128)`，非空时禁止纯空白，建部分索引 `ix_agent_instance_team_device` 用于按设备归组展示）、`require_label_match`（`BOOLEAN NOT NULL DEFAULT FALSE`）以及 `profile_summary_jsonb`（`JSONB NOT NULL DEFAULT '{}'::jsonb`，仅保存 `skillNames` 与 `mcpServerNames` 两个去重字符串数组）。
-- `profile_summary_jsonb` 只存非敏感能力名称摘要，不得包含本机仓库路径、MCP 启动命令/参数/环境变量、凭据或密钥。`AgentInstanceProfileMetadata` 统一负责文本裁剪、长度/NUL 校验、能力摘要去重与序列化/解析。
-- `RegisterAgentInstanceCommand` 与 `ChangeAgentInstanceStateCommand`（`settings` 动作）均支持上述字段。`settings` 对可空文本字段采用三态语义：`null` 保持不变，空串或纯空白清空为 `null`，非空写入裁剪后的值；`capabilitiesSummary` 传入时整体替换。
-- `AgentInstanceProjection` 与 `AgentInstanceDto` 返回 `description`、`hostDeviceKey`、`capabilitiesSummary`（为空时省略）以及 `requireLabelMatch`；`AgentRunService.CreateExternalAsync` 在生成 `agent_instance_snapshot_jsonb` 时优先冻结 `instance.DisplayName`，再回退到默认名称。
+- `profile_summary_jsonb` 只存非敏感能力名称摘要，不得包含本机仓库路径、MCP 启动命令/参数/环境变量、凭据或密钥。`AgentInstanceProfileMetadata` 统一负责文本裁剪、长度/NUL 校验、能力摘要输入上限（`MaxCapabilityInputItems`）、去重、无序集合判等与序列化/解析，避免重排同集合引发无效 `Version` 递增。
+- `RegisterAgentInstanceCommand` 仅在首次创建实例时写入上述元数据；命中已有未撤销绑定时返回 `Existing`、不覆盖已存元数据。后续更新与清空统一走 `ChangeAgentInstanceStateCommand`（`PATCH /api/agent-instances/{id}/settings`），对可空文本字段采用三态语义：`null` 保持不变，空串或纯空白清空为 `null`，非空写入裁剪后的值；`capabilitiesSummary` 为 `null` 时保持不变，传入对象时整体替换。
+- `AgentInstanceProjection` 与 `AgentInstanceDto` 返回 `description`、`hostDeviceKey`、`capabilitiesSummary`（为空时省略）以及 `requireLabelMatch`；`AgentRunService.CreateExternalAsync` 在生成 `agent_instance_snapshot_jsonb` 时优先冻结非空白的 `instance.DisplayName`，空白时 `client` 回退 `用户名·HostAppName`、`cloud` 回退 `云端执行端`。
 - `BoardDispatchEligibility.Evaluate` 仅在 `Member` 模式且卡片无标签时检查 `instance.RequireLabelMatch`：若为 `true` 则返回 `LabelMismatch`，避免无标签卡片被专职角色抢单。卡片带标签时仍按原有标签子集规则校验；显式 `Instance` 派工不受 `RequireLabelMatch` 限制。
 
-前端执行端列表保持单一 `role="list"` 结构，当两个及以上实例共享非空 `hostDeviceKey` 时在同一列表内渲染设备分组头并展示角色描述与能力数量；详情页展示角色描述、`Member dispatch` 约束与只读 `Capabilities` 卡片；看板派工弹框的 `Instance` 选择器补充展示描述与能力摘要。
+前端执行端列表保持单一 `role="list"` 结构，当两个及以上实例共享非空 `hostDeviceKey` 时在同一列表内渲染设备分组头（优先选用已上报心跳实例的 `deviceLabel`，避免较新未连接实例的 6 位短 ID 覆盖整组名称）并展示角色描述与能力数量；详情页展示角色描述、`Member dispatch` 约束与只读 `Capabilities` 卡片；看板派工弹框的 `Instance` 选择器补充展示描述、能力摘要与可见的 `#label`（沿用既有权限边界，非 owner/admin 选择他人实例时不暴露 `#label`）。
 
 相关决策参见 [agent-instance-dispatch](./2026-12-14-agent-instance-dispatch.md) 与 [board-agent-definition](../feature/2026-12-21-board-agent-definition.md)。
 

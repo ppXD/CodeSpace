@@ -10,6 +10,7 @@ public static class AgentInstanceProfileMetadata
     public const int MaxDescriptionLength = 500;
     public const int MaxHostDeviceKeyLength = 128;
     public const int MaxCapabilityItems = 50;
+    public const int MaxCapabilityInputItems = MaxCapabilityItems * 4;
     public const int MaxCapabilityNameLength = 128;
 
     public static string? NormalizeOptionalText(string? value, int maxLength)
@@ -50,8 +51,15 @@ public static class AgentInstanceProfileMetadata
         var right = ParseSummary(rightJson);
         if (left is null && right is null) return true;
         if (left is null || right is null) return false;
-        return left.SkillNames.SequenceEqual(right.SkillNames, StringComparer.Ordinal)
-            && left.McpServerNames.SequenceEqual(right.McpServerNames, StringComparer.Ordinal);
+        return SetEquals(left.SkillNames, right.SkillNames)
+            && SetEquals(left.McpServerNames, right.McpServerNames);
+    }
+
+    private static bool SetEquals(IReadOnlyList<string> left, IReadOnlyList<string> right)
+    {
+        if (left.Count != right.Count) return false;
+        if (left.Count == 0) return true;
+        return new HashSet<string>(left, StringComparer.Ordinal).SetEquals(right);
     }
 
     public static AgentInstanceCapabilitiesSummary? ParseSummary(string? json)
@@ -82,8 +90,10 @@ public static class AgentInstanceProfileMetadata
     private static IReadOnlyList<string> NormalizeNameList(IReadOnlyList<string>? values)
     {
         if (values is null || values.Count == 0) return [];
+        if (values.Count > MaxCapabilityInputItems)
+            throw AgentInstanceException.Invalid();
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var result = new List<string>(values.Count);
+        var result = new List<string>(Math.Min(values.Count, MaxCapabilityItems));
         foreach (var raw in values)
         {
             if (string.IsNullOrWhiteSpace(raw) || raw.Contains('\0'))
@@ -92,10 +102,12 @@ public static class AgentInstanceProfileMetadata
             if (trimmed.Length > MaxCapabilityNameLength)
                 throw AgentInstanceException.Invalid();
             if (seen.Add(trimmed))
+            {
+                if (result.Count >= MaxCapabilityItems)
+                    throw AgentInstanceException.Invalid();
                 result.Add(trimmed);
+            }
         }
-        if (result.Count > MaxCapabilityItems)
-            throw AgentInstanceException.Invalid();
         return result;
     }
 
@@ -103,13 +115,16 @@ public static class AgentInstanceProfileMetadata
     {
         if (values is null || values.Count == 0) return [];
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var result = new List<string>(values.Count);
+        var result = new List<string>(Math.Min(values.Count, MaxCapabilityItems));
         foreach (var raw in values)
         {
             if (string.IsNullOrWhiteSpace(raw) || raw.Contains('\0')) continue;
             var trimmed = raw.Trim();
             if (trimmed.Length <= MaxCapabilityNameLength && seen.Add(trimmed))
+            {
                 result.Add(trimmed);
+                if (result.Count >= MaxCapabilityItems) break;
+            }
         }
         return result;
     }
