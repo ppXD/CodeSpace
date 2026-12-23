@@ -354,3 +354,31 @@ it("prefers connected instance deviceLabel for group header and does not group a
   expect(within(list).queryByText("Solo Mac", { selector: ".ai-device-group-label" })).toBeNull();
   expect(document.querySelectorAll(".ai-device-group-header")).toHaveLength(1);
 });
+
+it("skips a connected instance's 6-char fallback label when another instance in the group has a real deviceLabel", async () => {
+  setup();
+  const newerConnectedFallback: AgentInstanceDto = {
+    ...device,
+    id: "prof-new-abcdef",
+    displayName: "Newer Online Fallback",
+    hostDeviceKey: "mbp-fallback",
+    deviceLabel: "abcdef",
+    lastSeenAt: "2026-12-22T02:00:00Z",
+    connectionStatus: "Online",
+  };
+  const olderRealLabel: AgentInstanceDto = {
+    ...device,
+    id: "prof-old-123456",
+    displayName: "Older Real Label",
+    hostDeviceKey: "mbp-fallback",
+    deviceLabel: "Alice MBP",
+    lastSeenAt: null,
+    connectionStatus: "NeverConnected",
+  };
+  vi.spyOn(api, "listInstances").mockResolvedValue({ items: [newerConnectedFallback, olderRealLabel], nextCursor: null });
+
+  await renderRoute(root);
+  const list = await screen.findByRole("list");
+  expect(within(list).getByText("Alice MBP", { selector: ".ai-device-group-label" })).toBeVisible();
+  expect(within(list).queryByText("abcdef", { selector: ".ai-device-group-label" })).toBeNull();
+});

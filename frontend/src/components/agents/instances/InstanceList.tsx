@@ -12,15 +12,17 @@ interface InstanceEntry {
   items: AgentInstanceDto[];
 }
 
-function resolveGroupLabel(bucket: AgentInstanceDto[], key: string): string {
-  const connected = bucket.find((item) => item.lastSeenAt && item.deviceLabel?.trim());
-  if (connected?.deviceLabel?.trim()) return connected.deviceLabel.trim();
+function getRealDeviceLabel(item: AgentInstanceDto): string | null {
+  const label = item.deviceLabel?.trim();
+  return label && label !== item.id.slice(-6) ? label : null;
+}
 
-  const nonFallback = bucket.find((item) => {
-    const label = item.deviceLabel?.trim();
-    return Boolean(label && label !== item.id.slice(-6));
-  });
-  if (nonFallback?.deviceLabel?.trim()) return nonFallback.deviceLabel.trim();
+function resolveGroupLabel(bucket: AgentInstanceDto[], key: string): string {
+  const connected = bucket.find((item) => item.lastSeenAt && getRealDeviceLabel(item));
+  if (connected) return getRealDeviceLabel(connected)!;
+
+  const nonFallback = bucket.find((item) => getRealDeviceLabel(item));
+  if (nonFallback) return getRealDeviceLabel(nonFallback)!;
 
   return bucket.find((item) => item.deviceLabel?.trim())?.deviceLabel?.trim() || key;
 }

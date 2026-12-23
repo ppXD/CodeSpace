@@ -13,6 +13,17 @@ public static class AgentInstanceProfileMetadata
     public const int MaxCapabilityInputItems = MaxCapabilityItems * 4;
     public const int MaxCapabilityNameLength = 128;
 
+    public static string ResolveDisplayName(
+        string? displayName,
+        string agentHostType,
+        string? ownerName,
+        string? hostAppName) =>
+        string.IsNullOrWhiteSpace(displayName)
+            ? (agentHostType == AgentHostTypes.Client
+                ? (ownerName ?? "成员") + "·" + hostAppName
+                : "云端执行端")
+            : displayName;
+
     public static string? NormalizeOptionalText(string? value, int maxLength)
     {
         if (value is null) return null;

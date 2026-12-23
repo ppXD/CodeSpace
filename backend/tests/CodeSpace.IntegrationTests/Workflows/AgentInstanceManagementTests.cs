@@ -812,9 +812,10 @@ public sealed partial class AgentInstanceManagementTests(PostgresFixture fixture
         keepNull.CapabilitiesSummary.SkillNames.ShouldBe(["react", "ts-standards"]);
 
         // Non-owner member (including Admin) cannot update another member's instance settings.
-        await Should.ThrowAsync<AgentInstanceException>(() => t.Send(
+        var denied = await Should.ThrowAsync<AgentInstanceException>(() => t.Send(
             new ChangeAgentInstanceStateCommand(first.InstanceId, loaded.Version, "settings", DisplayName: "Hijack"),
             actor: t.Admin));
+        denied.Kind.ShouldBe(FailureKind.Forbidden);
 
         // Clearing optional text fields with empty strings restores default fallback name.
         var cleared = await t.Send(new ChangeAgentInstanceStateCommand(
@@ -848,6 +849,8 @@ public sealed partial class AgentInstanceManagementTests(PostgresFixture fixture
             });
             await db.SaveChangesAsync();
         }
+        var loadedCloud = await t.Send(new GetAgentInstanceQuery(cloudInstanceId));
+        loadedCloud.DisplayName.ShouldBe("云端执行端");
         using (var scope = fixture.BeginScopeAs(t.Member, t.Id))
         {
             var runs = scope.Resolve<IExternalAgentRunService>();

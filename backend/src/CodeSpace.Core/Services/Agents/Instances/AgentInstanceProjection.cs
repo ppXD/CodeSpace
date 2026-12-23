@@ -55,7 +55,7 @@ public sealed class AgentInstanceProjection(CodeSpaceDbContext db, AgentInstance
                 (d.DispatchState == "Leased" || d.DispatchState == "StartGranted" || d.DispatchState == "Started" || d.DispatchState == "Uncertain"))
                 on (Guid?)i.Id equals d.AgentInstanceId into occupied
             from d in occupied.DefaultIfEmpty()
-            select new { Item = i, Name = i.DisplayName ?? ((u == null ? "成员" : u.Name) + "·" + i.HostAppName),
+            select new { Item = i, OwnerName = u == null ? null : u.Name,
                 Label = p == null ? null : p.DeviceLabel, Seen = p == null ? (DateTimeOffset?)null : p.LastSeenAt,
                 Connection = p == null ? "NeverConnected" : p.LastSeenAt < threshold ? "Offline" : "Online",
                 // 待领任务不占用租约，但结算前禁止轮换凭据。
@@ -75,7 +75,10 @@ public sealed class AgentInstanceProjection(CodeSpaceDbContext db, AgentInstance
             .OrderBy(g => g.RepositoryId).ToListAsync(ct)).ToLookup(g => g.AgentInstanceId, g => g.RepositoryId);
         var results = rows.Select(x => new AgentInstanceDto
         {
-            Id = x.Item.Id, DisplayName = x.Name, Description = x.Item.Description, HostDeviceKey = x.Item.HostDeviceKey,
+            Id = x.Item.Id,
+            DisplayName = AgentInstanceProfileMetadata.ResolveDisplayName(
+                x.Item.DisplayName, x.Item.AgentHostType, x.OwnerName, x.Item.HostAppName),
+            Description = x.Item.Description, HostDeviceKey = x.Item.HostDeviceKey,
             DeviceLabel = x.Label ?? x.Item.Id.ToString("N")[^6..],
             AgentHostType = x.Item.AgentHostType, Os = x.Item.Os, Harness = x.Item.Harness, Model = x.Item.Model,
             LifecycleStatus = x.Item.LifecycleStatus, PauseReason = x.Item.PauseReason, AutoAcceptEnabled = x.Item.AutoAcceptEnabled,

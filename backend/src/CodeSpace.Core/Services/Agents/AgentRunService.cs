@@ -276,11 +276,8 @@ public sealed partial class AgentRunService : IAgentRunService, IExternalAgentRu
             row.Harness,
             row.Model,
             row.DriverKey,
-            DisplayName = string.IsNullOrWhiteSpace(row.DisplayName)
-                ? (row.AgentHostType == AgentHostTypes.Client
-                    ? (row.UserName ?? "成员") + "·" + row.HostAppName
-                    : "云端执行端")
-                : row.DisplayName,
+            DisplayName = AgentInstanceProfileMetadata.ResolveDisplayName(
+                row.DisplayName, row.AgentHostType, row.UserName, row.HostAppName),
             row.ClientVersion,
             row.ProtocolVersion,
             row.Version

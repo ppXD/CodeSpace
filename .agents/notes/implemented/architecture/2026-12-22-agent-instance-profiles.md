@@ -14,10 +14,10 @@ Status: implemented
 - 新增可选列 `description`（`VARCHAR(500)`，非空时禁止纯空白）、`host_device_key`（`VARCHAR(128)`，非空时禁止纯空白，建部分索引 `ix_agent_instance_team_device` 用于按设备归组展示）、`require_label_match`（`BOOLEAN NOT NULL DEFAULT FALSE`）以及 `profile_summary_jsonb`（`JSONB NOT NULL DEFAULT '{}'::jsonb`，仅保存 `skillNames` 与 `mcpServerNames` 两个去重字符串数组）。
 - `profile_summary_jsonb` 只存非敏感能力名称摘要，不得包含本机仓库路径、MCP 启动命令/参数/环境变量、凭据或密钥。`AgentInstanceProfileMetadata` 统一负责文本裁剪、长度/NUL 校验、能力摘要输入上限（`MaxCapabilityInputItems`）、去重、无序集合判等与序列化/解析，避免重排同集合引发无效 `Version` 递增。
 - `RegisterAgentInstanceCommand` 仅在首次创建实例时写入上述元数据；命中已有未撤销绑定时返回 `Existing`、不覆盖已存元数据。后续更新与清空统一走 `ChangeAgentInstanceStateCommand`（`PATCH /api/agent-instances/{id}/settings`），对可空文本字段采用三态语义：`null` 保持不变，空串或纯空白清空为 `null`，非空写入裁剪后的值；`capabilitiesSummary` 为 `null` 时保持不变，传入对象时整体替换。
-- `AgentInstanceProjection` 与 `AgentInstanceDto` 返回 `description`、`hostDeviceKey`、`capabilitiesSummary`（为空时省略）以及 `requireLabelMatch`；`AgentRunService.CreateExternalAsync` 在生成 `agent_instance_snapshot_jsonb` 时优先冻结非空白的 `instance.DisplayName`，空白时 `client` 回退 `用户名·HostAppName`、`cloud` 回退 `云端执行端`。
+- `AgentInstanceProjection` 与 `AgentInstanceDto` 返回 `description`、`hostDeviceKey`、`capabilitiesSummary`（为空时省略）以及 `requireLabelMatch`；`AgentInstanceProjection` 与 `AgentRunService.CreateExternalAsync` 共用 `AgentInstanceProfileMetadata.ResolveDisplayName`（空白时 `client` 回退 `用户名·HostAppName`、`cloud` 回退 `云端执行端`）。
 - `BoardDispatchEligibility.Evaluate` 仅在 `Member` 模式且卡片无标签时检查 `instance.RequireLabelMatch`：若为 `true` 则返回 `LabelMismatch`，避免无标签卡片被专职角色抢单。卡片带标签时仍按原有标签子集规则校验；显式 `Instance` 派工不受 `RequireLabelMatch` 限制。
 
-前端执行端列表保持单一 `role="list"` 结构，当两个及以上实例共享非空 `hostDeviceKey` 时在同一列表内渲染设备分组头（优先选用已上报心跳实例的 `deviceLabel`，避免较新未连接实例的 6 位短 ID 覆盖整组名称）并展示角色描述与能力数量；详情页展示角色描述、`Member dispatch` 约束与只读 `Capabilities` 卡片；看板派工弹框的 `Instance` 选择器补充展示描述、能力摘要与可见的 `#label`（沿用既有权限边界，非 owner/admin 选择他人实例时不暴露 `#label`）。
+前端执行端列表保持单一 `role="list"` 结构，当两个及以上实例共享非空 `hostDeviceKey` 时在同一列表内渲染设备分组头（优先选用已上报心跳且非 6 位短 ID 回退值的 `deviceLabel`，其次选用任意非短 ID 的 `deviceLabel`）并展示角色描述与能力数量；详情页展示角色描述、`Member dispatch` 约束与只读 `Capabilities` 卡片；看板派工弹框的 `Instance` 选择器补充展示描述、能力摘要与可见的 `#label`（沿用既有权限边界，非 owner/admin 选择他人实例时不暴露 `#label`）。
 
 相关决策参见 [agent-instance-dispatch](./2026-12-14-agent-instance-dispatch.md) 与 [board-agent-definition](../feature/2026-12-21-board-agent-definition.md)。
 
@@ -33,8 +33,6 @@ Status: implemented
 
 ## Testing
 
-- 后端定向单测：`cd backend && dotnet test tests/CodeSpace.UnitTests --filter "FullyQualifiedName~AgentInstance|FullyQualifiedName~BoardDispatch" --logger "console;verbosity=minimal"` 通过 44 项（失败 0，耗时 233 ms），覆盖 `AgentInstanceDto` 字段序列化边界、`AgentInstanceProfileMetadata` 校验/去重/幂等比较，以及 `BoardDispatchEligibility` 在 `Member` / `Instance` 模式及有/无标签卡片下的 `RequireLabelMatch` 判定。
-- 后端定向集成测试（真实 PostgreSQL）：
-  - `cd backend && CODESPACE_VARIABLE_MASTER_KEY="$(openssl rand -base64 32)" dotnet test tests/CodeSpace.IntegrationTests --no-build --filter "FullyQualifiedName~AgentInstance" --logger "console;verbosity=minimal" --blame-hang-timeout 3m` 运行 112 项（通过 111，失败 1，耗时 19 s）；失败项为新测试 `Require_label_match_blocks_untagged_member_dispatch_but_allows_tagged_and_instance_dispatch` 中 `Instance` 模式误传了非空 `targetUserId`。
-  - 修正该测试参数后单独重跑 `FullyQualifiedName~Require_label_match_blocks_untagged_member_dispatch_but_allows_tagged_and_instance_dispatch`，通过 1 项（失败 0，耗时 2 s），112 项 `AgentInstance` 集成测试全部覆盖通过。
-- 前端定向测试与生产构建：`cd frontend && pnpm vitest run src/api/agentInstances.test.ts src/components/agents/instances/ src/routes/_app.teams.\$teamSlug.agents.instances.index.test.tsx src/components/boards/BoardDispatchModals.test.tsx && pnpm run build`，4 个测试文件共 50 项通过（失败 0），`tsc -b && vite build` 通过（4.20 s）。
+- 后端定向单测：`cd backend && dotnet test tests/CodeSpace.UnitTests --filter "FullyQualifiedName~AgentInstance|FullyQualifiedName~BoardDispatch" --logger "console;verbosity=minimal"` 通过 47 项（失败 0，耗时 622 ms），覆盖 `AgentInstanceDto` 序列化边界、`AgentInstanceProfileMetadata` 输入上限/去重/无序集合判等、`ResolveDisplayName` 空白回退，以及 `BoardDispatchEligibility` 在 `Member` / `Instance` 模式、空白/畸形标签 JSON 与标签不匹配下的判定。
+- 后端定向集成测试（真实 PostgreSQL）：`cd backend && CODESPACE_VARIABLE_MASTER_KEY="$(openssl rand -base64 32)" dotnet test tests/CodeSpace.IntegrationTests --filter "FullyQualifiedName~AgentInstanceManagementTests|FullyQualifiedName~AgentInstanceBoardDispatchFlowTests" --logger "console;verbosity=minimal" --blame-hang-timeout 3m` 通过 67 项（失败 0，耗时 12 s），覆盖 `requireLabelMatch` 在待办列表、`CheckClaimAsync`、`ListPendingNotificationsAsync` 三条路径的一致性，重复绑定 `Existing` 不覆写元数据、`settings` 传 `null` 保持不变、非 owner（Admin）返回 `Forbidden` 拒绝，以及 `cloud` 空白 `DisplayName` 在 `AgentInstanceProjection` 与 `AgentRunService` 快照中统一回退为 `"云端执行端"`。
+- 前端定向测试与生产构建：`cd frontend && pnpm exec vitest run 'src/routes/_app.teams.$teamSlug.agents.instances.index.test.tsx' src/components/agents/instances/ && pnpm run build`，2 个测试文件共 29 项通过（失败 0），覆盖同设备混合已上线短 ID 与较旧真实设备名时分组头选取真实设备名、单实例带 `hostDeviceKey` 不渲染分组头，以及 `tsc -b && vite build` 通过（3.50 s）。
