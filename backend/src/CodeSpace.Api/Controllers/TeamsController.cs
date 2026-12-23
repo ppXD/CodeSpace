@@ -41,16 +41,12 @@ public class TeamsController : ControllerBase
         return Ok(result);
     }
 
-    /// <summary>
-    /// Invite an address to this team. The link comes back ONCE — it is not stored, and a member who
-    /// loses it regenerates rather than reads it again.
-    /// </summary>
-    [HttpPost("invitations")]
-    public async Task<IActionResult> Invite([FromBody] CreateTeamInvitationCommand command, CancellationToken cancellationToken)
-    {
-        var result = await _mediator.Send(command, cancellationToken).ConfigureAwait(false);
-        return Ok(result);
-    }
+    // [HttpPost("invitations")]
+    // public async Task<IActionResult> Invite([FromBody] CreateTeamInvitationCommand command, CancellationToken cancellationToken)
+    // {
+    //     var result = await _mediator.Send(command, cancellationToken).ConfigureAwait(false);
+    //     return Ok(result);
+    // }
 
     [HttpGet("invitations")]
     public async Task<IActionResult> Invitations(CancellationToken cancellationToken)
@@ -66,13 +62,12 @@ public class TeamsController : ControllerBase
         return NoContent();
     }
 
-    /// <summary>Replaces the token, which kills the previous link — the move for a link that went astray.</summary>
-    [HttpPost("invitations/{invitationId:guid}/regenerate")]
-    public async Task<IActionResult> RegenerateInvitation([FromRoute] Guid invitationId, CancellationToken cancellationToken)
-    {
-        var result = await _mediator.Send(new RegenerateTeamInvitationCommand { InvitationId = invitationId }, cancellationToken).ConfigureAwait(false);
-        return Ok(result);
-    }
+    // [HttpPost("invitations/{invitationId:guid}/regenerate")]
+    // public async Task<IActionResult> RegenerateInvitation([FromRoute] Guid invitationId, CancellationToken cancellationToken)
+    // {
+    //     var result = await _mediator.Send(new RegenerateTeamInvitationCommand { InvitationId = invitationId }, cancellationToken).ConfigureAwait(false);
+    //     return Ok(result);
+    // }
 
     /// <summary>Move someone between roles. The server clamps both ways — see TeamMemberService.</summary>
     [HttpPatch("members/{userId:guid}")]

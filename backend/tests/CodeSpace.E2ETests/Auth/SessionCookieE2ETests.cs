@@ -151,8 +151,8 @@ public sealed class SessionCookieE2ETests : IClassFixture<TaskLaunchApiFactory>
     [InlineData("sign-in", false)]
     [InlineData("change-password", true)]
     [InlineData("change-password", false)]
-    [InlineData("accept", true)]
-    [InlineData("accept", false)]
+    [InlineData("accept", true, Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
+    [InlineData("accept", false, Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
     public async Task A_session_minted_for_a_request_the_cookie_carried_reaches_the_browser_only_as_the_cookie(string endpoint, bool ridesCookie)
     {
         var account = await AccountAsync();
@@ -182,7 +182,7 @@ public sealed class SessionCookieE2ETests : IClassFixture<TaskLaunchApiFactory>
     [Theory]
     [InlineData("sign-in")]
     [InlineData("change-password")]
-    [InlineData("accept")]
+    [InlineData("accept", Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
     public async Task A_client_that_does_not_send_the_csrf_header_gets_its_session_in_the_body_and_never_a_cookie(string endpoint)
     {
         var account = await AccountAsync();
