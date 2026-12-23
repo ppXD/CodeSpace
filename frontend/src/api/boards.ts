@@ -92,6 +92,8 @@ export interface BoardCardDto {
   dispatchDeadlineAt?: string | null;
   dispatchClosedAt?: string | null;
   dispatchClosedReason?: string | null;
+  dispatchHarness?: string | null;
+  dispatchModel?: string | null;
   currentAgentRunId?: string | null;
   lastAgentRunId?: string | null;
   lastAgentName?: string | null;

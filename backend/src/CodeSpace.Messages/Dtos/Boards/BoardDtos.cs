@@ -93,6 +93,10 @@ public sealed record BoardCardDto
     public DateTimeOffset? DispatchDeadlineAt { get; init; }
     public DateTimeOffset? DispatchClosedAt { get; init; }
     public string? DispatchClosedReason { get; init; }
+    /// <summary>Harness frozen into the latest Builtin dispatch task (Custom executor), exposed so a re-dispatch can prefill it.</summary>
+    public string? DispatchHarness { get; init; }
+    /// <summary>Model frozen into the latest Builtin dispatch task (Custom executor), exposed so a re-dispatch can prefill it.</summary>
+    public string? DispatchModel { get; init; }
     public Guid? CurrentAgentRunId { get; init; }
     public Guid? LastAgentRunId { get; init; }
     public string? LastAgentName { get; init; }

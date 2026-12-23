@@ -191,7 +191,7 @@ function DispatchForm({ card, isRedispatch = false, teamSlug, onClose, onDispatc
 
   const title = isRedispatch ? `Re-dispatch #${card.cardNumber}` : `Dispatch #${card.cardNumber}`;
   const sub = isRedispatch
-    ? "Start a fresh WP5 dispatch revision for this expired card."
+    ? "Start a fresh WP5 dispatch revision for this card."
     : "Assign this card through WP5 execution dispatch to a team member, agent instance, or agent.";
 
   return (
@@ -204,7 +204,7 @@ function DispatchForm({ card, isRedispatch = false, teamSlug, onClose, onDispatc
       foot={(
         <div className="mdl-foot">
           <div className="brd-modal-foot-hint">
-            {isRedispatch ? "Replaces the expired dispatch revision" : "Idempotent request key generated on submit"}
+            {isRedispatch ? "Starts a new dispatch revision for this card" : "Idempotent request key generated on submit"}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button
@@ -774,7 +774,7 @@ export function ReturnCardReviewModal({
             value={reason}
             placeholder="Explain what needs rework so the next attempt has clear context"
             autoFocus
-            disabled={submitBlocked || submitting}
+            disabled={cardBlocked || submitting}
             onChange={(e) => {
               setReason(e.target.value);
               setError(null);

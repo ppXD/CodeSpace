@@ -145,6 +145,11 @@ public sealed class BoardCardGroupAFeatureTests
             f.Boards.ConfirmCardReviewAsync(f.TeamId, card.Id, 3, deliveredAt.AddMinutes(-1), null, actor, CancellationToken.None));
         staleDelivery.Kind.ShouldBe(FailureKind.Conflict);
 
+        // A caller without a delivery timestamp must not bypass the check for a card that has one.
+        var missingDelivery = await Should.ThrowAsync<BoardException>(() =>
+            f.Boards.ConfirmCardReviewAsync(f.TeamId, card.Id, 3, null, null, actor, CancellationToken.None));
+        missingDelivery.Kind.ShouldBe(FailureKind.Conflict);
+
         var confirmed = await f.Boards.ConfirmCardReviewAsync(
             f.TeamId, card.Id, 3, deliveredAt, "Verified manually", actor, CancellationToken.None);
         confirmed.PreviousStatus.ShouldBe(BoardCardStatus.PendingReview);
@@ -225,6 +230,11 @@ public sealed class BoardCardGroupAFeatureTests
         var missingReason = await Should.ThrowAsync<BoardException>(() =>
             f.Boards.ReturnCardReviewAsync(f.TeamId, returnCard.Id, 5, deliveredAt, "   ", actor, CancellationToken.None));
         missingReason.Kind.ShouldBe(FailureKind.Invalid);
+
+        // Omitting the delivery timestamp must not bypass the check for a card that carries one.
+        var missingDelivery = await Should.ThrowAsync<BoardException>(() =>
+            f.Boards.ReturnCardReviewAsync(f.TeamId, returnCard.Id, 5, null, "No timestamp", actor, CancellationToken.None));
+        missingDelivery.Kind.ShouldBe(FailureKind.Conflict);
 
         var returned = await f.Boards.ReturnCardReviewAsync(
             f.TeamId, returnCard.Id, 5, deliveredAt, "Missing regression tests", actor, CancellationToken.None);
@@ -397,6 +407,18 @@ public sealed class BoardCardGroupAFeatureTests
             HeartbeatAt = now,
             ExpiresAt = now.AddMinutes(30),
         });
+        f.Db.AgentDispatchBoardAssignment.Add(new AgentDispatchBoardAssignment
+        {
+            ExecutionRequestId = requestId,
+            TeamId = f.TeamId,
+            BoardId = f.Board.Id,
+            CardId = card.Id,
+            AssignmentRevision = 2,
+            DispatchMode = "Member",
+            DispatchDeadlineAt = now.AddMinutes(30),
+            CreatedAt = now,
+            UpdatedAt = now,
+        });
         await f.Db.SaveChangesAsync();
 
         var archived = await f.Boards.ArchiveCardAsync(f.TeamId, card.Id, "No longer needed", actor, CancellationToken.None);
@@ -413,6 +435,21 @@ public sealed class BoardCardGroupAFeatureTests
         f.Notifier.ArchivedNotifications.Count.ShouldBe(1);
         (await f.Db.BoardCardEvent.CountAsync(e => e.CardId == card.Id && e.EventType == "LeaseRevoked")).ShouldBe(1);
         (await f.Db.BoardCardEvent.CountAsync(e => e.CardId == card.Id && e.EventType == "Archived")).ShouldBe(1);
+
+        // Archiving an unclaimed WP5 dispatch closes its assignment row through the lifecycle service
+        // and records the same DispatchClosed timeline event the manual close path writes.
+        var assignment = await f.Db.AgentDispatchBoardAssignment.SingleAsync(a => a.ExecutionRequestId == requestId);
+        assignment.ClosedAt.ShouldNotBeNull();
+        assignment.CloseReason.ShouldBe("Archived");
+        var dispatchClosed = await f.Db.BoardCardEvent
+            .SingleAsync(e => e.CardId == card.Id && e.EventType == "DispatchClosed");
+        using (var payload = JsonDocument.Parse(dispatchClosed.PayloadJson))
+        {
+            payload.RootElement.GetProperty("executionRequestId").GetGuid().ShouldBe(requestId);
+            payload.RootElement.GetProperty("assignmentRevision").GetInt64().ShouldBe(2);
+            payload.RootElement.GetProperty("reason").GetString().ShouldBe("Archived");
+            payload.RootElement.GetProperty("returnToPending").GetBoolean().ShouldBeFalse();
+        }
 
         var updateArchived = await Should.ThrowAsync<BoardException>(() =>
             f.Boards.UpdateCardAsync(f.TeamId, card.Id, new UpdateBoardCardInput { Title = "Nope" }, actor, CancellationToken.None));

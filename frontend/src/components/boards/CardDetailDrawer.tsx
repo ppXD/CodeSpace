@@ -50,6 +50,10 @@ const CARD_MUTATION_EVENTS = new Set([
   "Archived",
   "Restored",
   "ReviewReturned",
+  "Failed",
+  "Cancelled",
+  "ForceReleased",
+  "ReleasedBeforeStart",
 ]);
 
 const FRESH_EVENT_HIGHLIGHT_MS = 2600;

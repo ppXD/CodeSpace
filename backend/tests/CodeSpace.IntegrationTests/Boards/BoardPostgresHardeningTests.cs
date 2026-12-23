@@ -2784,6 +2784,158 @@ public class BoardPostgresHardeningTests
     }
 
     [Fact]
+    public async Task Postgres_reconciler_treats_review_returned_as_rework_like_the_csharp_evaluator()
+    {
+        var (teamId, userId, boardId) = await SeedTeamAndBoardAsync();
+        var deadline = DateTimeOffset.UtcNow - StuckRunReconcilerService.BoardCardDeadlineLostAfter - TimeSpan.FromMinutes(3);
+
+        Guid preDeadlineReturnCardId;
+        Guid postDeadlineReturnCardId;
+        using (var scope = _fixture.BeginScope())
+        {
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            var postCommit = scope.Resolve<IPostCommitActions>();
+            var boards = new BoardService(db, new NoopBoardCardWaitNotifier(), postCommit, NullLogger<BoardService>.Instance);
+            var dispatch = new BoardDispatchService(db, boards, new NoopBoardCardWaitNotifier(), postCommit, NullLogger<BoardDispatchService>.Instance);
+
+            async Task<Guid> DeliverAndReturnAsync(
+                string title, string label, string clientInstanceId, string prUrl,
+                DateTimeOffset deliveredAt, DateTimeOffset returnedAt)
+            {
+                var created = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+                {
+                    BoardId = boardId,
+                    Title = title,
+                    Labels = [label],
+                }, BoardActor.Workflow(), CancellationToken.None);
+                var cardId = created.Card.Id;
+
+                var claim = await dispatch.ClaimLeaseAsync(teamId, userId, new ClaimBoardCardLeaseInput
+                {
+                    ClientInstanceId = clientInstanceId,
+                    Labels = [label],
+                    Scope = BoardDispatchScope.TeamPool,
+                    BoardIds = [boardId],
+                }, CancellationToken.None);
+                await dispatch.DeliverLeaseAsync(teamId, userId, claim!.Lease.Id, new DeliverBoardCardLeaseInput
+                {
+                    LeaseToken = claim.LeaseToken,
+                    Summary = $"{title} delivered",
+                    PrUrl = prUrl,
+                }, CancellationToken.None);
+                var delivered = await db.BoardCardEvent.SingleAsync(e => e.CardId == cardId && e.EventType == "Delivered");
+                delivered.CreatedDate = deliveredAt;
+                await db.SaveChangesAsync();
+
+                var card = await db.BoardCard.AsNoTracking().SingleAsync(c => c.Id == cardId);
+                card.Status.ShouldBe(BoardCardStatus.PendingReview);
+                await boards.ReturnCardReviewAsync(
+                    teamId, cardId, card.AssignmentRevision, card.DeliveredAt, "Needs rework", BoardActor.User(userId), CancellationToken.None);
+                var returned = await db.BoardCardEvent.SingleAsync(e => e.CardId == cardId && e.EventType == "ReviewReturned");
+                returned.CreatedDate = returnedAt;
+                await db.SaveChangesAsync();
+                return cardId;
+            }
+
+            // Card 1: delivered at T-2m, returned (ReviewReturned) BEFORE the deadline at T-1m -> MUST time out.
+            preDeadlineReturnCardId = await DeliverAndReturnAsync(
+                "Pre-deadline return SQL parity", "rr-pre", "pg-rr-1",
+                "https://github.com/acme/repo/pull/911", deadline.AddMinutes(-2), deadline.AddMinutes(-1));
+
+            // Card 2: delivered at T-2m, returned AFTER the deadline at T+1m -> MUST keep the pre-deadline delivery.
+            postDeadlineReturnCardId = await DeliverAndReturnAsync(
+                "Post-deadline return SQL parity", "rr-post", "pg-rr-2",
+                "https://github.com/acme/repo/pull/912", deadline.AddMinutes(-2), deadline.AddMinutes(1));
+        }
+
+        var workflowId = await SeedMinimalWorkflowAsync(teamId, userId);
+        var preRunId = await WorkflowsTestSeed.SeedManualRunAsync(_fixture, workflowId, teamId);
+        var postRunId = await WorkflowsTestSeed.SeedManualRunAsync(_fixture, workflowId, teamId);
+        var preWaitId = Guid.NewGuid();
+        var postWaitId = Guid.NewGuid();
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            await db.WorkflowRun.Where(r => r.Id == preRunId || r.Id == postRunId)
+                .ExecuteUpdateAsync(s => s.SetProperty(r => r.Status, WorkflowRunStatus.Suspended));
+
+            db.WorkflowRunWait.AddRange(
+                new WorkflowRunWait
+                {
+                    Id = preWaitId,
+                    RunId = preRunId,
+                    NodeId = "wait",
+                    IterationKey = "",
+                    WaitKind = WorkflowWaitKinds.BoardCard,
+                    Token = preDeadlineReturnCardId.ToString(),
+                    Status = WorkflowWaitStatuses.Pending,
+                    WakeAt = deadline,
+                    PayloadJson = JsonSerializer.Serialize(new { cardId = preDeadlineReturnCardId, waitFor = "Delivered", deadlineAt = deadline }),
+                    CreatedAt = deadline.AddMinutes(-10),
+                },
+                new WorkflowRunWait
+                {
+                    Id = postWaitId,
+                    RunId = postRunId,
+                    NodeId = "wait",
+                    IterationKey = "",
+                    WaitKind = WorkflowWaitKinds.BoardCard,
+                    Token = postDeadlineReturnCardId.ToString(),
+                    Status = WorkflowWaitStatuses.Pending,
+                    WakeAt = deadline,
+                    PayloadJson = JsonSerializer.Serialize(new { cardId = postDeadlineReturnCardId, waitFor = "Delivered", deadlineAt = deadline }),
+                    CreatedAt = deadline.AddMinutes(-10),
+                });
+            await db.SaveChangesAsync();
+        }
+
+        var jobClient = ResolveJobClient();
+        var prevAuto = jobClient.AutoExecute;
+        jobClient.Clear();
+        jobClient.AutoExecute = false;
+        try
+        {
+            using (var scope = _fixture.BeginScope())
+            {
+                var reconciler = scope.Resolve<StuckRunReconcilerService>();
+                var recovered = await reconciler.RecoverStrandedBoardCardWaitsAsync(CancellationToken.None);
+                recovered.ShouldBeGreaterThanOrEqualTo(2);
+            }
+
+            using (var verify = _fixture.BeginScope())
+            {
+                var db = verify.Resolve<CodeSpaceDbContext>();
+                var preWait = await db.WorkflowRunWait.AsNoTracking().SingleAsync(w => w.Id == preWaitId);
+                preWait.Status.ShouldBe(WorkflowWaitStatuses.Resolved);
+                using (var doc = JsonDocument.Parse(preWait.PayloadJson!))
+                {
+                    doc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeTrue("Postgres SQL + C# must treat a ReviewReturned before the deadline as rework");
+                    doc.RootElement.GetProperty("cardId").GetGuid().ShouldBe(preDeadlineReturnCardId);
+                    doc.RootElement.GetProperty("waitFor").GetString().ShouldBe("Delivered");
+                }
+
+                var postWait = await db.WorkflowRunWait.AsNoTracking().SingleAsync(w => w.Id == postWaitId);
+                postWait.Status.ShouldBe(WorkflowWaitStatuses.Resolved);
+                using (var doc = JsonDocument.Parse(postWait.PayloadJson!))
+                {
+                    doc.RootElement.GetProperty("timedOut").GetBoolean().ShouldBeFalse("Postgres SQL + C# must keep the pre-deadline delivery when ReviewReturned happened after the deadline");
+                    doc.RootElement.GetProperty("status").GetString().ShouldBe("PendingReview");
+                    doc.RootElement.GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/912");
+                    doc.RootElement.GetProperty("deliverySummary").GetString().ShouldBe("Post-deadline return SQL parity delivered");
+                    doc.RootElement.GetProperty("card").GetProperty("status").GetString().ShouldBe("PendingReview");
+                    doc.RootElement.GetProperty("card").GetProperty("prUrl").GetString().ShouldBe("https://github.com/acme/repo/pull/912");
+                    doc.RootElement.GetProperty("card").GetProperty("deliverySummary").GetString().ShouldBe("Post-deadline return SQL parity delivered");
+                }
+            }
+        }
+        finally
+        {
+            jobClient.AutoExecute = prevAuto;
+        }
+    }
+
+    [Fact]
     public async Task Postgres_ListCardsPage_returns_board_level_latest_event_sequence_watermark()
     {
         var (teamId, userId, boardId) = await SeedTeamAndBoardAsync();

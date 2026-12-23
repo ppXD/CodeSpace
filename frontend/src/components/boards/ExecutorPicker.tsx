@@ -54,8 +54,10 @@ export function executorValueFromCard(card: BoardCardDto): ExecutorValue {
     targetUserId: card.targetAssigneeUserId ?? card.assigneeUserId ?? "",
     targetAgentInstanceId: card.targetAgentInstanceId ?? "",
     agentDefinitionId: card.agentDefinitionId ?? "",
-    harness: "",
-    model: "",
+    // Only a Custom executor (Builtin with no Agent definition) carries operator-typed harness/model.
+    // Prefill the last dispatched values so re-dispatch never silently falls back to the default harness.
+    harness: kind === "Custom" ? card.dispatchHarness ?? "" : "",
+    model: kind === "Custom" ? card.dispatchModel ?? "" : "",
   };
 }
 

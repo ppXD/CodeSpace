@@ -360,6 +360,12 @@ describe("boardDispatchUtils", () => {
       .toMatchObject({ state: "returned_needs_input", label: "WP5 dispatch · Returned (needs input)", reason: "Clarify scope" });
     expect(resolvePendingDispatchResolution({ ...closedCard, dispatchClosedReason: "Expired" }, []))
       .toMatchObject({ state: "expired", label: "Dispatch expired — re-dispatch required" });
+
+    // Board lists carry no timeline: the close reason alone must identify a review return and a failed run.
+    expect(resolvePendingDispatchResolution({ ...closedCard, dispatchClosedReason: "ReviewReturned" }, []))
+      .toMatchObject({ state: "returned_review", label: "WP5 dispatch · Returned for re-dispatch" });
+    expect(resolvePendingDispatchResolution({ ...closedCard, dispatchClosedReason: "Failed" }, []))
+      .toMatchObject({ state: "returned_failed", label: "WP5 dispatch · Returned after failure" });
   });
 
   it("resolves target labels independently from the card owner and maps direct-dispatch status wording", () => {

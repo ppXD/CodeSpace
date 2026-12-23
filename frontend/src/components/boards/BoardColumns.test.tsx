@@ -302,6 +302,56 @@ describe("BoardColumns", () => {
     expect(expiringBtn.textContent).toContain("Dispatch expired");
   });
 
+  it("renders a returned or failed chip for WP5 cards whose dispatch closed without a live claim", () => {
+    render(
+      <BoardColumns
+        cards={[
+          makeCard({
+            id: "wp5-returned-review",
+            cardNumber: 40,
+            title: "Returned after review",
+            status: "PendingDispatch",
+            dispatchManaged: true,
+            currentExecutionRequestId: null,
+            dispatchClosedReason: "ReviewReturned",
+          }),
+          makeCard({
+            id: "wp5-returned-failed",
+            cardNumber: 41,
+            title: "Returned after failure",
+            status: "PendingDispatch",
+            dispatchManaged: true,
+            currentExecutionRequestId: null,
+            dispatchClosedReason: "Failed",
+          }),
+          makeCard({
+            id: "wp5-neutral-close",
+            cardNumber: 42,
+            title: "Neutral close reason",
+            status: "PendingDispatch",
+            dispatchManaged: true,
+            currentExecutionRequestId: null,
+            dispatchClosedReason: "Delivered",
+          }),
+        ]}
+        selectedCardId={null}
+        onSelectCard={vi.fn()}
+      />,
+    );
+
+    const returnedReview = screen.getByText("Returned after review").closest("button")!;
+    expect(returnedReview.querySelector('[data-dispatch-resolution="returned_review"]')).not.toBeNull();
+    expect(returnedReview.textContent).toContain("Returned");
+
+    const returnedFailed = screen.getByText("Returned after failure").closest("button")!;
+    expect(returnedFailed.querySelector('[data-dispatch-resolution="returned_failed"]')).not.toBeNull();
+    expect(returnedFailed.textContent).toContain("Returned · failed");
+
+    // A neutral close reason (delivery awaiting review) must not read as a returned dispatch.
+    const neutral = screen.getByText("Neutral close reason").closest("button")!;
+    expect(neutral.querySelector("[data-dispatch-resolution]")).toBeNull();
+  });
+
   it("triggers justClaimed pulse when a WP5 card transitions from PendingDispatch into InProgress", () => {
     vi.useFakeTimers();
     const pendingCard = makeCard({

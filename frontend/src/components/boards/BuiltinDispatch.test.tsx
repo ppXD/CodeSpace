@@ -114,6 +114,16 @@ describe("Builtin dispatch", () => {
       harness: "custom-cli", model: "edited-model", executionRequestId: expect.any(String) });
   });
 
+  it("prefills Custom execution with the harness and model frozen into the last dispatch", () => {
+    open(makeCard({
+      dispatchMode: "Builtin",
+      dispatchHarness: "claude-code",
+      dispatchModel: "claude-sonnet-4",
+    }));
+    expect(screen.getByLabelText("Harness")).toHaveValue("claude-code");
+    expect(screen.getByLabelText("Model")).toHaveValue("claude-sonnet-4");
+  });
+
   it("closes only the open agent picker on first Escape and requires a valid selection after removal", async () => {
     const { onClose } = open(expired);
     const picker = await screen.findByRole("textbox", { name: /pick an agent/i });

@@ -3,6 +3,7 @@ using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Middlewares.Transactional;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Messages.Authorization;
 using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Dtos.Boards;
@@ -1957,11 +1958,11 @@ public sealed class BoardService : IBoardService, IScopedDependency
             {
                 if (card.Status != BoardCardStatus.PendingReview)
                     throw BoardException.Conflict("Only deliveries awaiting review can be returned.");
-                if (expectedDeliveredAt.HasValue)
-                {
-                    if (!card.DeliveredAt.HasValue || !SameDeliveryInstant(card.DeliveredAt.Value, expectedDeliveredAt.Value))
-                        throw BoardException.Conflict("Card delivery is stale; refresh and review the current delivery.");
-                }
+                // Mirror ConfirmCardReviewAsync: a caller without a delivery timestamp must not bypass the
+                // check for a card that has one (legacy/manual deliveries keep AssignmentRevision at 0).
+                if (card.DeliveredAt.HasValue != expectedDeliveredAt.HasValue
+                    || (card.DeliveredAt.HasValue && !SameDeliveryInstant(card.DeliveredAt.Value, expectedDeliveredAt!.Value)))
+                    throw BoardException.Conflict("Card delivery is stale; refresh and review the current delivery.");
 
                 var now = DateTimeOffset.UtcNow;
                 var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
@@ -1973,6 +1974,11 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 card.DeliveredAt = null;
                 card.DeliverySummary = null;
                 card.PrUrl = null;
+                // The delivery closed its WP5 dispatch with 'Delivered'; returning it re-opens the card for
+                // another revision, so the closed reason must say WHY the card sits in PendingDispatch —
+                // board lists have no timeline and read this column to show "returned for re-dispatch".
+                card.DispatchClosedAt = now;
+                card.DispatchClosedReason = "ReviewReturned";
                 card.LastModifiedDate = now;
                 if (actor.Type == BoardEventActorType.User && actor.Id.HasValue) card.LastModifiedBy = actor.Id.Value;
 
@@ -2017,11 +2023,12 @@ public sealed class BoardService : IBoardService, IScopedDependency
     {
         if (card.AssignmentRevision != expectedAssignmentRevision)
             throw BoardException.Conflict("Card delivery is stale; refresh and review the current delivery.");
-        if (expectedDeliveredAt.HasValue)
-        {
-            if (!card.DeliveredAt.HasValue || !SameDeliveryInstant(card.DeliveredAt.Value, expectedDeliveredAt.Value))
-                throw BoardException.Conflict("Card delivery is stale; refresh and review the current delivery.");
-        }
+        // A caller that omits the delivery timestamp must not silently skip the check for a card that
+        // HAS one: stale dialogs could otherwise confirm a newer delivery whenever the revision did
+        // not move (legacy/manual deliveries keep AssignmentRevision at 0). Both sides must agree.
+        if (card.DeliveredAt.HasValue != expectedDeliveredAt.HasValue
+            || (card.DeliveredAt.HasValue && !SameDeliveryInstant(card.DeliveredAt.Value, expectedDeliveredAt!.Value)))
+            throw BoardException.Conflict("Card delivery is stale; refresh and review the current delivery.");
     }
 
     private static bool IsMatchingReturnEvent(string? payloadJson, long assignmentRevision, DateTimeOffset? expectedDeliveredAt)
@@ -2040,11 +2047,18 @@ public sealed class BoardService : IBoardService, IScopedDependency
             else
                 return false;
             if (revision != assignmentRevision) return false;
-            if (!expectedDeliveredAt.HasValue) return true;
-            if (!doc.RootElement.TryGetProperty("deliveredAt", out var deliveredProp)
-                || deliveredProp.ValueKind != JsonValueKind.String
-                || !DateTimeOffset.TryParse(deliveredProp.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var deliveredAt))
-                return false;
+
+            var hasPayloadDeliveredAt = doc.RootElement.TryGetProperty("deliveredAt", out var deliveredProp)
+                && deliveredProp.ValueKind == JsonValueKind.String
+                && DateTimeOffset.TryParse(deliveredProp.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out _);
+            if (!expectedDeliveredAt.HasValue)
+            {
+                // No timestamp was supplied, so only a return event that also recorded none can match;
+                // otherwise a retry without a timestamp would claim an unrelated delivery's return.
+                return !hasPayloadDeliveredAt;
+            }
+            if (!hasPayloadDeliveredAt) return false;
+            DateTimeOffset.TryParse(deliveredProp.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var deliveredAt);
             return SameDeliveryInstant(deliveredAt, expectedDeliveredAt.Value);
         }
         catch (JsonException)
@@ -2085,15 +2099,13 @@ public sealed class BoardService : IBoardService, IScopedDependency
             await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? "Card archived", cancellationToken).ConfigureAwait(false);
             var unclaimedRequestId = card.CurrentExecutionRequestId;
             CloseUnclaimedWp5DispatchIfAny(card, now, "Archived");
-            if (unclaimedRequestId.HasValue && _db.Database.IsNpgsql())
+            if (unclaimedRequestId.HasValue)
             {
-                await _db.Database.ExecuteSqlInterpolatedAsync($"""
-                    UPDATE agent_dispatch_board_assignment
-                    SET closed_at = COALESCE(closed_at, {now}),
-                        close_reason = COALESCE(close_reason, 'Archived'),
-                        updated_at = {now}
-                    WHERE team_id = {teamId} AND execution_request_id = {unclaimedRequestId.Value}
-                    """, cancellationToken).ConfigureAwait(false);
+                // The assignment row and its DispatchClosed event belong to the WP5 dispatch module;
+                // delegate so archive and the manual close path share one write implementation and
+                // both providers (Postgres / InMemory) take the same code path.
+                await BoardDispatchLifecycleService.CloseUnclaimedForArchiveAsync(
+                    _db, teamId, card.Id, unclaimedRequestId.Value, now, cancellationToken).ConfigureAwait(false);
             }
 
             card.ArchivedAt = now;

@@ -222,6 +222,13 @@ export interface PendingDispatchResolution {
   nextStep: string;
 }
 
+const FAILED_DISPATCH_CLOSE_REASONS = new Set([
+  "failed",
+  "cancelled",
+  "forcereleased",
+  "releasedbeforestart",
+]);
+
 function parsePayloadObject(payloadJson: string | null | undefined): Record<string, unknown> {
   if (!payloadJson) return {};
   try {
@@ -367,6 +374,25 @@ export function resolvePendingDispatchResolution(
       label: "WP5 dispatch · Returned (needs input)",
       reason: "The agent requested more input.",
       nextStep: "Provide the missing input, then dispatch again.",
+    };
+  }
+  // Board lists load no timeline, so a review return must be recognizable from the card row alone.
+  if (closedReason?.toLowerCase() === "reviewreturned") {
+    return {
+      state: "returned_review",
+      label: "WP5 dispatch · Returned for re-dispatch",
+      reason: "The delivery was returned to Pending dispatch.",
+      nextStep: "Update the card if needed, then dispatch explicitly to start a new revision.",
+    };
+  }
+  // The execution-event sink records the closing event kind verbatim, so a released run leaves
+  // one of these reasons on the card row even though the timeline is not loaded by board lists.
+  if (FAILED_DISPATCH_CLOSE_REASONS.has(closedReason?.toLowerCase() ?? "")) {
+    return {
+      state: "returned_failed",
+      label: "WP5 dispatch · Returned after failure",
+      reason: closedReason ?? "The execution ended without delivery.",
+      nextStep: "Review the failure, update the card, and dispatch again.",
     };
   }
   return {

@@ -456,8 +456,9 @@ public sealed partial class StuckRunReconcilerService
             FROM board_card_event rwk
             WHERE rwk.card_id = c.id
               AND rwk.team_id = c.team_id
-              AND rwk.event_type = 'StatusChanged'
-              AND lower(COALESCE(rwk.payload_jsonb->>'to', '')) = 'pendingdispatch'
+              AND (rwk.event_type = 'ReviewReturned'
+                   OR (rwk.event_type = 'StatusChanged'
+                       AND lower(COALESCE(rwk.payload_jsonb->>'to', '')) = 'pendingdispatch'))
               AND (rwk.sequence > e.sequence OR (rwk.sequence = e.sequence AND rwk.created_date > e.created_date))
         )
         """;
@@ -473,8 +474,9 @@ public sealed partial class StuckRunReconcilerService
             FROM board_card_event rwk
             WHERE rwk.card_id = c.id
               AND rwk.team_id = c.team_id
-              AND rwk.event_type = 'StatusChanged'
-              AND lower(COALESCE(rwk.payload_jsonb->>'to', '')) = 'pendingdispatch'
+              AND (rwk.event_type = 'ReviewReturned'
+                   OR (rwk.event_type = 'StatusChanged'
+                       AND lower(COALESCE(rwk.payload_jsonb->>'to', '')) = 'pendingdispatch'))
               AND (rwk.sequence > e.sequence OR (rwk.sequence = e.sequence AND rwk.created_date > e.created_date))
         )
         """;
@@ -491,8 +493,9 @@ public sealed partial class StuckRunReconcilerService
             FROM board_card_event rwk
             WHERE rwk.card_id = c.id
               AND rwk.team_id = c.team_id
-              AND rwk.event_type = 'StatusChanged'
-              AND lower(COALESCE(rwk.payload_jsonb->>'to', '')) = 'pendingdispatch'
+              AND (rwk.event_type = 'ReviewReturned'
+                   OR (rwk.event_type = 'StatusChanged'
+                       AND lower(COALESCE(rwk.payload_jsonb->>'to', '')) = 'pendingdispatch'))
               AND (w.wake_at IS NULL OR rwk.created_date <= w.wake_at)
               AND (rwk.sequence > e.sequence OR (rwk.sequence = e.sequence AND rwk.created_date > e.created_date))
         )
@@ -510,8 +513,9 @@ public sealed partial class StuckRunReconcilerService
             FROM board_card_event rwk
             WHERE rwk.card_id = c.id
               AND rwk.team_id = c.team_id
-              AND rwk.event_type = 'StatusChanged'
-              AND lower(COALESCE(rwk.payload_jsonb->>'to', '')) = 'pendingdispatch'
+              AND (rwk.event_type = 'ReviewReturned'
+                   OR (rwk.event_type = 'StatusChanged'
+                       AND lower(COALESCE(rwk.payload_jsonb->>'to', '')) = 'pendingdispatch'))
               AND (w.wake_at IS NULL OR rwk.created_date <= w.wake_at)
               AND (rwk.sequence > e.sequence OR (rwk.sequence = e.sequence AND rwk.created_date > e.created_date))
         )

@@ -409,6 +409,52 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         return new((string?)null, result);
     }
 
+    /// <summary>
+    /// Closes the unclaimed assignment that belongs to a card being archived and records the same
+    /// <c>DispatchClosed</c> timeline event the manual close path writes. Mutates tracked rows only:
+    /// the caller's <c>SaveChanges</c>/transaction decides durability so archive stays one atomic write,
+    /// and Postgres plus InMemory share this path instead of an inline SQL statement elsewhere.
+    /// </summary>
+    public static async Task<bool> CloseUnclaimedForArchiveAsync(
+        CodeSpaceDbContext db,
+        Guid teamId,
+        Guid cardId,
+        Guid executionRequestId,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        var assignment = await db.AgentDispatchBoardAssignment
+            .FirstOrDefaultAsync(row => row.TeamId == teamId
+                && row.CardId == cardId
+                && row.ExecutionRequestId == executionRequestId, cancellationToken).ConfigureAwait(false);
+        if (assignment == null || assignment.ClosedAt != null) return false;
+
+        assignment.ClosedAt = now;
+        assignment.CloseReason = "Archived";
+        assignment.UpdatedAt = now;
+
+        var payload = JsonSerializer.Serialize(new
+        {
+            executionRequestId,
+            assignmentRevision = assignment.AssignmentRevision,
+            reason = "Archived",
+            returnToPending = false,
+        }, JsonOptions);
+        db.BoardCardEvent.Add(new BoardCardEvent
+        {
+            Id = Guid.NewGuid(),
+            TeamId = teamId,
+            CardId = cardId,
+            EventType = "DispatchClosed",
+            ActorType = BoardEventActorType.System,
+            ActorId = null,
+            ActorNameSnapshot = "WP5",
+            PayloadJson = payload,
+            CreatedDate = now,
+        });
+        return true;
+    }
+
     public async Task<BoardDispatchView?> GetAsync(Guid teamId, Guid executionRequestId,
         CancellationToken cancellationToken)
     {

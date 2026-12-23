@@ -329,6 +329,44 @@ describe("CardDetailDrawer", () => {
     expect(detailRefetch).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["Failed", "Cancelled", "ForceReleased", "ReleasedBeforeStart"])(
+    "refreshes the card when a %s event arrives over SSE",
+    (eventType) => {
+      mockStreamLive = true;
+      detailState.data = {
+        card: makeCard({
+          status: "PendingDispatch",
+          dispatchManaged: true,
+          currentExecutionRequestId: "req-live",
+          assignmentRevision: 2,
+          latestEventSequence: 1,
+        }),
+        timeline: [
+          makeEvent({ id: "e0", sequence: 1, eventType: "Dispatched", actorType: "User", actorNameSnapshot: "Alice" }),
+        ],
+      };
+
+      render(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+      expect(capturedStreamOnEvent).not.toBeNull();
+
+      // These closing events release the card back to PendingDispatch, so the row-level dispatch
+      // state changes and the drawer must refetch instead of only appending a timeline entry.
+      act(() => {
+        capturedStreamOnEvent?.(makeEvent({
+          id: `e-${eventType}`,
+          sequence: 2,
+          eventType,
+          actorType: "System",
+          actorNameSnapshot: "WP5",
+          payloadJson: JSON.stringify({ reason: `${eventType} over SSE` }),
+        }));
+      });
+
+      expect(detailRefetch).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Timeline (2)")).toBeInTheDocument();
+    },
+  );
+
   it("shows the assigned Builtin snapshot in the agent row and dispatch target", () => {
     detailState.data = {
       card: makeCard({
@@ -542,6 +580,9 @@ describe("CardDetailDrawer", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Return to Pending dispatch" }));
     const returnDialog = screen.getByRole("dialog", { name: /Return to Pending dispatch #7/i });
+    // The reason field must be editable for a healthy pending-review card (only a blocked card disables it).
+    const reasonField = within(returnDialog).getByLabelText(/Return reason/i) as HTMLTextAreaElement;
+    expect(reasonField.disabled).toBe(false);
     const returnSubmit = within(returnDialog).getByRole("button", { name: "Return to Pending dispatch" }) as HTMLButtonElement;
     expect(returnSubmit.disabled).toBe(true);
     fireEvent.change(within(returnDialog).getByLabelText(/Return reason/i), { target: { value: "  Needs regression test  " } });
