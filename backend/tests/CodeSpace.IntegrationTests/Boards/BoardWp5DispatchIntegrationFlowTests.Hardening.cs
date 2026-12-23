@@ -319,6 +319,23 @@ public sealed partial class BoardWp5DispatchIntegrationFlowTests
                 actor,
                 CancellationToken.None));
             createConflict.Kind.ShouldBe(FailureKind.Conflict);
+
+            // Replaying an explicit executionRequestId with multi-label by_label split returns an explicit
+            // Invalid error instead of a misleading title-mismatch 409.
+            var splitReplayError = await Should.ThrowAsync<BoardException>(() => dispatchService.CreateAndDispatchCardsAsync(
+                teamId,
+                new CreateBoardCardInput
+                {
+                    BoardId = boardId,
+                    Title = "Explicit replay card",
+                    Labels = ["backend", "frontend"],
+                    SplitMode = "by_label",
+                },
+                dispatchInput,
+                actor,
+                CancellationToken.None));
+            splitReplayError.Kind.ShouldBe(FailureKind.Invalid);
+            splitReplayError.Message.ShouldContain("splitMode='single'");
         }
 
         using (var scope = _fixture.BeginScope())

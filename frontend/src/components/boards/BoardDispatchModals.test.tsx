@@ -922,7 +922,7 @@ describe("CloseCardDispatchModal", () => {
     });
 
     renderWithQuery(<DispatchCardModal card={makeCard()} onClose={vi.fn()} />);
-    fireEvent.click(screen.getByRole("radio", { name: "Instance" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Agent instance" }));
     await waitFor(() => expect(listInstancesMock).toHaveBeenCalledTimes(1));
     fireEvent.click(await screen.findByRole("button", { name: "Target agent instance" }));
     expect(await screen.findByRole("option", { name: /Frontend Specialist.*#frontend #review · 2 skills, 1 MCP · React and CSS reviewer/i })).toBeInTheDocument();

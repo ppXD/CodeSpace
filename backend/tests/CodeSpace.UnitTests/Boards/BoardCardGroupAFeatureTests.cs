@@ -591,4 +591,59 @@ public sealed class BoardCardGroupAFeatureTests
         satisfiedAt.ShouldNotBeNull();
         Math.Abs((satisfiedAt!.Value - t3).Ticks).ShouldBeLessThan(TimeSpan.TicksPerMillisecond);
     }
+
+    [Theory]
+    [InlineData(BoardCardStatus.InProgress, BoardCardStatus.PendingDispatch, true)]
+    [InlineData(BoardCardStatus.PendingReview, BoardCardStatus.Done, false)]
+    public async Task SetCardStatus_closes_unclaimed_wp5_assignment_and_records_dispatch_closed_event(
+        BoardCardStatus initialStatus,
+        BoardCardStatus targetStatus,
+        bool expectedReturnToPending)
+    {
+        var f = await CreateFixtureAsync();
+        var actor = BoardActor.User(f.OwnerId, "Alice");
+        var card = await CreateCardAsync(f, "Status close dispatch");
+        var requestId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+
+        var entity = await f.Db.BoardCard.SingleAsync(c => c.Id == card.Id);
+        entity.Status = initialStatus;
+        entity.CurrentExecutionRequestId = requestId;
+        entity.DispatchManaged = true;
+        entity.AssignmentRevision = 3;
+        f.Db.AgentDispatchBoardAssignment.Add(new AgentDispatchBoardAssignment
+        {
+            ExecutionRequestId = requestId,
+            TeamId = f.TeamId,
+            BoardId = f.Board.Id,
+            CardId = card.Id,
+            AssignmentRevision = 3,
+            DispatchMode = "Member",
+            DispatchDeadlineAt = now.AddMinutes(30),
+            CreatedAt = now,
+            UpdatedAt = now,
+        });
+        await f.Db.SaveChangesAsync();
+
+        var result = await f.Boards.SetCardStatusAsync(
+            f.TeamId, card.Id, targetStatus, "Transitioned", actor, CancellationToken.None);
+
+        result.Card.Status.ShouldBe(targetStatus);
+        result.Card.CurrentExecutionRequestId.ShouldBeNull();
+        result.Card.DispatchClosedAt.ShouldNotBeNull();
+        result.Card.DispatchClosedReason.ShouldBe("StatusChanged");
+
+        var assignment = await f.Db.AgentDispatchBoardAssignment
+            .SingleAsync(a => a.ExecutionRequestId == requestId);
+        assignment.ClosedAt.ShouldNotBeNull();
+        assignment.CloseReason.ShouldBe("StatusChanged");
+
+        var closedEvent = await f.Db.BoardCardEvent
+            .SingleAsync(e => e.CardId == card.Id && e.EventType == "DispatchClosed");
+        using var payload = JsonDocument.Parse(closedEvent.PayloadJson);
+        payload.RootElement.GetProperty("executionRequestId").GetGuid().ShouldBe(requestId);
+        payload.RootElement.GetProperty("assignmentRevision").GetInt64().ShouldBe(3);
+        payload.RootElement.GetProperty("reason").GetString().ShouldBe("StatusChanged");
+        payload.RootElement.GetProperty("returnToPending").GetBoolean().ShouldBe(expectedReturnToPending);
+    }
 }

@@ -816,7 +816,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
         foreach (var card in cards)
         {
             await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, "Board deleted", cancellationToken).ConfigureAwait(false);
-            CloseUnclaimedWp5DispatchIfAny(card, now, "BoardDeleted");
+            await CloseUnclaimedWp5DispatchIfAnyAsync(card, now, "BoardDeleted", returnToPending: false, cancellationToken).ConfigureAwait(false);
             card.ArchivedAt = now;
             card.LastModifiedDate = now;
             card.LastModifiedBy = actorUserId;
@@ -1721,8 +1721,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
             // Rule: if the card currently holds an Active lease, revoke it BEFORE applying the status change.
             leaseRevoked = await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? $"Status changed to {targetStatus}", cancellationToken).ConfigureAwait(false);
-            if (targetStatus != BoardCardStatus.PendingDispatch)
-                CloseUnclaimedWp5DispatchIfAny(card, now, "StatusChanged");
+            await CloseUnclaimedWp5DispatchIfAnyAsync(card, now, "StatusChanged", returnToPending: targetStatus == BoardCardStatus.PendingDispatch, cancellationToken).ConfigureAwait(false);
 
             card.Status = targetStatus;
             if (targetStatus == BoardCardStatus.Done && !card.CompletedAt.HasValue)
@@ -2097,16 +2096,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
             var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
 
             await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? "Card archived", cancellationToken).ConfigureAwait(false);
-            var unclaimedRequestId = card.CurrentExecutionRequestId;
-            CloseUnclaimedWp5DispatchIfAny(card, now, "Archived");
-            if (unclaimedRequestId.HasValue)
-            {
-                // The assignment row and its DispatchClosed event belong to the WP5 dispatch module;
-                // delegate so archive and the manual close path share one write implementation and
-                // both providers (Postgres / InMemory) take the same code path.
-                await BoardDispatchLifecycleService.CloseUnclaimedForArchiveAsync(
-                    _db, teamId, card.Id, unclaimedRequestId.Value, now, cancellationToken).ConfigureAwait(false);
-            }
+            await CloseUnclaimedWp5DispatchIfAnyAsync(card, now, "Archived", returnToPending: false, cancellationToken).ConfigureAwait(false);
 
             card.ArchivedAt = now;
             card.LastModifiedDate = now;
@@ -2227,12 +2217,20 @@ public sealed class BoardService : IBoardService, IScopedDependency
              .Replace("%", "\\%", StringComparison.Ordinal)
              .Replace("_", "\\_", StringComparison.Ordinal);
 
-    private static void CloseUnclaimedWp5DispatchIfAny(BoardCard card, DateTimeOffset now, string reason)
+    private async Task CloseUnclaimedWp5DispatchIfAnyAsync(
+        BoardCard card,
+        DateTimeOffset now,
+        string reason,
+        bool returnToPending,
+        CancellationToken cancellationToken)
     {
         if (!card.CurrentExecutionRequestId.HasValue || card.CurrentAgentRunId.HasValue) return;
+        var unclaimedRequestId = card.CurrentExecutionRequestId.Value;
         card.CurrentExecutionRequestId = null;
         card.DispatchClosedAt = now;
         card.DispatchClosedReason = reason;
+        await BoardDispatchLifecycleService.CloseUnclaimedAssignmentAsync(
+            _db, card.TeamId, card.Id, unclaimedRequestId, reason, returnToPending, now, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<bool> RevokeActiveLeaseIfAnyAsync(BoardCard card, DateTimeOffset now, BoardActor actor, string? actorName, string reason, CancellationToken cancellationToken)

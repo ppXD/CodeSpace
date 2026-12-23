@@ -36,6 +36,9 @@ import { isHttpUrl, parseProgressMeta, parseStatusChange } from "./cardMarkdownU
 
 const CARD_MUTATION_EVENTS = new Set([
   "Leased",
+  "Claimed",
+  "StartGranted",
+  "RunStarted",
   "Delivered",
   "LeaseReleased",
   "LeaseRevoked",

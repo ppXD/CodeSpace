@@ -136,6 +136,16 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         CreateAndDispatchBoardCardsResult result;
 
         var hasExplicitRequestId = dispatchInput.ExecutionRequestId is { } explicitRequestId && explicitRequestId != Guid.Empty;
+        if (hasExplicitRequestId)
+        {
+            var rawSplitMode = string.IsNullOrWhiteSpace(createInput.SplitMode) ? "by_label" : createInput.SplitMode.Trim();
+            if (string.Equals(rawSplitMode, "by_label", StringComparison.OrdinalIgnoreCase)
+                && BoardCardStateMachine.NormalizeLabels(createInput.Labels).Count > 1)
+            {
+                throw BoardException.Invalid(
+                    "executionRequestId cannot be reused across multiple split cards; set splitMode='single' or omit executionRequestId.");
+            }
+        }
         try
         {
             await using var tx = await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false);

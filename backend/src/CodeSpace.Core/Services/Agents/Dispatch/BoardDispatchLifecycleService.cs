@@ -415,11 +415,22 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
     /// the caller's <c>SaveChanges</c>/transaction decides durability so archive stays one atomic write,
     /// and Postgres plus InMemory share this path instead of an inline SQL statement elsewhere.
     /// </summary>
-    public static async Task<bool> CloseUnclaimedForArchiveAsync(
+    public static Task<bool> CloseUnclaimedForArchiveAsync(
         CodeSpaceDbContext db,
         Guid teamId,
         Guid cardId,
         Guid executionRequestId,
+        DateTimeOffset now,
+        CancellationToken cancellationToken) =>
+        CloseUnclaimedAssignmentAsync(db, teamId, cardId, executionRequestId, "Archived", returnToPending: false, now, cancellationToken);
+
+    public static async Task<bool> CloseUnclaimedAssignmentAsync(
+        CodeSpaceDbContext db,
+        Guid teamId,
+        Guid cardId,
+        Guid executionRequestId,
+        string reason,
+        bool returnToPending,
         DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -430,15 +441,15 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         if (assignment == null || assignment.ClosedAt != null) return false;
 
         assignment.ClosedAt = now;
-        assignment.CloseReason = "Archived";
+        assignment.CloseReason = reason;
         assignment.UpdatedAt = now;
 
         var payload = JsonSerializer.Serialize(new
         {
             executionRequestId,
             assignmentRevision = assignment.AssignmentRevision,
-            reason = "Archived",
-            returnToPending = false,
+            reason,
+            returnToPending,
         }, JsonOptions);
         db.BoardCardEvent.Add(new BoardCardEvent
         {

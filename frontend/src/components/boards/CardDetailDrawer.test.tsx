@@ -665,6 +665,27 @@ describe("CardDetailDrawer", () => {
     fireEvent.click(screen.getAllByRole("link", { name: /View agent run details/i })[0]);
     expect(onNavRun).toHaveBeenCalledWith("run-1");
   });
+
+  it("refetches card detail when Claimed, StartGranted, or RunStarted live events arrive", () => {
+    detailState.data = {
+      card: makeCard({ status: "PendingDispatch", dispatchManaged: true }),
+      timeline: [],
+    };
+    renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+
+    expect(capturedStreamOnEvent).not.toBeNull();
+    for (const [index, eventType] of (["Claimed", "StartGranted", "RunStarted"] as const).entries()) {
+      act(() => {
+        capturedStreamOnEvent!(makeEvent({
+          id: `ev-${eventType}`,
+          sequence: index + 1,
+          eventType,
+        }));
+      });
+    }
+
+    expect(detailRefetch).toHaveBeenCalledTimes(3);
+  });
 });
 
 function makeEvent(overrides: Partial<BoardCardEventDto> = {}): BoardCardEventDto {
