@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Activity, Cloud, Cpu, FolderGit2, Info, Laptop, Lock, Monitor, PauseCircle, Server, Sparkles, Tag, Terminal, Zap } from "lucide-react";
+import { Activity, Cloud, Cpu, FolderGit2, Info, Laptop, Lock, Monitor, PauseCircle, Plug, Server, Sparkles, Tag, Terminal, Zap } from "lucide-react";
 import type { AgentInstanceDto } from "@/api/agentInstances";
 import { repositoriesApi } from "@/api/repositories";
 import { InstanceGrants } from "./InstanceGrants";
@@ -19,6 +19,9 @@ export function InstanceDetail({ instance, teamId, teamSlug }: { instance: Agent
   const repositories = repos.isError ? [] : (repos.data ?? []).filter(repo => repo.teamId === teamId && repo.status === "Active");
   const HostIcon = instance.agentHostType === "cloud" ? Cloud : Laptop;
   const shortId = instance.id.slice(-6);
+  const skillNames = instance.capabilitiesSummary?.skillNames ?? [];
+  const mcpServerNames = instance.capabilitiesSummary?.mcpServerNames ?? [];
+  const hasCapabilities = skillNames.length > 0 || mcpServerNames.length > 0;
 
   return <div className="ai-detail">
     <section className="ai-card ai-hero">
@@ -34,6 +37,7 @@ export function InstanceDetail({ instance, teamId, teamSlug }: { instance: Agent
               {instance.deviceLabel && <span className="ai-sep" aria-hidden="true">·</span>}
               <code className="ai-id-chip">#{shortId}</code>
             </div>
+            {instance.description && <p className="ai-hero-desc">{instance.description}</p>}
           </div>
         </div>
         <span
@@ -80,12 +84,43 @@ export function InstanceDetail({ instance, teamId, teamSlug }: { instance: Agent
             {instance.lastSeenAt ? timeText(instance.lastSeenAt) : "Never connected"}
           </dd>
         </div>
+        {instance.requireLabelMatch && <div className="ai-fact">
+          <dt><Tag size={12} aria-hidden="true" />Member dispatch</dt>
+          <dd>Label match required</dd>
+        </div>}
         {instance.pauseReason && <div className="ai-fact ai-fact-warn">
           <dt><PauseCircle size={12} aria-hidden="true" />Pause reason</dt>
           <dd>{instance.pauseReason === "Logout" ? "Signed out" : "Paused manually"}</dd>
         </div>}
       </dl>
     </section>
+
+    {hasCapabilities && (
+      <section className="ai-card">
+        <div className="ai-card-head">
+          <span className="ai-card-title"><Plug size={15} aria-hidden="true" /><h2>Capabilities</h2></span>
+          <span className="ai-count-badge">{skillNames.length + mcpServerNames.length}</span>
+        </div>
+        <div className="ai-cap-groups">
+          {skillNames.length > 0 && (
+            <div className="ai-cap-group">
+              <span className="ai-cap-label">Skills</span>
+              <div className="ai-tag-list">
+                {skillNames.map(name => <span key={name} className="ai-tag">{name}</span>)}
+              </div>
+            </div>
+          )}
+          {mcpServerNames.length > 0 && (
+            <div className="ai-cap-group">
+              <span className="ai-cap-label">MCP servers</span>
+              <div className="ai-tag-list">
+                {mcpServerNames.map(name => <span key={name} className="ai-tag">{name}</span>)}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+    )}
 
     <div className="ai-config-grid">
       <section className="ai-card">

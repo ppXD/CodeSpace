@@ -278,3 +278,42 @@ it("renders standalone Agent instances title without nested Agents section tabs"
   expect(screen.queryByRole("navigation", { name: "Agents" })).toBeNull();
   expect(screen.queryByRole("link", { name: "Roles" })).toBeNull();
 });
+
+it("groups instances sharing hostDeviceKey and shows description and capabilities", async () => {
+  setup();
+  const fe: AgentInstanceDto = {
+    ...device,
+    id: "prof-fe",
+    displayName: "Frontend Specialist",
+    description: "Handles React and CSS tasks",
+    hostDeviceKey: "mbp-shared",
+    deviceLabel: "Alice MBP",
+    requireLabelMatch: true,
+    capabilitiesSummary: { skillNames: ["react", "ui-ux"], mcpServerNames: ["figma"] },
+  };
+  const be: AgentInstanceDto = {
+    ...device,
+    id: "prof-be",
+    displayName: "Backend Specialist",
+    description: "Handles .NET APIs",
+    hostDeviceKey: "mbp-shared",
+    deviceLabel: "Alice MBP",
+    capabilitiesSummary: { skillNames: ["dotnet"], mcpServerNames: [] },
+  };
+  vi.spyOn(api, "listInstances").mockResolvedValue({ items: [fe, be], nextCursor: null });
+  vi.spyOn(api, "getInstance").mockResolvedValue(fe);
+
+  await renderRoute(root);
+  const list = await screen.findByRole("list");
+  expect(within(list).getByText("Alice MBP", { selector: ".ai-device-group-label" })).toBeVisible();
+  expect(within(list).getByText("Handles React and CSS tasks")).toBeVisible();
+  expect(within(list).getByText("2 skills")).toBeVisible();
+  expect(within(list).getByText("1 MCP")).toBeVisible();
+
+  fireEvent.click(within(list).getByText("Frontend Specialist"));
+  expect(await screen.findByText("Capabilities")).toBeVisible();
+  expect(screen.getByText("Label match required")).toBeVisible();
+  expect(screen.getByText("react")).toBeVisible();
+  expect(screen.getByText("figma")).toBeVisible();
+  expect(screen.getByText("Handles React and CSS tasks")).toBeVisible();
+});

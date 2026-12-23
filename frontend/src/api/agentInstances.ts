@@ -4,9 +4,16 @@ import { fetchJson } from "./request";
 export type AgentInstanceAction = "pause" | "resume" | "revoke" | "labels" | "repository-grants" | "settings" | "rotate";
 export type AgentDispatchState = "Queued" | "Leased" | "StartGranted" | "Started" | "Uncertain" | "Settled";
 
+export interface AgentInstanceCapabilitiesSummary {
+  skillNames: string[];
+  mcpServerNames: string[];
+}
+
 export interface AgentInstanceDto {
   id: string;
   displayName: string;
+  description?: string | null;
+  hostDeviceKey?: string | null;
   deviceLabel: string | null;
   agentHostType: "client" | "cloud";
   os: "linux" | "macos" | "windows" | null;
@@ -15,6 +22,8 @@ export interface AgentInstanceDto {
   lifecycleStatus: "Active" | "Paused" | "Revoked";
   pauseReason: "Manual" | "Logout" | null;
   autoAcceptEnabled: boolean;
+  requireLabelMatch?: boolean;
+  capabilitiesSummary?: AgentInstanceCapabilitiesSummary | null;
   lastSeenAt: string | null;
   connectionStatus: "NeverConnected" | "Online" | "Offline";
   acceptanceStatus: "Revoked" | "Paused" | "Uncertain" | "Busy" | "Auto" | "Manual";

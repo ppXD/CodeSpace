@@ -46,13 +46,17 @@ public sealed class AgentInstancesController(IMediator mediator) : ControllerBas
     public async Task<IActionResult> Grants(Guid id, [FromBody] GrantsInput body, CancellationToken ct) =>
         Ok(await mediator.Send(new ReplaceAgentInstanceGrantsCommand(id, body.Version, body.RepositoryIds), ct));
 
-    public sealed record StateInput(long Version, string? PauseReason = null, bool? AutoAcceptEnabled = null, string? Model = null);
+    public sealed record StateInput(long Version, string? PauseReason = null, bool? AutoAcceptEnabled = null, string? Model = null,
+        string? DisplayName = null, string? Description = null, string? HostDeviceKey = null,
+        bool? RequireLabelMatch = null, CodeSpace.Messages.Dtos.AgentInstances.AgentInstanceCapabilitiesSummary? CapabilitiesSummary = null);
     public sealed record TrialInput(string? Prompt = null, Guid? RequestId = null);
 
     [HttpPatch("{id:guid}/settings")]
     public async Task<IActionResult> Settings(Guid id, [FromBody] StateInput body, CancellationToken ct) =>
         Ok(await mediator.Send(new ChangeAgentInstanceStateCommand(id, body.Version, "settings",
-            AutoAcceptEnabled: body.AutoAcceptEnabled, Model: body.Model), ct));
+            AutoAcceptEnabled: body.AutoAcceptEnabled, Model: body.Model,
+            DisplayName: body.DisplayName, Description: body.Description, HostDeviceKey: body.HostDeviceKey,
+            RequireLabelMatch: body.RequireLabelMatch, CapabilitiesSummary: body.CapabilitiesSummary), ct));
 
     [HttpPost("{id:guid}/trials")]
     public async Task<IActionResult> SubmitTrial(Guid id, [FromBody] TrialInput? body, CancellationToken ct) =>

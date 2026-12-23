@@ -1,0 +1,116 @@
+using System.Text.Json;
+using CodeSpace.Messages.Agents;
+using CodeSpace.Messages.Dtos.AgentInstances;
+
+namespace CodeSpace.Core.Services.Agents.Instances;
+
+public static class AgentInstanceProfileMetadata
+{
+    public const int MaxDisplayNameLength = 128;
+    public const int MaxDescriptionLength = 500;
+    public const int MaxHostDeviceKeyLength = 128;
+    public const int MaxCapabilityItems = 50;
+    public const int MaxCapabilityNameLength = 128;
+
+    public static string? NormalizeOptionalText(string? value, int maxLength)
+    {
+        if (value is null) return null;
+        if (value.Contains('\0')) throw AgentInstanceException.Invalid();
+        var trimmed = value.Trim();
+        if (trimmed.Length == 0) return null;
+        if (trimmed.Length > maxLength) throw AgentInstanceException.Invalid();
+        return trimmed;
+    }
+
+    public static string? NormalizeDisplayName(string? value) =>
+        NormalizeOptionalText(value, MaxDisplayNameLength);
+
+    public static string? NormalizeDescription(string? value) =>
+        NormalizeOptionalText(value, MaxDescriptionLength);
+
+    public static string? NormalizeHostDeviceKey(string? value) =>
+        NormalizeOptionalText(value, MaxHostDeviceKeyLength);
+
+    public static string SerializeSummary(AgentInstanceCapabilitiesSummary? summary)
+    {
+        if (summary is null) return "{}";
+        var skillNames = NormalizeNameList(summary.SkillNames);
+        var mcpServerNames = NormalizeNameList(summary.McpServerNames);
+        if (skillNames.Count == 0 && mcpServerNames.Count == 0) return "{}";
+        return JsonSerializer.Serialize(new AgentInstanceCapabilitiesSummary
+        {
+            SkillNames = skillNames,
+            McpServerNames = mcpServerNames,
+        }, AgentJson.Options);
+    }
+
+    public static bool SummaryEquals(string? leftJson, string? rightJson)
+    {
+        var left = ParseSummary(leftJson);
+        var right = ParseSummary(rightJson);
+        if (left is null && right is null) return true;
+        if (left is null || right is null) return false;
+        return left.SkillNames.SequenceEqual(right.SkillNames, StringComparer.Ordinal)
+            && left.McpServerNames.SequenceEqual(right.McpServerNames, StringComparer.Ordinal);
+    }
+
+    public static AgentInstanceCapabilitiesSummary? ParseSummary(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        var trimmed = json.Trim();
+        if (trimmed == "{}") return null;
+
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<AgentInstanceCapabilitiesSummary>(trimmed, AgentJson.Options);
+            if (parsed is null) return null;
+            var skills = FilterParsedNames(parsed.SkillNames);
+            var mcps = FilterParsedNames(parsed.McpServerNames);
+            if (skills.Count == 0 && mcps.Count == 0) return null;
+            return new AgentInstanceCapabilitiesSummary
+            {
+                SkillNames = skills,
+                McpServerNames = mcps,
+            };
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static IReadOnlyList<string> NormalizeNameList(IReadOnlyList<string>? values)
+    {
+        if (values is null || values.Count == 0) return [];
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<string>(values.Count);
+        foreach (var raw in values)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || raw.Contains('\0'))
+                throw AgentInstanceException.Invalid();
+            var trimmed = raw.Trim();
+            if (trimmed.Length > MaxCapabilityNameLength)
+                throw AgentInstanceException.Invalid();
+            if (seen.Add(trimmed))
+                result.Add(trimmed);
+        }
+        if (result.Count > MaxCapabilityItems)
+            throw AgentInstanceException.Invalid();
+        return result;
+    }
+
+    private static IReadOnlyList<string> FilterParsedNames(IReadOnlyList<string>? values)
+    {
+        if (values is null || values.Count == 0) return [];
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<string>(values.Count);
+        foreach (var raw in values)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || raw.Contains('\0')) continue;
+            var trimmed = raw.Trim();
+            if (trimmed.Length <= MaxCapabilityNameLength && seen.Add(trimmed))
+                result.Add(trimmed);
+        }
+        return result;
+    }
+}
