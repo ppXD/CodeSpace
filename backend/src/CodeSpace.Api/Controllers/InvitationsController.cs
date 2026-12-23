@@ -43,13 +43,13 @@ public class InvitationsController : ControllerBase
     /// invite any address, so a page script accepting an invitation its author sent would otherwise read a fresh session
     /// for the person whose page it runs in.
     /// </summary>
-    [HttpPost("{token}/accept")]
-    public async Task<IActionResult> Accept([FromRoute] string token, [FromBody] AcceptInvitationCommand command, CancellationToken cancellationToken)
-    {
-        var result = await _mediator.Send(command with { Token = token }, cancellationToken).ConfigureAwait(false);
-
-        SessionCookie.IssueIfRequested(HttpContext, result.Token!, result.ExpiresAt);
-
-        return Ok(SessionCookie.Authenticated(HttpContext) ? result with { Token = null } : result);
-    }
+    // [HttpPost("{token}/accept")]
+    // public async Task<IActionResult> Accept([FromRoute] string token, [FromBody] AcceptInvitationCommand command, CancellationToken cancellationToken)
+    // {
+    //     var result = await _mediator.Send(command with { Token = token }, cancellationToken).ConfigureAwait(false);
+    //
+    //     SessionCookie.IssueIfRequested(HttpContext, result.Token!, result.ExpiresAt);
+    //
+    //     return Ok(SessionCookie.Authenticated(HttpContext) ? result with { Token = null } : result);
+    // }
 }

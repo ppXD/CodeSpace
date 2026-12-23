@@ -2658,4 +2658,43 @@ public sealed class AgentInstanceBoardDispatchFlowTests : IClassFixture<Postgres
             _readerCancellation.Dispose();
         }
     }
+
+    [SkippableFact]
+    public async Task Require_label_match_blocks_untagged_member_dispatch_but_allows_tagged_and_instance_dispatch()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var ct = timeout.Token;
+        await EnsureBoardSchemaAsync(ct);
+
+        var team = await BoardTeam.CreateAsync(_fixture);
+        var specialist = await RegisterDeviceAsync(team, "specialist-fe", autoAccept: true);
+        await team.Send(new ChangeAgentInstanceStateCommand(
+            specialist.InstanceId, 1, "settings",
+            DisplayName: "FE Specialist", RequireLabelMatch: true));
+        await team.Send(new ReplaceAgentInstanceLabelsCommand(
+            specialist.InstanceId, 2, ["frontend"]));
+
+        var boardId = await CreateBoardAsync(team, "Routing Board", "ExternalConfirm", ct);
+        var untaggedMemberCard = await CreateCardAsync(
+            team, boardId, 1, "Untagged member card", "Goal 1", "[]", null,
+            "ExternalConfirm", DateTimeOffset.UtcNow, ct);
+        var taggedMemberCard = await CreateCardAsync(
+            team, boardId, 2, "Tagged member card", "Goal 2", "[\"frontend\"]", null,
+            "ExternalConfirm", DateTimeOffset.UtcNow, ct);
+        var untaggedInstanceCard = await CreateCardAsync(
+            team, boardId, 3, "Untagged instance card", "Goal 3", "[]", null,
+            "ExternalConfirm", DateTimeOffset.UtcNow, ct);
+
+        await DispatchRequiredAsync(team, untaggedMemberCard, AgentDispatchTargetModes.Member, team.Owner, null, ct);
+        await DispatchRequiredAsync(team, taggedMemberCard, AgentDispatchTargetModes.Member, team.Owner, null, ct);
+        await DispatchRequiredAsync(team, untaggedInstanceCard, AgentDispatchTargetModes.Instance, null, specialist.InstanceId, ct);
+
+        var tasks = await team.Send(new ListAgentInstanceBoardTasksQuery(specialist.InstanceId, boardId, null, 20));
+        var byCard = tasks.Items.ToDictionary(x => x.CardId);
+
+        byCard[untaggedMemberCard].CanClaim.ShouldBeFalse();
+        byCard[untaggedMemberCard].IneligibleReason.ShouldBe(BoardDispatchEligibility.LabelMismatch);
+        byCard[taggedMemberCard].CanClaim.ShouldBeTrue();
+        byCard[untaggedInstanceCard].CanClaim.ShouldBeTrue();
+    }
 }

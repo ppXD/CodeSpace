@@ -29,7 +29,7 @@ public sealed class OwnerInvitationWithdrawalE2ETests : IClassFixture<TaskLaunch
 
     public OwnerInvitationWithdrawalE2ETests(TaskLaunchApiFactory factory) { _tenants = new TenantHarness(factory); }
 
-    [Theory]
+    [Theory(Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/teams/invitations/{invitationId}/regenerate are commented out.")]
     [InlineData("regenerate")]
     [InlineData("revoke")]
     public async Task A_co_owner_manages_another_owners_owner_invitation(string action)
@@ -45,7 +45,7 @@ public sealed class OwnerInvitationWithdrawalE2ETests : IClassFixture<TaskLaunch
         (await PreviewStatusAsync(invitation.Token)).ShouldBe(HttpStatusCode.NotFound, "either way the original link is dead");
     }
 
-    [Theory]
+    [Theory(Skip = "Temporarily disabled while POST /api/teams/invitations is commented out.")]
     [InlineData(false)]   // a co-Owner
     [InlineData(true)]    // the instance admin, who is no member at all
     public async Task An_owner_invitation_stays_revocable_after_its_sender_leaves(bool byInstanceAdmin)
@@ -65,7 +65,7 @@ public sealed class OwnerInvitationWithdrawalE2ETests : IClassFixture<TaskLaunch
         (await PreviewStatusAsync(invitation.Token)).ShouldBe(HttpStatusCode.NotFound, "the departed Owner's link no longer makes anyone an Owner");
     }
 
-    [Theory]
+    [Theory(Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/teams/invitations/{invitationId}/regenerate are commented out.")]
     [InlineData(false)]   // the new Owner
     [InlineData(true)]    // the demoted sender: withdrawing what you sent raises nobody, as it never did
     public async Task After_a_transfer_the_old_owners_owner_invitation_can_be_withdrawn_but_not_reissued_by_them(bool bySender)

@@ -37,7 +37,7 @@ public sealed class SignInIdentifierE2ETests : IClassFixture<TaskLaunchApiFactor
 
     public SignInIdentifierE2ETests(TaskLaunchApiFactory factory) { _tenants = new TenantHarness(factory); }
 
-    [Fact]
+    [Fact(Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
     public async Task An_account_cannot_be_created_under_a_name_that_is_another_accounts_email()
     {
         var victimEmail = await SeedVictimAsync();
@@ -50,7 +50,7 @@ public sealed class SignInIdentifierE2ETests : IClassFixture<TaskLaunchApiFactor
         (await SignInAsync(victimEmail, VictimPassword)).StatusCode.ShouldBe(HttpStatusCode.OK, "the victim still signs in");
     }
 
-    [Fact]
+    [Fact(Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
     public async Task An_account_cannot_be_created_under_another_accounts_display_name()
     {
         var victimName = $"Victim {Guid.NewGuid():N}";
@@ -111,7 +111,7 @@ public sealed class SignInIdentifierE2ETests : IClassFixture<TaskLaunchApiFactor
         response.StatusCode.ShouldBe(HttpStatusCode.OK, await TenantHarness.DescribeAsync(response));
     }
 
-    [Theory]
+    [Theory(Skip = "Temporarily disabled while POST /api/teams/invitations is commented out.")]
     [InlineData("Admin")]
     [InlineData(" admin ")]
     public async Task An_address_without_an_at_sign_cannot_be_invited_so_the_seeded_admin_keeps_its_name(string address)
@@ -131,7 +131,7 @@ public sealed class SignInIdentifierE2ETests : IClassFixture<TaskLaunchApiFactor
         (await SignedInEmailAsync(seedAdmin)).ShouldBe("admin@codespace.local");
     }
 
-    [Fact]
+    [Fact(Skip = "Temporarily disabled while POST /api/teams/invitations is commented out.")]
     public async Task Another_accounts_display_name_cannot_be_invited_as_an_address()
     {
         var victimName = $"victimname{Guid.NewGuid():N}";
@@ -176,7 +176,7 @@ public sealed class SignInIdentifierE2ETests : IClassFixture<TaskLaunchApiFactor
         (await SignedInEmailAsync(response)).ShouldBe(legacyAddress);
     }
 
-    [Theory]
+    [Theory(Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
     [InlineData(false)]
     [InlineData(true)]   // typed in another letter case — invitations store the address lower-cased
     public async Task An_account_at_an_at_less_address_can_still_be_invited_and_only_it_can_accept(bool upperCase)

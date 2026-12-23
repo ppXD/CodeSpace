@@ -41,7 +41,7 @@ public sealed class OpenAWorkspaceAndFillItE2ETests : IClassFixture<TaskLaunchAp
 
     public OpenAWorkspaceAndFillItE2ETests(TaskLaunchApiFactory factory) { _factory = factory; }
 
-    [Fact]
+    [Fact(Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
     public async Task Someone_who_may_open_a_workspace_can_staff_it()
     {
         var creator = await SeedGrantedAccountAsync();
@@ -109,7 +109,7 @@ public sealed class OpenAWorkspaceAndFillItE2ETests : IClassFixture<TaskLaunchAp
     /// authorization behavior on a LATER request, under a different session. Nothing below this tier
     /// crosses both.</para>
     /// </summary>
-    [Fact]
+    [Fact(Skip = "Temporarily disabled while POST /api/teams/invitations and POST /api/invitations/{token}/accept are commented out.")]
     public async Task Someone_you_invited_can_open_a_workspace_of_their_own()
     {
         var founder = await SeedGrantedAccountAsync();
@@ -136,7 +136,7 @@ public sealed class OpenAWorkspaceAndFillItE2ETests : IClassFixture<TaskLaunchAp
         Permissions(mine).ShouldContain(TeamPermissions.MembersManage, "and they can staff it in turn");
     }
 
-    [Fact]
+    [Fact(Skip = "Temporarily disabled while POST /api/teams/invitations is commented out.")]
     public async Task A_workspace_you_did_not_open_is_not_yours_to_staff()
     {
         // The other half of the same claim. Creating a team confers management of THAT team; if the

@@ -1,0 +1,40 @@
+# Agent Note: 外部执行端多角色元数据与成员派工路由约束
+
+Status: implemented
+
+## Problem
+
+一个用户的单个 MetisWork Host 需要在 CodeSpace 上表现为多个具备不同角色描述、Skill 与 MCP 能力的执行端 Agent。现有 `agent_instance` 表的 `ck_agent_instance_client_identity` 约束强制 `client` 实例的 `display_name IS NULL`，且缺少角色描述、设备归组标识、非敏感能力摘要与 `Member` 派工防抢单约束；`AgentRunService.CreateExternalAsync` 生成快照时也会忽略 `client` 实例的自定义名称。
+
+## Decision
+
+将本机每个自定义 Agent Profile 映射为一条独立的 `AgentInstance`（沿用 `ux_agent_instance_client_binding` 唯一索引，以不同 `binding_key` 区分；默认 Profile 沿用原 `binding_key`，新增 Profile 使用 `<deviceBindingKey>:<profileId>`），并通过新迁移 `0268_agent_instance_profile_metadata.sql` 在 `agent_instance` 上扩展多角色元数据：
+
+- 放开 `ck_agent_instance_client_identity` 对 `client` 实例 `display_name IS NULL` 的限制，改为 `display_name IS NULL OR btrim(display_name) <> ''`；未填写时投影与运行快照仍回退到 `用户名·HostAppName`。
+- 新增可选列 `description`（`VARCHAR(500)`，非空时禁止纯空白）、`host_device_key`（`VARCHAR(128)`，非空时禁止纯空白，建部分索引 `ix_agent_instance_team_device` 用于按设备归组展示）、`require_label_match`（`BOOLEAN NOT NULL DEFAULT FALSE`）以及 `profile_summary_jsonb`（`JSONB NOT NULL DEFAULT '{}'::jsonb`，仅保存 `skillNames` 与 `mcpServerNames` 两个去重字符串数组）。
+- `profile_summary_jsonb` 只存非敏感能力名称摘要，不得包含本机仓库路径、MCP 启动命令/参数/环境变量、凭据或密钥。`AgentInstanceProfileMetadata` 统一负责文本裁剪、长度/NUL 校验、能力摘要去重与序列化/解析。
+- `RegisterAgentInstanceCommand` 与 `ChangeAgentInstanceStateCommand`（`settings` 动作）均支持上述字段。`settings` 对可空文本字段采用三态语义：`null` 保持不变，空串或纯空白清空为 `null`，非空写入裁剪后的值；`capabilitiesSummary` 传入时整体替换。
+- `AgentInstanceProjection` 与 `AgentInstanceDto` 返回 `description`、`hostDeviceKey`、`capabilitiesSummary`（为空时省略）以及 `requireLabelMatch`；`AgentRunService.CreateExternalAsync` 在生成 `agent_instance_snapshot_jsonb` 时优先冻结 `instance.DisplayName`，再回退到默认名称。
+- `BoardDispatchEligibility.Evaluate` 仅在 `Member` 模式且卡片无标签时检查 `instance.RequireLabelMatch`：若为 `true` 则返回 `LabelMismatch`，避免无标签卡片被专职角色抢单。卡片带标签时仍按原有标签子集规则校验；显式 `Instance` 派工不受 `RequireLabelMatch` 限制。
+
+前端执行端列表保持单一 `role="list"` 结构，当两个及以上实例共享非空 `hostDeviceKey` 时在同一列表内渲染设备分组头并展示角色描述与能力数量；详情页展示角色描述、`Member dispatch` 约束与只读 `Capabilities` 卡片；看板派工弹框的 `Instance` 选择器补充展示描述与能力摘要。
+
+相关决策参见 [agent-instance-dispatch](./2026-12-14-agent-instance-dispatch.md) 与 [board-agent-definition](../feature/2026-12-21-board-agent-definition.md)。
+
+## Alternatives considered
+
+- **单 `AgentInstance` + 嵌套子表 `agent_instance_profile`**：可在同一设备上只维护一条连接和一份凭据，但需要把 `(instanceId, profileId)` 贯穿派工资格、租约、WebSocket v1 协议、运行历史与看板 UI，改动面大且与现有按实例授权/暂停/试运行的模型割裂。相比之下直接复用独立 `AgentInstance` 可零返工复用 WP2/WP5 全部机制。
+- **把本机 Agent 的 MCP/Skill 配置完全放到 CodeSpace `AgentDefinition` 维护**：便于团队内复用模板，但本机 MCP 进程路径、凭据与已装 Skill 只在用户宿主可见，服务端无法托管个人设备的私有运行环境，也容易污染团队共享 Agent 列表。插件端主配、CodeSpace 保存非敏感摘要更符合当前执行端边界。
+
+## Consequences
+
+- **收益**：看板 `Instance` 精准派工、`Member` 标签路由、仓库授权、暂停/撤销、试运行与历史快照全部直接复用现有表和协议；专职角色可开启 `requireLabelMatch` 防止误抢无标签卡片；同一设备下的多角色在 UI 中可通过 `hostDeviceKey` 聚合并呈现差异化描述与能力。
+- **代价与边界**：同一设备多角色对应多条 `AgentInstance` 行与独立连接，列表与看板选择器需要靠 `displayName`、`hostDeviceKey` 和摘要区分；本笔记仅覆盖阶段 1（CodeSpace 端元信息与路由约束），阶段 2/3（`metis-codespace` 插件端多 Profile 管理、并发 Runner 与 MetisWork `agentPreset` 接入）独立推进；历史 `0254_agent_instance.sql` 保持不变，由新脚本 `0268` 完成增量升级。
+
+## Testing
+
+- 后端定向单测：`cd backend && dotnet test tests/CodeSpace.UnitTests --filter "FullyQualifiedName~AgentInstance|FullyQualifiedName~BoardDispatch" --logger "console;verbosity=minimal"` 通过 44 项（失败 0，耗时 233 ms），覆盖 `AgentInstanceDto` 字段序列化边界、`AgentInstanceProfileMetadata` 校验/去重/幂等比较，以及 `BoardDispatchEligibility` 在 `Member` / `Instance` 模式及有/无标签卡片下的 `RequireLabelMatch` 判定。
+- 后端定向集成测试（真实 PostgreSQL）：
+  - `cd backend && CODESPACE_VARIABLE_MASTER_KEY="$(openssl rand -base64 32)" dotnet test tests/CodeSpace.IntegrationTests --no-build --filter "FullyQualifiedName~AgentInstance" --logger "console;verbosity=minimal" --blame-hang-timeout 3m` 运行 112 项（通过 111，失败 1，耗时 19 s）；失败项为新测试 `Require_label_match_blocks_untagged_member_dispatch_but_allows_tagged_and_instance_dispatch` 中 `Instance` 模式误传了非空 `targetUserId`。
+  - 修正该测试参数后单独重跑 `FullyQualifiedName~Require_label_match_blocks_untagged_member_dispatch_but_allows_tagged_and_instance_dispatch`，通过 1 项（失败 0，耗时 2 s），112 项 `AgentInstance` 集成测试全部覆盖通过。
+- 前端定向测试与生产构建：`cd frontend && pnpm vitest run src/api/agentInstances.test.ts src/components/agents/instances/ src/routes/_app.teams.\$teamSlug.agents.instances.index.test.tsx src/components/boards/BoardDispatchModals.test.tsx && pnpm run build`，4 个测试文件共 50 项通过（失败 0），`tsc -b && vite build` 通过（4.20 s）。

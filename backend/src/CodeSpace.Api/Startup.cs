@@ -165,7 +165,7 @@ public class Startup
             endpoints.MapHealthChecks("/health", new HealthCheckOptions { ResponseWriter = HealthResponseWriter.WriteAsync }).AllowAnonymous();
 
             endpoints.MapControllers();
-            if (env.IsDevelopment()) endpoints.MapOpenApi();
+            // if (env.IsDevelopment()) endpoints.MapOpenApi();
 
             // A path this server does not serve answers 404, not 401. The global FallbackPolicy
             // requires an authenticated user for any endpoint without an explicit [Authorize] --

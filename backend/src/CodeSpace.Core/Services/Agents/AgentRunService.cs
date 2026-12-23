@@ -256,9 +256,9 @@ public sealed partial class AgentRunService : IAgentRunService, IExternalAgentRu
             {
                 SchemaVersion = 1,
                 instance.AgentHostType, instance.Os, instance.Harness, instance.Model, instance.DriverKey,
-                DisplayName = instance.AgentHostType == AgentHostTypes.Client
+                DisplayName = instance.DisplayName ?? (instance.AgentHostType == AgentHostTypes.Client
                     ? (user == null ? "成员" : user.Name) + "·" + instance.HostAppName
-                    : string.IsNullOrWhiteSpace(instance.DisplayName) ? "云端执行端" : instance.DisplayName,
+                    : "云端执行端"),
                 ClientVersion = presence == null ? null : presence.ClientVersion,
                 ProtocolVersion = presence == null ? (int?)null : presence.ProtocolVersion,
                 instance.Version

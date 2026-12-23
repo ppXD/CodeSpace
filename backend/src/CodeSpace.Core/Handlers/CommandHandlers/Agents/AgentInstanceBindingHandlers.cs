@@ -46,6 +46,10 @@ public sealed partial class RegisterAgentInstanceCommandHandler(CodeSpaceDbConte
             || r.HostAppName.Length > 128 || string.IsNullOrWhiteSpace(r.BindingKey) || r.BindingKey.Length > 512
             || r.Model?.Length > 128 || r.Os is not ("linux" or "macos" or "windows")) throw AgentInstanceException.Invalid();
         var (harness, driver) = ResolveHarnessAndDriver(r.Harness, r.DriverKey);
+        var displayName = AgentInstanceProfileMetadata.NormalizeDisplayName(r.DisplayName);
+        var description = AgentInstanceProfileMetadata.NormalizeDescription(r.Description);
+        var hostDeviceKey = AgentInstanceProfileMetadata.NormalizeHostDeviceKey(r.HostDeviceKey);
+        var profileSummaryJson = AgentInstanceProfileMetadata.SerializeSummary(r.CapabilitiesSummary);
         var team = access.TeamId;
         var owner = access.UserId;
         var host = r.HostAppId.Trim();
@@ -57,8 +61,10 @@ public sealed partial class RegisterAgentInstanceCommandHandler(CodeSpaceDbConte
         var item = new AgentInstance
         {
             Id = Guid.NewGuid(), TeamId = team, OwnerUserId = owner, HostAppId = host, HostAppName = r.HostAppName.Trim(),
+            DisplayName = displayName, Description = description, HostDeviceKey = hostDeviceKey,
             AgentHostType = AgentHostTypes.Client, BindingKey = key, Os = r.Os, Harness = harness, DriverKey = driver,
-            Model = r.Model, AutoAcceptEnabled = r.AutoAcceptEnabled
+            Model = r.Model, AutoAcceptEnabled = r.AutoAcceptEnabled,
+            RequireLabelMatch = r.RequireLabelMatch, ProfileSummaryJson = profileSummaryJson
         };
         db.AgentInstance.Add(item);
         try

@@ -60,16 +60,35 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
         if (r.Action == "pause" && reason is not ("Manual" or "Logout")) throw AgentInstanceException.Invalid();
         var hasAutoAccept = r.AutoAcceptEnabled.HasValue;
         var hasModel = r.Model is not null;
+        var hasDisplayName = r.DisplayName is not null;
+        var hasDescription = r.Description is not null;
+        var hasHostDeviceKey = r.HostDeviceKey is not null;
+        var hasRequireLabelMatch = r.RequireLabelMatch.HasValue;
+        var hasCapabilitiesSummary = r.CapabilitiesSummary is not null;
         string? normalizedModel = null;
+        string? normalizedDisplayName = null;
+        string? normalizedDescription = null;
+        string? normalizedHostDeviceKey = null;
+        string? normalizedProfileSummaryJson = null;
         if (r.Action == "settings")
         {
-            if (!hasAutoAccept && !hasModel) throw AgentInstanceException.Invalid();
+            if (!hasAutoAccept && !hasModel && !hasDisplayName && !hasDescription
+                && !hasHostDeviceKey && !hasRequireLabelMatch && !hasCapabilitiesSummary)
+                throw AgentInstanceException.Invalid();
             if (hasModel)
             {
                 var trimmed = r.Model!.Trim();
                 if (trimmed.Length > 128) throw AgentInstanceException.Invalid();
                 normalizedModel = trimmed.Length == 0 ? null : trimmed;
             }
+            if (hasDisplayName)
+                normalizedDisplayName = AgentInstanceProfileMetadata.NormalizeDisplayName(r.DisplayName);
+            if (hasDescription)
+                normalizedDescription = AgentInstanceProfileMetadata.NormalizeDescription(r.Description);
+            if (hasHostDeviceKey)
+                normalizedHostDeviceKey = AgentInstanceProfileMetadata.NormalizeHostDeviceKey(r.HostDeviceKey);
+            if (hasCapabilitiesSummary)
+                normalizedProfileSummaryJson = AgentInstanceProfileMetadata.SerializeSummary(r.CapabilitiesSummary);
         }
         var unchanged = r.Action switch
         {
@@ -78,7 +97,12 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
             "revoke" => item.LifecycleStatus == "Revoked",
             "settings" => item.LifecycleStatus != "Revoked"
                 && (!hasAutoAccept || item.AutoAcceptEnabled == r.AutoAcceptEnabled!.Value)
-                && (!hasModel || string.Equals(item.Model, normalizedModel, StringComparison.Ordinal)),
+                && (!hasModel || string.Equals(item.Model, normalizedModel, StringComparison.Ordinal))
+                && (!hasDisplayName || string.Equals(item.DisplayName, normalizedDisplayName, StringComparison.Ordinal))
+                && (!hasDescription || string.Equals(item.Description, normalizedDescription, StringComparison.Ordinal))
+                && (!hasHostDeviceKey || string.Equals(item.HostDeviceKey, normalizedHostDeviceKey, StringComparison.Ordinal))
+                && (!hasRequireLabelMatch || item.RequireLabelMatch == r.RequireLabelMatch!.Value)
+                && (!hasCapabilitiesSummary || AgentInstanceProfileMetadata.SummaryEquals(item.ProfileSummaryJson, normalizedProfileSummaryJson)),
             _ => false
         };
         if (unchanged && r.Version > 0 && r.Version <= item.Version) return await projection.GetAsync(item.Id, ct);
@@ -101,6 +125,11 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
             case "settings":
                 if (hasAutoAccept) item.AutoAcceptEnabled = r.AutoAcceptEnabled!.Value;
                 if (hasModel) item.Model = normalizedModel;
+                if (hasDisplayName) item.DisplayName = normalizedDisplayName;
+                if (hasDescription) item.Description = normalizedDescription;
+                if (hasHostDeviceKey) item.HostDeviceKey = normalizedHostDeviceKey;
+                if (hasRequireLabelMatch) item.RequireLabelMatch = r.RequireLabelMatch!.Value;
+                if (hasCapabilitiesSummary) item.ProfileSummaryJson = normalizedProfileSummaryJson!;
                 break;
             default: throw AgentInstanceException.Invalid();
         }

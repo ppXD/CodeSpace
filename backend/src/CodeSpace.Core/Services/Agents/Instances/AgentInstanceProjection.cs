@@ -75,9 +75,12 @@ public sealed class AgentInstanceProjection(CodeSpaceDbContext db, AgentInstance
             .OrderBy(g => g.RepositoryId).ToListAsync(ct)).ToLookup(g => g.AgentInstanceId, g => g.RepositoryId);
         var results = rows.Select(x => new AgentInstanceDto
         {
-            Id = x.Item.Id, DisplayName = x.Name, DeviceLabel = x.Label ?? x.Item.Id.ToString("N")[^6..],
+            Id = x.Item.Id, DisplayName = x.Name, Description = x.Item.Description, HostDeviceKey = x.Item.HostDeviceKey,
+            DeviceLabel = x.Label ?? x.Item.Id.ToString("N")[^6..],
             AgentHostType = x.Item.AgentHostType, Os = x.Item.Os, Harness = x.Item.Harness, Model = x.Item.Model,
             LifecycleStatus = x.Item.LifecycleStatus, PauseReason = x.Item.PauseReason, AutoAcceptEnabled = x.Item.AutoAcceptEnabled,
+            RequireLabelMatch = x.Item.RequireLabelMatch,
+            CapabilitiesSummary = AgentInstanceProfileMetadata.ParseSummary(x.Item.ProfileSummaryJson),
             ConnectionStatus = x.Connection, AcceptanceStatus = x.Acceptance, LastSeenAt = x.Seen, Version = x.Item.Version,
             Labels = visible.Contains(x.Item.Id) ? labels![x.Item.Id].ToArray() : null,
             RepositoryIds = visible.Contains(x.Item.Id) ? grants![x.Item.Id].ToArray() : null,
