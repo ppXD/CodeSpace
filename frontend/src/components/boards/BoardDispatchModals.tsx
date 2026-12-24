@@ -1,50 +1,36 @@
-import { type QueryClient, useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useRef, useState } from "react";
 
-import { agentInstancesApi, type AgentInstanceDto } from "@/api/agentInstances";
 import type {
   BoardCardDto,
-  BoardDispatchTargetMode,
   CloseBoardCardDispatchResult,
+  ConfirmBoardCardReviewResult,
   DispatchBoardCardInput,
   DispatchBoardCardResult,
+  ReturnBoardCardReviewResult,
 } from "@/api/boards";
 import { ApiError } from "@/api/request";
-import { formatInstanceStatus } from "@/components/agents/instances/instanceStatus";
 import { Combo, type Option } from "@/components/common/Combo";
 import { useBoardMutations } from "@/hooks/use-boards";
-import { useTeamMembers } from "@/hooks/use-team-members";
 
 import {
   DISPATCH_TIMEOUT_OPTIONS,
   hasActiveExecutionRequest,
-  isEligibleBoardDispatchMember,
   useDispatchAssignment,
   useModalInstanceGuard,
 } from "./boardDispatchUtils";
 import { ModalShell } from "./BoardModals";
-import { BuiltinDispatchFields } from "./BuiltinDispatchFields";
-import { useBuiltinDispatch } from "./use-builtin-dispatch";
+import {
+  ExecutorFields,
+  executorValueFromCard,
+  useExecutorPicker,
+} from "./ExecutorPicker";
 
-const MAX_INSTANCE_PAGES = 5;
 const MAX_ACCEPTANCE_CRITERIA_LENGTH = 20_000;
 const MAX_CLOSE_REASON_LENGTH = 64;
 const COMMIT_SHA_REGEX = /^[0-9a-f]{7,64}$/i;
 
 const DEFAULT_TIMEOUT_VALUE = "86400";
-
-const TARGET_MODES: ReadonlyArray<{ value: BoardDispatchTargetMode; label: string; desc: string }> = [
-  { value: "Member", label: "Member", desc: "Any eligible agent owned by this team member" },
-  { value: "Instance", label: "Instance", desc: "A specific connected agent instance" },
-  { value: "Builtin", label: "Builtin", desc: "CodeSpace managed built-in executor" },
-];
-
-function initialTargetMode(card: BoardCardDto): BoardDispatchTargetMode {
-  if (card.dispatchMode === "Member" || card.dispatchMode === "Instance" || card.dispatchMode === "Builtin") {
-    return card.dispatchMode;
-  }
-  return "Member";
-}
 
 interface PendingDispatchKey {
   fingerprint: string;
@@ -62,30 +48,10 @@ function getPendingDispatchMap(queryClient: QueryClient): Map<string, PendingDis
   return map;
 }
 
-async function fetchActiveInstancesBatch(
-  startCursor: string | undefined,
-  signal?: AbortSignal,
-): Promise<{ items: AgentInstanceDto[]; nextCursor: string | null }> {
-  const items: AgentInstanceDto[] = [];
-  let cursor = startCursor;
-
-  for (let pageIndex = 0; pageIndex < MAX_INSTANCE_PAGES; pageIndex++) {
-    const page = await agentInstancesApi.listInstances(cursor ? { cursor } : {}, signal);
-    for (const item of page.items) {
-      if (item.lifecycleStatus !== "Revoked") {
-        items.push(item);
-      }
-    }
-    cursor = page.nextCursor ?? undefined;
-    if (!cursor) break;
-  }
-
-  return { items, nextCursor: cursor ?? null };
-}
-
 interface IDispatchCardModalProps {
   card: BoardCardDto;
   isRedispatch?: boolean;
+  teamSlug?: string;
   onClose: () => void;
   onDispatched?: (result: DispatchBoardCardResult) => void;
 }
@@ -94,178 +60,18 @@ export function DispatchCardModal(props: IDispatchCardModalProps) {
   return <DispatchForm key={props.card.teamId + ":" + props.card.id} {...props} />;
 }
 
-function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDispatchCardModalProps) {
+function DispatchForm({ card, isRedispatch = false, teamSlug, onClose, onDispatched }: IDispatchCardModalProps) {
   const queryClient = useQueryClient();
   const { dispatchCard } = useBoardMutations();
   const dispatch = useDispatchAssignment(card);
+  const picker = useExecutorPicker({ teamId: card.teamId, initialValue: executorValueFromCard(card) });
 
-  const [targetMode, setTargetMode] = useState<BoardDispatchTargetMode>(() => initialTargetMode(card));
-  const [targetUserId, setTargetUserId] = useState(() => card.assigneeUserId ?? "");
-  const [targetAgentInstanceId, setTargetAgentInstanceId] = useState(() => card.targetAgentInstanceId ?? "");
   const [timeoutValue, setTimeoutValue] = useState(DEFAULT_TIMEOUT_VALUE);
-  const builtin = useBuiltinDispatch(card, targetMode === "Builtin");
   const [acceptanceCriteria, setAcceptanceCriteria] = useState("");
   const [commitSha, setCommitSha] = useState("");
   const [error, setError] = useState<{ title: string; message: string } | null>(null);
 
   const submittingRef = useRef(false);
-
-  const membersQuery = useTeamMembers();
-  const instancesQuery = useInfiniteQuery({
-    queryKey: ["agent-instances", card.teamId, "dispatch-picker"],
-    initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam, signal }) => fetchActiveInstancesBatch(pageParam, signal),
-    getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-    enabled: targetMode === "Instance",
-    staleTime: 15_000,
-    refetchOnMount: "always",
-    retry: false,
-  });
-
-  const loadedActiveInstances = useMemo(() => {
-    const byId = new Map<string, AgentInstanceDto>();
-    for (const page of instancesQuery.data?.pages ?? []) {
-      for (const item of page.items) {
-        if (item.lifecycleStatus !== "Revoked") {
-          byId.set(item.id, item);
-        }
-      }
-    }
-    return Array.from(byId.values());
-  }, [instancesQuery.data]);
-
-  const membersLoaded = !membersQuery.isLoading && !membersQuery.isError && membersQuery.data != null;
-  const isRefreshingInstances = instancesQuery.isFetching && !instancesQuery.isFetchingNextPage;
-  const hasInstancesLoadError = instancesQuery.isError && !instancesQuery.isFetchNextPageError;
-  const instancesLoaded = !isRefreshingInstances && !hasInstancesLoadError && instancesQuery.data != null;
-  const hasMoreInstances = Boolean(instancesQuery.hasNextPage);
-  const targetInLoadedList = Boolean(
-    targetAgentInstanceId && loadedActiveInstances.some((inst) => inst.id === targetAgentInstanceId),
-  );
-  const canLookupInstance = typeof agentInstancesApi.getInstance === "function";
-  const needsPrefilledInstanceLookup = Boolean(
-    targetMode === "Instance"
-    && instancesLoaded
-    && targetAgentInstanceId
-    && !targetInLoadedList
-    && hasMoreInstances
-    && canLookupInstance,
-  );
-
-  const prefilledInstanceQuery = useQuery({
-    queryKey: ["agent-instance", card.teamId, "dispatch-target", targetAgentInstanceId],
-    queryFn: ({ signal }) => agentInstancesApi.getInstance(targetAgentInstanceId, signal),
-    enabled: needsPrefilledInstanceLookup,
-    staleTime: 0,
-    refetchOnMount: "always",
-    refetchOnWindowFocus: false,
-    retry: false,
-  });
-
-  const verifiedPrefilledInstance =
-    needsPrefilledInstanceLookup
-    && prefilledInstanceQuery.isSuccess
-    && !prefilledInstanceQuery.isFetching
-    && prefilledInstanceQuery.data.lifecycleStatus !== "Revoked"
-      ? prefilledInstanceQuery.data
-      : null;
-
-  const allActiveInstances = useMemo(() => {
-    if (verifiedPrefilledInstance && !loadedActiveInstances.some((inst) => inst.id === verifiedPrefilledInstance.id)) {
-      return [verifiedPrefilledInstance, ...loadedActiveInstances];
-    }
-    return loadedActiveInstances;
-  }, [loadedActiveInstances, verifiedPrefilledInstance]);
-
-  const { memberOptions, hasIneligibleMembers } = useMemo(() => {
-    const allMembers = membersQuery.data ?? [];
-    const eligible = allMembers
-      .filter(isEligibleBoardDispatchMember)
-      .sort((a, b) => a.name.localeCompare(b.name));
-    return {
-      memberOptions: eligible.map((m) => ({
-        value: m.userId,
-        label: m.name,
-        desc: m.email,
-      })) as Option[],
-      hasIneligibleMembers: allMembers.some((m) => !m.isBot && !isEligibleBoardDispatchMember(m)),
-    };
-  }, [membersQuery.data]);
-
-  const instanceOptions: Option[] = useMemo(
-    () =>
-      allActiveInstances.map((inst) => {
-        const capParts: string[] = [];
-        const skills = inst.capabilitiesSummary?.skillNames ?? [];
-        const mcps = inst.capabilitiesSummary?.mcpServerNames ?? [];
-        if (skills.length > 0) capParts.push(`${skills.length} ${skills.length === 1 ? "skill" : "skills"}`);
-        if (mcps.length > 0) capParts.push(`${mcps.length} MCP`);
-        const labelText = (inst.labels ?? []).map((label) => `#${label}`).join(" ");
-        return {
-          value: inst.id,
-          label: inst.displayName,
-          desc: [
-            formatInstanceStatus(inst),
-            inst.harness,
-            inst.deviceLabel,
-            labelText || null,
-            capParts.join(", ") || null,
-            inst.description || null,
-          ].filter(Boolean).join(" · "),
-        };
-      }),
-    [allActiveInstances],
-  );
-
-  const targetInstanceConfirmedActive = Boolean(
-    targetAgentInstanceId && allActiveInstances.some((inst) => inst.id === targetAgentInstanceId),
-  );
-  const prefilledInstanceConfirmedStale = Boolean(
-    needsPrefilledInstanceLookup
-    && !prefilledInstanceQuery.isFetching
-    && ((prefilledInstanceQuery.isSuccess && prefilledInstanceQuery.data.lifecycleStatus === "Revoked")
-      || (prefilledInstanceQuery.isError
-        && prefilledInstanceQuery.error instanceof ApiError
-        && prefilledInstanceQuery.error.status === 404)),
-  );
-  const verifyingPrefilledInstance = Boolean(needsPrefilledInstanceLookup && prefilledInstanceQuery.isFetching);
-  const prefilledLookupTransientError = Boolean(
-    needsPrefilledInstanceLookup
-    && !prefilledInstanceQuery.isFetching
-    && prefilledInstanceQuery.isError
-    && !prefilledInstanceConfirmedStale,
-  );
-
-  const staleMemberTarget = Boolean(
-    membersLoaded && targetUserId && !memberOptions.some((o) => o.value === targetUserId),
-  );
-  const staleInstanceTarget = Boolean(
-    instancesLoaded
-    && targetAgentInstanceId
-    && !targetInstanceConfirmedActive
-    && (!hasMoreInstances || prefilledInstanceConfirmedStale),
-  );
-
-  const effectiveTargetUserId = staleMemberTarget ? "" : targetUserId;
-  const effectiveTargetInstanceId = targetInstanceConfirmedActive ? targetAgentInstanceId : "";
-
-  const selectedInstance = useMemo(
-    () => allActiveInstances.find((inst) => inst.id === effectiveTargetInstanceId) ?? null,
-    [allActiveInstances, effectiveTargetInstanceId],
-  );
-  const selectedInstanceMissingRepo = Boolean(
-    selectedInstance
-    && card.repositoryId
-    && selectedInstance.repositoryIds !== undefined
-    && !selectedInstance.repositoryIds.includes(card.repositoryId),
-  );
-  const selectedInstanceMissingLabels = useMemo(() => {
-    if (!selectedInstance || card.labels.length === 0 || selectedInstance.labels === undefined) {
-      return [];
-    }
-    const labelSet = new Set(selectedInstance.labels.map((l) => l.trim().toLowerCase()));
-    return card.labels.filter((l) => !labelSet.has(l.trim().toLowerCase()));
-  }, [selectedInstance, card.labels]);
 
   const timeoutOptions: Option[] = useMemo(
     () => DISPATCH_TIMEOUT_OPTIONS.map((o) => ({ value: o.value, label: o.label })),
@@ -280,23 +86,23 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
     setError(null);
   };
 
-  const canSubmit =
-    !cardBlocked
-    && !submitting
-    && ((targetMode === "Builtin" && builtin.input !== null)
-      || (targetMode === "Member" && membersLoaded && Boolean(effectiveTargetUserId))
-      || (targetMode === "Instance" && instancesLoaded && !verifyingPrefilledInstance && Boolean(effectiveTargetInstanceId)));
+  const canSubmit = !cardBlocked && !submitting && picker.ready;
 
   async function handleSubmit() {
-    if (cardBlocked || submitting || submittingRef.current || !builtin.input) return;
+    if (cardBlocked || submitting || submittingRef.current) return;
     setError(null);
 
-    if (targetMode === "Member" && !effectiveTargetUserId) {
-      setError({ title: "Target required", message: "Select a team member before dispatching." });
-      return;
-    }
-    if (targetMode === "Instance" && (!instancesLoaded || verifyingPrefilledInstance || !effectiveTargetInstanceId)) {
-      setError({ title: "Target required", message: "Select an agent instance before dispatching." });
+    const targetFields = picker.buildDispatchTarget();
+    if (!targetFields) {
+      if (picker.kind === "Member") {
+        setError({ title: "Target required", message: "Select a team member before dispatching." });
+      } else if (picker.kind === "Instance") {
+        setError({ title: "Target required", message: "Select an agent instance before dispatching." });
+      } else if (picker.kind === "Agent") {
+        setError({ title: "Target required", message: "Select an available team agent before dispatching." });
+      } else {
+        setError({ title: "Target required", message: "Select an executor before dispatching." });
+      }
       return;
     }
 
@@ -328,13 +134,10 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
     }
 
     const input: DispatchBoardCardInput = {
-      targetMode,
+      ...targetFields,
       dispatchTimeoutSeconds: timeoutSeconds,
-      ...(targetMode === "Member" ? { targetUserId: effectiveTargetUserId } : {}),
-      ...(targetMode === "Instance" ? { targetAgentInstanceId: effectiveTargetInstanceId } : {}),
       ...(trimmedCommitSha ? { commitSha: trimmedCommitSha.toLowerCase() } : {}),
       ...(trimmedAcceptance ? { acceptanceCriteria: trimmedAcceptance } : {}),
-      ...builtin.input,
     };
     const pendingMap = getPendingDispatchMap(queryClient);
     const scope = card.teamId + ":" + card.id;
@@ -388,8 +191,8 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
 
   const title = isRedispatch ? `Re-dispatch #${card.cardNumber}` : `Dispatch #${card.cardNumber}`;
   const sub = isRedispatch
-    ? "Start a fresh WP5 dispatch revision for this expired card."
-    : "Assign this card through WP5 execution dispatch to a team member, agent instance, or built-in executor.";
+    ? "Start a fresh WP5 dispatch revision for this card."
+    : "Assign this card through WP5 execution dispatch to a team member, agent instance, or agent.";
 
   return (
     <ModalShell
@@ -401,7 +204,7 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
       foot={(
         <div className="mdl-foot">
           <div className="brd-modal-foot-hint">
-            {isRedispatch ? "Replaces the expired dispatch revision" : "Idempotent request key generated on submit"}
+            {isRedispatch ? "Starts a new dispatch revision for this card" : "Idempotent request key generated on submit"}
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button
@@ -447,217 +250,14 @@ function DispatchForm({ card, isRedispatch = false, onClose, onDispatched }: IDi
       )}
 
       <div className="wf-form brd-modal-form">
-        {/* Target Mode Switcher */}
-        <div className="wf-form-row">
-          <span className="wf-form-label" id="dispatch-mode-label">Target mode</span>
-          <div className="brd-seg-group" role="radiogroup" aria-labelledby="dispatch-mode-label">
-            {TARGET_MODES.map((m) => {
-              const active = targetMode === m.value;
-              return (
-                <button
-                  key={m.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  className="brd-seg-btn"
-                  data-active={active || undefined}
-                  disabled={cardBlocked || submitting}
-                  onClick={() => {
-                    if (m.value !== targetMode) {
-                      setTargetMode(m.value);
-                      clearError();
-                    }
-                  }}
-                >
-                  {m.label}
-                </button>
-              );
-            })}
-          </div>
-          <span className="wf-form-help">
-            {TARGET_MODES.find((m) => m.value === targetMode)?.desc}
-          </span>
-        </div>
-
-        {/* Member Picker */}
-        {targetMode === "Member" && (
-          <div className="wf-form-row">
-            <span className="wf-form-label">
-              Target member<span className="wf-form-required">*</span>
-            </span>
-            <Combo
-              searchable
-              ariaLabel="Target member"
-              listboxLabel="Target member"
-              value={effectiveTargetUserId}
-              options={memberOptions}
-              placeholder={membersQuery.isLoading ? "Loading team members…" : "Select a team member"}
-              buttonClassName="lt3-combo-btn brd-modal-combo"
-              disabled={cardBlocked || submitting || membersQuery.isLoading}
-              onChange={(v) => {
-                setTargetUserId(v);
-                clearError();
-              }}
-            />
-            {staleMemberTarget && (
-              <div className="brd-inline-notice" data-tone="warn">
-                <span>The previous assignee is no longer an eligible team member. Select a member.</span>
-              </div>
-            )}
-            {membersQuery.isError && (
-              <div className="brd-inline-notice" data-tone="err" role="alert">
-                <span>
-                  {membersQuery.error instanceof ApiError
-                    ? membersQuery.error.message
-                    : "Couldn't load team members."}
-                </span>
-                <button
-                  type="button"
-                  className="brd-inline-link"
-                  onClick={() => void membersQuery.refetch()}
-                >
-                  Retry
-                </button>
-              </div>
-            )}
-            {!membersQuery.isLoading && !membersQuery.isError && memberOptions.length === 0 && (
-              <span className="wf-form-help">No eligible team members found in this team.</span>
-            )}
-            {hasIneligibleMembers && (
-              <span className="wf-form-help">
-                Only active Owner, Admin, or Member accounts can receive dispatches.
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* Instance Picker */}
-        {targetMode === "Instance" && (
-          <div className="wf-form-row">
-            <span className="wf-form-label">
-              Target agent instance<span className="wf-form-required">*</span>
-            </span>
-            <Combo
-              searchable
-              ariaLabel="Target agent instance"
-              listboxLabel="Target agent instance"
-              value={effectiveTargetInstanceId}
-              options={instanceOptions}
-              placeholder={instancesQuery.isLoading ? "Loading agent instances…" : "Select an agent instance"}
-              buttonClassName="lt3-combo-btn brd-modal-combo"
-              disabled={cardBlocked || submitting || instancesQuery.isLoading}
-              onChange={(v) => {
-                setTargetAgentInstanceId(v);
-                clearError();
-              }}
-            />
-            {verifyingPrefilledInstance && (
-              <span className="wf-form-help">Verifying previously selected agent instance…</span>
-            )}
-            {staleInstanceTarget && (
-              <div className="brd-inline-notice" data-tone="warn">
-                <span>The previous target instance is no longer active. Select an active instance.</span>
-              </div>
-            )}
-            {prefilledLookupTransientError && (
-              <div className="brd-inline-notice" data-tone="err" role="alert">
-                <span>
-                  {prefilledInstanceQuery.error instanceof ApiError
-                    ? prefilledInstanceQuery.error.message
-                    : "Couldn't verify the previously selected agent instance."}
-                </span>
-                <button
-                  type="button"
-                  className="brd-inline-link"
-                  onClick={() => void prefilledInstanceQuery.refetch()}
-                >
-                  Retry
-                </button>
-              </div>
-            )}
-            {hasInstancesLoadError && (
-              <div className="brd-inline-notice" data-tone="err" role="alert">
-                <span>
-                  {instancesQuery.error instanceof ApiError
-                    ? instancesQuery.error.message
-                    : "Couldn't load agent instances."}
-                </span>
-                <button
-                  type="button"
-                  className="brd-inline-link"
-                  onClick={() => void instancesQuery.refetch()}
-                >
-                  Retry
-                </button>
-              </div>
-            )}
-            {instancesQuery.isFetchNextPageError && (
-              <div className="brd-inline-notice" data-tone="err" role="alert">
-                <span>
-                  {instancesQuery.error instanceof ApiError
-                    ? instancesQuery.error.message
-                    : "Couldn't load more agent instances."}
-                </span>
-                <button
-                  type="button"
-                  className="brd-inline-link"
-                  onClick={() => void instancesQuery.fetchNextPage()}
-                >
-                  Retry
-                </button>
-              </div>
-            )}
-            {instancesLoaded && hasMoreInstances && !instancesQuery.isFetchNextPageError && (
-              <div className="brd-inline-notice">
-                <span>
-                  {instanceOptions.length === 0
-                    ? "No active agent instances in the loaded pages yet."
-                    : "More agent instances are available."}
-                </span>
-                <button
-                  type="button"
-                  className="brd-inline-link"
-                  disabled={submitting || instancesQuery.isFetchingNextPage}
-                  onClick={() => void instancesQuery.fetchNextPage()}
-                >
-                  {instancesQuery.isFetchingNextPage ? "Loading more…" : "Load more instances"}
-                </button>
-              </div>
-            )}
-            {instancesLoaded && !hasMoreInstances && instanceOptions.length === 0 && (
-              <span className="wf-form-help">
-                No active agent instances available. Bind a device in MetisWork or switch to Member / Builtin mode.
-              </span>
-            )}
-            {selectedInstance && (selectedInstance.connectionStatus !== "Online" || selectedInstance.lifecycleStatus === "Paused") && (
-              <div className="brd-inline-notice" data-tone="warn">
-                <span>
-                  {selectedInstance.lifecycleStatus === "Paused"
-                    ? `${selectedInstance.displayName} is currently paused and cannot claim tasks until resumed.`
-                    : `${selectedInstance.displayName} is currently ${selectedInstance.connectionStatus === "NeverConnected" ? "not connected yet" : "offline"}; it can claim this card once online before the deadline.`}
-                </span>
-              </div>
-            )}
-            {selectedInstance && selectedInstanceMissingRepo && (
-              <div className="brd-inline-notice" data-tone="warn">
-                <span>
-                  {`${selectedInstance.displayName} is not granted access to this card's repository yet. Grant repository access before it can claim the task.`}
-                </span>
-              </div>
-            )}
-            {selectedInstance && selectedInstanceMissingLabels.length > 0 && (
-              <div className="brd-inline-notice" data-tone="warn">
-                <span>
-                  {`${selectedInstance.displayName} is missing required card label${selectedInstanceMissingLabels.length === 1 ? "" : "s"}: ${selectedInstanceMissingLabels.join(", ")}.`}
-                </span>
-              </div>
-            )}
-          </div>
-        )}
-
-        {targetMode === "Builtin" && (
-          <BuiltinDispatchFields builtin={builtin} disabled={cardBlocked || submitting} clearError={clearError} />
-        )}
+        <ExecutorFields
+          picker={picker}
+          disabled={cardBlocked || submitting}
+          clearError={clearError}
+          teamSlug={teamSlug}
+          repositoryId={card.repositoryId}
+          labels={card.labels}
+        />
 
         {/* Dispatch Timeout Preset */}
         <div className="wf-form-row">
@@ -930,6 +530,260 @@ function CloseDispatchForm({
             </span>
           </div>
         )}
+      </div>
+    </ModalShell>
+  );
+}
+
+const MAX_REVIEW_REASON_LENGTH = 2000;
+
+export function ConfirmCardReviewModal({
+  card,
+  onClose,
+  onConfirmed,
+}: {
+  card: BoardCardDto;
+  onClose: () => void;
+  onConfirmed?: (result: ConfirmBoardCardReviewResult) => void;
+}) {
+  const { confirmCardReview } = useBoardMutations();
+  const modalGuard = useModalInstanceGuard(card.teamId + ":" + card.id);
+  const [error, setError] = useState<{ title: string; message: string } | null>(null);
+  const [submittingLocal, setSubmittingLocal] = useState(false);
+  const submittingRef = useRef(false);
+  const [initialRevision] = useState(() => card.assignmentRevision ?? 0);
+  const [initialDeliveredAt] = useState(() => card.deliveredAt ?? null);
+
+  const submitting = confirmCardReview.isPending || submittingLocal;
+  const responseChanged = (card.assignmentRevision ?? 0) !== initialRevision
+    || (card.deliveredAt ?? null) !== initialDeliveredAt;
+  const cardBlocked = Boolean(card.archivedAt || card.status !== "PendingReview" || responseChanged);
+  const submitBlocked = cardBlocked || submitting;
+
+  async function handleSubmit() {
+    if (submitBlocked || submittingRef.current) return;
+    setError(null);
+    const reqGen = modalGuard.capture();
+    submittingRef.current = true;
+    setSubmittingLocal(true);
+    try {
+      const result = await confirmCardReview.mutateAsync({
+        cardId: card.id,
+        input: {
+          expectedAssignmentRevision: initialRevision,
+          expectedDeliveredAt: initialDeliveredAt,
+        },
+      });
+      if (!modalGuard.isCurrent(reqGen)) return;
+      onConfirmed?.(result);
+      onClose();
+    } catch (err) {
+      if (!modalGuard.isCurrent(reqGen)) return;
+      if (err instanceof ApiError) {
+        setError({
+          title: err.status === 409 ? "Delivery changed" : "Couldn't confirm card",
+          message: err.message || "Refresh the card and review the current delivery.",
+        });
+      } else {
+        setError({ title: "Couldn't confirm card", message: "Something went wrong. Please try again." });
+      }
+    } finally {
+      if (modalGuard.isCurrent(reqGen)) {
+        submittingRef.current = false;
+        setSubmittingLocal(false);
+      }
+    }
+  }
+
+  return (
+    <ModalShell
+      title={`Confirm completion #${card.cardNumber}`}
+      sub="Moves this delivered card to Done and wakes any workflow waiting for completion."
+      width={480}
+      closeDisabled={submitting}
+      onClose={onClose}
+      foot={(
+        <div className="mdl-foot">
+          <div />
+          <div style={{ display: "flex", gap: 8 }}>
+            <button type="button" className="btn" disabled={submitting} onClick={() => { if (!submitting) onClose(); }}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-primary" onClick={handleSubmit} disabled={submitBlocked}>
+              {submitting ? "Confirming…" : "Confirm done"}
+            </button>
+          </div>
+        </div>
+      )}
+    >
+      {cardBlocked && !submitting && (
+        <div className="cn-banner cn-banner-err" role="alert" style={{ marginBottom: 12 }}>
+          <div className="cn-banner-h">Card delivery changed</div>
+          <div className="cn-banner-p">
+            {responseChanged
+              ? "A newer delivery replaced the one you opened this dialog for. Close and review the latest delivery."
+              : card.archivedAt
+                ? "Archived cards cannot be confirmed."
+                : "Only deliveries in Pending review can be confirmed."}
+          </div>
+        </div>
+      )}
+      {error && (
+        <div className="cn-banner cn-banner-err" role="alert" style={{ marginBottom: 12 }}>
+          <div className="cn-banner-h">{error.title}</div>
+          <div className="cn-banner-p">{error.message}</div>
+        </div>
+      )}
+      <div className="wf-form brd-modal-form">
+        <div className="wf-form-row">
+          <span className="wf-form-label">Card</span>
+          <span className="brd-meta-val">{card.title}</span>
+        </div>
+        <div className="wf-form-row">
+          <span className="wf-form-label">Delivery summary</span>
+          <div className="brd-section-card">
+            {card.deliverySummary?.trim() ? card.deliverySummary : "No delivery summary provided."}
+          </div>
+        </div>
+      </div>
+    </ModalShell>
+  );
+}
+
+export function ReturnCardReviewModal({
+  card,
+  onClose,
+  onReturned,
+}: {
+  card: BoardCardDto;
+  onClose: () => void;
+  onReturned?: (result: ReturnBoardCardReviewResult) => void;
+}) {
+  const { returnCardReview } = useBoardMutations();
+  const modalGuard = useModalInstanceGuard(card.teamId + ":" + card.id);
+  const [reason, setReason] = useState("");
+  const [error, setError] = useState<{ title: string; message: string } | null>(null);
+  const [submittingLocal, setSubmittingLocal] = useState(false);
+  const submittingRef = useRef(false);
+  const [initialRevision] = useState(() => card.assignmentRevision ?? 0);
+  const [initialDeliveredAt] = useState(() => card.deliveredAt ?? null);
+
+  const submitting = returnCardReview.isPending || submittingLocal;
+  const responseChanged = (card.assignmentRevision ?? 0) !== initialRevision
+    || (card.deliveredAt ?? null) !== initialDeliveredAt;
+  const cardBlocked = Boolean(card.archivedAt || card.status !== "PendingReview" || responseChanged);
+  const trimmedReason = reason.trim();
+  const submitBlocked = cardBlocked || submitting || !trimmedReason;
+
+  async function handleSubmit() {
+    if (submitBlocked || submittingRef.current) return;
+    setError(null);
+    if (!trimmedReason) {
+      setError({ title: "Reason required", message: "Enter a reason for returning this delivery." });
+      return;
+    }
+    if (trimmedReason.length > MAX_REVIEW_REASON_LENGTH) {
+      setError({
+        title: "Reason too long",
+        message: `Return reason must be ${MAX_REVIEW_REASON_LENGTH.toLocaleString()} characters or fewer.`,
+      });
+      return;
+    }
+    const reqGen = modalGuard.capture();
+    submittingRef.current = true;
+    setSubmittingLocal(true);
+    try {
+      const result = await returnCardReview.mutateAsync({
+        cardId: card.id,
+        input: {
+          expectedAssignmentRevision: initialRevision,
+          expectedDeliveredAt: initialDeliveredAt,
+          reason: trimmedReason,
+        },
+      });
+      if (!modalGuard.isCurrent(reqGen)) return;
+      onReturned?.(result);
+      onClose();
+    } catch (err) {
+      if (!modalGuard.isCurrent(reqGen)) return;
+      if (err instanceof ApiError) {
+        setError({
+          title: err.status === 409 ? "Delivery changed" : "Couldn't return delivery",
+          message: err.message || "Refresh the card and review the current delivery.",
+        });
+      } else {
+        setError({ title: "Couldn't return delivery", message: "Something went wrong. Please try again." });
+      }
+    } finally {
+      if (modalGuard.isCurrent(reqGen)) {
+        submittingRef.current = false;
+        setSubmittingLocal(false);
+      }
+    }
+  }
+
+  return (
+    <ModalShell
+      title={`Return to Pending dispatch #${card.cardNumber}`}
+      sub="Keeps the delivery history and reason on the timeline, clears the current delivery summary and PR link, and requires an explicit re-dispatch."
+      width={480}
+      closeDisabled={submitting}
+      onClose={onClose}
+      foot={(
+        <div className="mdl-foot">
+          <div />
+          <div style={{ display: "flex", gap: 8 }}>
+            <button type="button" className="btn" disabled={submitting} onClick={() => { if (!submitting) onClose(); }}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-danger" onClick={handleSubmit} disabled={submitBlocked}>
+              {submitting ? "Returning…" : "Return to Pending dispatch"}
+            </button>
+          </div>
+        </div>
+      )}
+    >
+      {cardBlocked && !submitting && (
+        <div className="cn-banner cn-banner-err" role="alert" style={{ marginBottom: 12 }}>
+          <div className="cn-banner-h">Card delivery changed</div>
+          <div className="cn-banner-p">
+            {responseChanged
+              ? "A newer delivery replaced the one you opened this dialog for. Close and review the latest delivery."
+              : card.archivedAt
+                ? "Archived cards cannot be returned."
+                : "Only deliveries in Pending review can be returned."}
+          </div>
+        </div>
+      )}
+      {error && (
+        <div className="cn-banner cn-banner-err" role="alert" style={{ marginBottom: 12 }}>
+          <div className="cn-banner-h">{error.title}</div>
+          <div className="cn-banner-p">{error.message}</div>
+        </div>
+      )}
+      <div className="wf-form brd-modal-form">
+        <div className="wf-form-row">
+          <label className="wf-form-label" htmlFor="review-return-reason">
+            Return reason<span className="wf-form-required">*</span>
+          </label>
+          <textarea
+            id="review-return-reason"
+            rows={3}
+            maxLength={MAX_REVIEW_REASON_LENGTH}
+            className="wf-form-textarea brd-modal-textarea"
+            value={reason}
+            placeholder="Explain what needs rework so the next attempt has clear context"
+            autoFocus
+            disabled={cardBlocked || submitting}
+            onChange={(e) => {
+              setReason(e.target.value);
+              setError(null);
+            }}
+          />
+          <span className="wf-form-help">
+            Required (up to {MAX_REVIEW_REASON_LENGTH.toLocaleString()} characters).
+          </span>
+        </div>
       </div>
     </ModalShell>
   );

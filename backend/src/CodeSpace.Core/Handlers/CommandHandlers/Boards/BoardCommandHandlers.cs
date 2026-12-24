@@ -130,6 +130,122 @@ public sealed class CreateBoardCardCommandHandler : IRequestHandler<CreateBoardC
     }
 }
 
+public sealed class CreateAndDispatchBoardCardCommandHandler : IRequestHandler<CreateAndDispatchBoardCardCommand, CreateAndDispatchBoardCardResult>
+{
+    private readonly IBoardCardDispatchService _dispatch;
+    private readonly ICurrentTeam _team;
+    private readonly ICurrentUser _user;
+    public CreateAndDispatchBoardCardCommandHandler(IBoardCardDispatchService dispatch, ICurrentTeam team, ICurrentUser user) { _dispatch = dispatch; _team = team; _user = user; }
+
+    public async Task<CreateAndDispatchBoardCardResult> Handle(CreateAndDispatchBoardCardCommand request, CancellationToken ct)
+    {
+        var actor = BoardActor.User(_user.Id!.Value, string.IsNullOrWhiteSpace(_user.Name) ? null : _user.Name);
+        var combined = await _dispatch.CreateAndDispatchCardsAsync(
+            _team.Id!.Value,
+            new CreateBoardCardInput
+            {
+                BoardId = request.BoardId,
+                Title = request.Title,
+                DescriptionMd = request.DescriptionMd,
+                Labels = request.Labels,
+                SplitMode = "single",
+                CompletionPolicyOverride = request.CompletionPolicyOverride,
+                RepositoryId = request.RepositoryId,
+                AssigneeUserId = request.AssigneeUserId,
+            },
+            new DispatchBoardCardInput
+            {
+                TargetMode = request.Dispatch.TargetMode,
+                TargetUserId = request.Dispatch.TargetUserId,
+                TargetAgentInstanceId = request.Dispatch.TargetAgentInstanceId,
+                AgentDefinitionId = request.Dispatch.AgentDefinitionId,
+                ExecutionRequestId = request.Dispatch.ExecutionRequestId,
+                DispatchDeadlineAt = request.Dispatch.DispatchDeadlineAt,
+                DispatchTimeoutSeconds = request.Dispatch.DispatchTimeoutSeconds,
+                CommitSha = request.Dispatch.CommitSha,
+                AcceptanceCriteria = request.Dispatch.AcceptanceCriteria,
+                Harness = request.Dispatch.Harness,
+                Model = request.Dispatch.Model,
+            },
+            actor,
+            ct).ConfigureAwait(false);
+
+        var dispatch = combined.Dispatches.Single();
+        return new CreateAndDispatchBoardCardResult
+        {
+            Card = combined.Created.Card,
+            ExecutionRequestId = dispatch.ExecutionRequestId,
+            AssignmentRevision = dispatch.AssignmentRevision,
+            DispatchMode = dispatch.DispatchMode,
+            TargetAssigneeUserId = dispatch.TargetAssigneeUserId,
+            TargetAgentInstanceId = dispatch.TargetAgentInstanceId,
+            DispatchDeadlineAt = dispatch.DispatchDeadlineAt,
+            CommitSha = dispatch.CommitSha,
+            AcceptanceCriteria = dispatch.AcceptanceCriteria,
+            AgentRunId = dispatch.AgentRunId,
+            Deduplicated = combined.Created.Deduplicated,
+        };
+    }
+}
+
+public sealed class UpdateBoardCardCommandHandler : IRequestHandler<UpdateBoardCardCommand, BoardCardDto>
+{
+    private readonly IBoardService _service;
+    private readonly ICurrentTeam _team;
+    private readonly ICurrentUser _user;
+    public UpdateBoardCardCommandHandler(IBoardService service, ICurrentTeam team, ICurrentUser user) { _service = service; _team = team; _user = user; }
+
+    public Task<BoardCardDto> Handle(UpdateBoardCardCommand request, CancellationToken ct) =>
+        _service.UpdateCardAsync(_team.Id!.Value, request.CardId, new UpdateBoardCardInput
+        {
+            Title = request.Title,
+            DescriptionMd = request.DescriptionMd,
+            Labels = request.Labels,
+            RepositoryId = request.RepositoryId,
+            ClearRepository = request.RepositoryIdProvided && !request.RepositoryId.HasValue,
+            PrUrl = request.PrUrl,
+            ClearPrUrl = request.PrUrlProvided && request.PrUrl == null,
+        }, BoardActor.User(_user.Id!.Value, string.IsNullOrWhiteSpace(_user.Name) ? null : _user.Name), ct);
+}
+
+public sealed class ArchiveBoardCardCommandHandler : IRequestHandler<ArchiveBoardCardCommand, BoardCardDto>
+{
+    private readonly IBoardService _service;
+    private readonly ICurrentTeam _team;
+    private readonly ICurrentUser _user;
+    public ArchiveBoardCardCommandHandler(IBoardService service, ICurrentTeam team, ICurrentUser user) { _service = service; _team = team; _user = user; }
+
+    public Task<BoardCardDto> Handle(ArchiveBoardCardCommand request, CancellationToken ct) =>
+        _service.ArchiveCardAsync(_team.Id!.Value, request.CardId, request.Reason,
+            BoardActor.User(_user.Id!.Value, string.IsNullOrWhiteSpace(_user.Name) ? null : _user.Name), ct);
+}
+
+public sealed class ConfirmBoardCardReviewCommandHandler : IRequestHandler<ConfirmBoardCardReviewCommand, ConfirmBoardCardReviewResult>
+{
+    private readonly IBoardService _service;
+    private readonly ICurrentTeam _team;
+    private readonly ICurrentUser _user;
+    public ConfirmBoardCardReviewCommandHandler(IBoardService service, ICurrentTeam team, ICurrentUser user) { _service = service; _team = team; _user = user; }
+
+    public Task<ConfirmBoardCardReviewResult> Handle(ConfirmBoardCardReviewCommand request, CancellationToken ct) =>
+        _service.ConfirmCardReviewAsync(_team.Id!.Value, request.CardId, request.ExpectedAssignmentRevision,
+            request.ExpectedDeliveredAt, request.Reason,
+            BoardActor.User(_user.Id!.Value, string.IsNullOrWhiteSpace(_user.Name) ? null : _user.Name), ct);
+}
+
+public sealed class ReturnBoardCardReviewCommandHandler : IRequestHandler<ReturnBoardCardReviewCommand, ReturnBoardCardReviewResult>
+{
+    private readonly IBoardService _service;
+    private readonly ICurrentTeam _team;
+    private readonly ICurrentUser _user;
+    public ReturnBoardCardReviewCommandHandler(IBoardService service, ICurrentTeam team, ICurrentUser user) { _service = service; _team = team; _user = user; }
+
+    public Task<ReturnBoardCardReviewResult> Handle(ReturnBoardCardReviewCommand request, CancellationToken ct) =>
+        _service.ReturnCardReviewAsync(_team.Id!.Value, request.CardId, request.ExpectedAssignmentRevision,
+            request.ExpectedDeliveredAt, request.Reason,
+            BoardActor.User(_user.Id!.Value, string.IsNullOrWhiteSpace(_user.Name) ? null : _user.Name), ct);
+}
+
 public sealed class ClaimBoardCardLeaseCommandHandler : IRequestHandler<ClaimBoardCardLeaseCommand, ClaimBoardCardLeaseResult?>
 {
     private readonly IBoardDispatchService _dispatch;

@@ -10,23 +10,35 @@ import { TeamPermissions, useTeamPermissions } from "@/hooks/use-team-management
 
 import { AgentAvatar } from "./AgentAvatar";
 import { statusLabel } from "./boardColumnsMeta";
-import { CloseCardDispatchModal, DispatchCardModal } from "./BoardDispatchModals";
+import {
+  CloseCardDispatchModal,
+  ConfirmCardReviewModal,
+  DispatchCardModal,
+  ReturnCardReviewModal,
+} from "./BoardDispatchModals";
 import {
   formatBoardTimestamp,
   formatDispatchMode,
   hasActiveExecutionRequest,
   hasOpenWp5Dispatch,
   isCardDispatchExpired,
+  parseCardEventPayload,
   resolveActiveAgentName,
+  resolveDispatchTargetLabel,
   resolveHistoricalAgentName,
+  resolvePendingDispatchResolution,
   resolveQueuedTargetLabel,
   useDispatchExpirationNow,
 } from "./boardDispatchUtils";
+import { ArchiveBoardCardModal, EditBoardCardModal } from "./BoardModals";
 import { CardMarkdown } from "./CardMarkdown";
 import { isHttpUrl, parseProgressMeta, parseStatusChange } from "./cardMarkdownUtils";
 
 const CARD_MUTATION_EVENTS = new Set([
   "Leased",
+  "Claimed",
+  "StartGranted",
+  "RunStarted",
   "Delivered",
   "LeaseReleased",
   "LeaseRevoked",
@@ -40,13 +52,18 @@ const CARD_MUTATION_EVENTS = new Set([
   "Assigned",
   "Archived",
   "Restored",
+  "ReviewReturned",
+  "Failed",
+  "Cancelled",
+  "ForceReleased",
+  "ReleasedBeforeStart",
 ]);
 
 const FRESH_EVENT_HIGHLIGHT_MS = 2600;
 const AUTO_SCROLL_THRESHOLD_PX = 110;
 const COPY_FEEDBACK_MS = 1800;
 
-type ActiveDispatchModal = "dispatch" | "close" | null;
+type ActiveDispatchModal = "dispatch" | "close" | "confirm" | "return" | "edit" | "archive" | null;
 
 export function CardDetailDrawer({
   cardId,
@@ -55,6 +72,7 @@ export function CardDetailDrawer({
   onSeenSequence,
   onNavigateToInstance,
   onNavigateToInstances,
+  onNavigateToAgentRun,
 }: {
   cardId: string;
   teamSlug?: string;
@@ -62,6 +80,7 @@ export function CardDetailDrawer({
   onSeenSequence?: (cardId: string, sequence: number) => void;
   onNavigateToInstance?: (instanceId: string) => void;
   onNavigateToInstances?: () => void;
+  onNavigateToAgentRun?: (runId: string) => void;
 }) {
   const detailQuery = useBoardCardDetail(cardId);
   const canWriteBoards = useTeamPermissions().can(TeamPermissions.BoardsWrite);
@@ -205,9 +224,14 @@ export function CardDetailDrawer({
       ? resolveHistoricalAgentName(card)
       : null);
   const queuedAgentName = card ? resolveQueuedTargetLabel(card) : null;
+  const targetLabel = card ? resolveDispatchTargetLabel(card) : null;
   const isWorking = Boolean(card?.status === "InProgress" && activeAgentName);
+  const cardAgentRunId = card?.currentAgentRunId ?? card?.lastAgentRunId ?? null;
 
-  const dispatchExpired = Boolean(card && isCardDispatchExpired(card, nowMs));
+  const pendingResolution = card ? resolvePendingDispatchResolution(card, timeline, nowMs) : null;
+  const dispatchExpired = Boolean(
+    card && (isCardDispatchExpired(card, nowMs) || pendingResolution?.state === "expired"),
+  );
   const hasOpenDispatch = Boolean(card && hasOpenWp5Dispatch(card));
   const hasActiveDispatchRequest = Boolean(card && hasActiveExecutionRequest(card));
   const isActionableCard = Boolean(card && !card.archivedAt && card.status !== "Done");
@@ -224,7 +248,28 @@ export function CardDetailDrawer({
     && isActionableCard
     && hasActiveDispatchRequest,
   );
-  const hasDispatchActions = canDispatch || canCloseDispatch;
+  const isRedispatchAction = Boolean(
+    dispatchExpired
+    || (pendingResolution
+      && pendingResolution.state !== "pending"
+      && (card?.assignmentRevision ?? 0) > 0),
+  );
+
+  const canReviewCard = Boolean(
+    canWriteBoards && card && !card.archivedAt && card.status === "PendingReview",
+  );
+  const canEditCard = Boolean(
+    canWriteBoards
+    && card
+    && !card.archivedAt
+    && !card.activeLeaseId
+    && !card.currentAgentRunId
+    && !card.currentExecutionRequestId,
+  );
+  const canArchiveCard = Boolean(
+    canWriteBoards && card && !card.archivedAt && !card.currentAgentRunId,
+  );
+  const showActionBar = Boolean(card && canWriteBoards && !card.archivedAt);
 
   const instanceHref = card?.targetAgentInstanceId && teamSlug
     ? `/teams/${encodeURIComponent(teamSlug)}/agents/instances/${encodeURIComponent(card.targetAgentInstanceId)}`
@@ -233,10 +278,10 @@ export function CardDetailDrawer({
     ? `/teams/${encodeURIComponent(teamSlug)}/agents/instances`
     : null;
 
-  const wp5BannerState: "working" | "expired" | "pending" | "closed" = card?.status === "InProgress" && !card.activeLease
+  const wp5BannerState: string = card?.status === "InProgress" && !card.activeLease
     ? "working"
-    : dispatchExpired
-      ? "expired"
+    : pendingResolution
+      ? pendingResolution.state
       : hasOpenDispatch && card?.status === "PendingDispatch"
         ? "pending"
         : "closed";
@@ -271,6 +316,15 @@ export function CardDetailDrawer({
     if (!navigateFn || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
     navigateFn();
+  };
+
+  const agentRunHref = (runId: string) => {
+    if (!teamSlug) return null;
+    return `/teams/${encodeURIComponent(teamSlug)}/agents/runs/${encodeURIComponent(runId)}`;
+  };
+
+  const handleAgentRunLinkClick = (e: React.MouseEvent<HTMLAnchorElement>, runId: string) => {
+    handleSpaLinkClick(e, onNavigateToAgentRun ? () => onNavigateToAgentRun(runId) : undefined);
   };
 
   return createPortal(
@@ -320,12 +374,30 @@ export function CardDetailDrawer({
           {card && (
             <div className="brd-drawer-subrow">
               <span className="brd-drawer-subtitle">
-                {hasDispatchActions
-                  ? "Status, archive & comments are managed by workflows & agents · dispatch controls available"
+                {showActionBar
+                  ? "Card actions available · status changes come from workflows & agents"
                   : "Read-only · managed by workflows & agents"}
               </span>
-              {hasDispatchActions && (
+              {showActionBar && (
                 <div className="brd-drawer-actions">
+                  {canReviewCard && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-primary brd-btn-sm"
+                        onClick={() => setActiveModal("confirm")}
+                      >
+                        Confirm done
+                      </button>
+                      <button
+                        type="button"
+                        className="btn brd-btn-sm"
+                        onClick={() => setActiveModal("return")}
+                      >
+                        Return to Pending dispatch
+                      </button>
+                    </>
+                  )}
                   {canDispatch && (
                     <button
                       type="button"
@@ -333,7 +405,7 @@ export function CardDetailDrawer({
                       onClick={() => setActiveModal("dispatch")}
                     >
                       <Ic.Zap size={12} />
-                      {dispatchExpired ? "Re-dispatch" : "Dispatch"}
+                      {isRedispatchAction ? "Re-dispatch" : "Dispatch"}
                     </button>
                   )}
                   {canCloseDispatch && (
@@ -345,6 +417,36 @@ export function CardDetailDrawer({
                       Close dispatch
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="btn brd-btn-sm"
+                    disabled={!canEditCard}
+                    title={
+                      canEditCard
+                        ? undefined
+                        : "Cards with an active dispatch, run, or lease cannot be modified."
+                    }
+                    onClick={() => {
+                      if (canEditCard) setActiveModal("edit");
+                    }}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    className="btn brd-btn-sm"
+                    disabled={!canArchiveCard}
+                    title={
+                      canArchiveCard
+                        ? undefined
+                        : "Cancel the active agent run and wait for settlement before archiving."
+                    }
+                    onClick={() => {
+                      if (canArchiveCard) setActiveModal("archive");
+                    }}
+                  >
+                    Archive
+                  </button>
                 </div>
               )}
             </div>
@@ -394,7 +496,16 @@ export function CardDetailDrawer({
                 </div>
 
                 <div className="brd-meta-item">
-                  <span className="brd-meta-label">Agent</span>
+                  <span className="brd-meta-label">Card owner</span>
+                  <span className="brd-meta-val">
+                    {card.assigneeUserName || card.assigneeUserId || (
+                      <span style={{ color: "var(--muted)" }}>—</span>
+                    )}
+                  </span>
+                </div>
+
+                <div className="brd-meta-item">
+                  <span className="brd-meta-label">Executor</span>
                   <span className="brd-meta-val brd-meta-agent">
                     {displayAgentName ? (
                       <>
@@ -405,6 +516,11 @@ export function CardDetailDrawer({
                       <>
                         <AgentAvatar name={queuedAgentName} muted />
                         <span>{queuedAgentName}</span>
+                      </>
+                    ) : targetLabel ? (
+                      <>
+                        <AgentAvatar name={targetLabel} muted />
+                        <span>{targetLabel}</span>
                       </>
                     ) : (
                       <span style={{ color: "var(--muted)" }}>—</span>
@@ -476,6 +592,11 @@ export function CardDetailDrawer({
                           Working
                         </span>
                       </>
+                    ) : pendingResolution && pendingResolution.state !== "pending" ? (
+                      <>
+                        <Ic.Triangle size={14} />
+                        <span>{pendingResolution.label}</span>
+                      </>
                     ) : wp5BannerState === "expired" ? (
                       <>
                         <Ic.Triangle size={14} />
@@ -502,9 +623,14 @@ export function CardDetailDrawer({
                     )}
                   </div>
 
-                  {dispatchExpired && (
-                    <div className="brd-dispatch-expired-note" role="alert">
-                      Dispatch deadline expired without claim. Re-dispatch with a new window or close this dispatch.
+                  {pendingResolution && pendingResolution.state !== "pending" && (
+                    <div
+                      className="brd-dispatch-expired-note"
+                      role="alert"
+                      data-state={pendingResolution.state}
+                    >
+                      <div>{pendingResolution.reason}</div>
+                      <div>{pendingResolution.nextStep}</div>
                     </div>
                   )}
 
@@ -539,10 +665,8 @@ export function CardDetailDrawer({
                           ) : (
                             card.targetAgentInstanceName ?? card.targetAgentInstanceId ?? "Agent instance"
                           )
-                        ) : card.dispatchMode === "Builtin" ? (
-                          card.agentDefinitionName?.trim() || "Builtin agent"
                         ) : (
-                          card.assigneeUserName || card.assigneeUserId || "—"
+                          targetLabel ?? "—"
                         )}
                       </span>
                     </div>
@@ -557,18 +681,20 @@ export function CardDetailDrawer({
                       </div>
                     )}
 
-                    {card.currentAgentRunId && (
+                    {cardAgentRunId && (
                       <div className="brd-dispatch-fact brd-dispatch-fact-full">
-                        <span className="brd-dispatch-fact-k">Agent run</span>
+                        <span className="brd-dispatch-fact-k">
+                          {card.currentAgentRunId ? "Agent run" : "Last agent run"}
+                        </span>
                         <span className="brd-dispatch-fact-v brd-dispatch-run-row">
-                          <code className="brd-run-id-code" title={card.currentAgentRunId}>
-                            {card.currentAgentRunId}
+                          <code className="brd-run-id-code" title={cardAgentRunId}>
+                            {cardAgentRunId}
                           </code>
                           <button
                             type="button"
                             className="brd-run-copy-btn"
                             aria-label="Copy agent run ID"
-                            onClick={() => void handleCopyRunId(card.currentAgentRunId!)}
+                            onClick={() => void handleCopyRunId(cardAgentRunId)}
                           >
                             {copyRunState === "copied" ? <Ic.Check size={11} /> : <Ic.Copy size={11} />}
                             <span>{copyRunState === "copied" ? "Copied" : "Copy"}</span>
@@ -576,6 +702,20 @@ export function CardDetailDrawer({
                           {copyRunState === "failed" && (
                             <span className="brd-run-copy-err" role="status">
                               Clipboard unavailable — copy manually.
+                            </span>
+                          )}
+                          {agentRunHref(cardAgentRunId) ? (
+                            <a
+                              href={agentRunHref(cardAgentRunId)!}
+                              className="brd-dispatch-link"
+                              onClick={(e) => handleAgentRunLinkClick(e, cardAgentRunId)}
+                            >
+                              View agent run
+                              <Ic.ArrowOut size={11} />
+                            </a>
+                          ) : (
+                            <span className="brd-run-copy-err">
+                              Open this card inside a team workspace to view agent run details.
                             </span>
                           )}
                           {instanceHref ? (
@@ -591,7 +731,7 @@ export function CardDetailDrawer({
                                 )
                               }
                             >
-                              View instance runs
+                              View instance
                               <Ic.ArrowOut size={11} />
                             </a>
                           ) : instancesHref && card.dispatchMode === "Member" ? (
@@ -641,6 +781,11 @@ export function CardDetailDrawer({
                     {timeline.map((ev) => {
                       const actorLabel = ev.actorNameSnapshot ?? ev.actorType;
                       const progressMeta = ev.eventType === "Progress" ? parseProgressMeta(ev.payloadJson) : null;
+                      const eventPayload = parseCardEventPayload(ev.payloadJson);
+                      const eventRunId = typeof eventPayload.agentRunId === "string" && eventPayload.agentRunId.trim()
+                        ? eventPayload.agentRunId.trim()
+                        : null;
+                      const eventRunLink = eventRunId ? agentRunHref(eventRunId) : null;
                       return (
                         <div
                           key={ev.id}
@@ -664,6 +809,28 @@ export function CardDetailDrawer({
                             <span>{formatBoardTimestamp(ev.createdDate)}</span>
                           </div>
                           {ev.bodyMd?.trim() && <div className="brd-tl-body"><CardMarkdown>{ev.bodyMd}</CardMarkdown></div>}
+                          {eventRunId && (
+                            <div className="brd-tl-body brd-dispatch-run-row">
+                              <span className="brd-dispatch-fact-k">Agent run</span>
+                              <code className="brd-run-id-code" title={eventRunId}>
+                                {eventRunId}
+                              </code>
+                              {eventRunLink ? (
+                                <a
+                                  href={eventRunLink}
+                                  className="brd-dispatch-link"
+                                  onClick={(e) => handleAgentRunLinkClick(e, eventRunId)}
+                                >
+                                  View agent run details
+                                  <Ic.ArrowOut size={11} />
+                                </a>
+                              ) : (
+                                <span className="brd-run-copy-err">
+                                  Open inside a team workspace to view agent run details.
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -689,7 +856,8 @@ export function CardDetailDrawer({
       {card && activeModal === "dispatch" && (
         <DispatchCardModal
           card={card}
-          isRedispatch={dispatchExpired}
+          isRedispatch={isRedispatchAction}
+          teamSlug={teamSlug}
           onClose={() => setActiveModal(null)}
           onDispatched={() => {
             void detailRefetchRef.current?.();
@@ -702,6 +870,46 @@ export function CardDetailDrawer({
           card={card}
           onClose={() => setActiveModal(null)}
           onClosed={() => {
+            void detailRefetchRef.current?.();
+          }}
+        />
+      )}
+
+      {card && activeModal === "confirm" && (
+        <ConfirmCardReviewModal
+          card={card}
+          onClose={() => setActiveModal(null)}
+          onConfirmed={() => {
+            void detailRefetchRef.current?.();
+          }}
+        />
+      )}
+
+      {card && activeModal === "return" && (
+        <ReturnCardReviewModal
+          card={card}
+          onClose={() => setActiveModal(null)}
+          onReturned={() => {
+            void detailRefetchRef.current?.();
+          }}
+        />
+      )}
+
+      {card && activeModal === "edit" && (
+        <EditBoardCardModal
+          card={card}
+          onClose={() => setActiveModal(null)}
+          onSaved={() => {
+            void detailRefetchRef.current?.();
+          }}
+        />
+      )}
+
+      {card && activeModal === "archive" && (
+        <ArchiveBoardCardModal
+          card={card}
+          onClose={() => setActiveModal(null)}
+          onArchived={() => {
             void detailRefetchRef.current?.();
           }}
         />
@@ -729,6 +937,14 @@ function formatEvent(ev: BoardCardEventDto): string {
     const change = parseStatusChange(ev.payloadJson);
     if (change) return `moved to ${statusLabel(change.to)}`;
   }
+  if (ev.eventType === "Failed" || ev.eventType === "Cancelled") {
+    const payload = parseCardEventPayload(ev.payloadJson);
+    const outcome = typeof payload.outcome === "string" && payload.outcome.trim()
+      ? payload.outcome.trim().toLowerCase()
+      : null;
+    const base = formatEventType(ev.eventType);
+    return outcome ? `${base} (${outcome})` : base;
+  }
   return formatEventType(ev.eventType);
 }
 
@@ -745,10 +961,15 @@ function formatEventType(type: string): string {
     case "LeaseExpired": return "lease expired — returned to queue";
     case "Dispatched": return "dispatched the card";
     case "DispatchClosed": return "closed dispatch";
-    case "DispatchExpired": return "dispatch expired — returned to queue";
+    case "DispatchExpired": return "Dispatch expired — re-dispatch required";
     case "Delivered": return "reported delivered";
     case "StatusChanged": return "changed status";
     case "Completed": return "marked as done";
+    case "ReviewReturned": return "returned delivery to Pending dispatch";
+    case "Failed": return "reported failure";
+    case "Cancelled": return "cancelled execution";
+    case "ForceReleased": return "force released the run";
+    case "ReleasedBeforeStart": return "released before start";
     case "Archived": return "archived the card";
     case "Restored": return "restored the card";
     default: return type;

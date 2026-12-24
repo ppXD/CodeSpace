@@ -31,12 +31,15 @@ internal static class BoardCardHydrator
     private sealed class CardLastWp5RunRow
     {
         public Guid CardId { get; set; }
+        public Guid AgentRunId { get; set; }
         public long? AssignmentRevision { get; set; }
         public Guid? AgentDefinitionId { get; set; }
         public string? AgentDefinitionName { get; set; }
         public Guid? AgentInstanceId { get; set; }
         public string AgentHostType { get; set; } = string.Empty;
         public string? AgentInstanceSnapshotJson { get; set; }
+        public string? DispatchHarness { get; set; }
+        public string? DispatchModel { get; set; }
     }
 
     private sealed record SnapshotNames(string? DisplayName, string? AgentDefinitionName);
@@ -55,6 +58,10 @@ internal static class BoardCardHydrator
         var cardIds = cards.Select(c => c.Id).Distinct().ToArray();
         var repoIds = cards.Where(c => c.RepositoryId.HasValue).Select(c => c.RepositoryId!.Value).Distinct().ToList();
         var userIds = cards.Where(c => c.AssigneeUserId.HasValue).Select(c => c.AssigneeUserId!.Value).Distinct().ToList();
+        foreach (var targetUserId in cards.Where(c => c.TargetAssigneeUserId.HasValue).Select(c => c.TargetAssigneeUserId!.Value))
+        {
+            if (!userIds.Contains(targetUserId)) userIds.Add(targetUserId);
+        }
         var leaseIds = cards.Where(c => c.ActiveLeaseId.HasValue).Select(c => c.ActiveLeaseId!.Value).Distinct().ToList();
         var instanceIds = cards.Where(c => c.TargetAgentInstanceId.HasValue).Select(c => c.TargetAgentInstanceId!.Value).Distinct().ToList();
 
@@ -197,10 +204,18 @@ internal static class BoardCardHydrator
                     ? ResolveWp5LastAgentName(c.Id) ?? lastAgentByCard.GetValueOrDefault(c.Id)
                     : lastAgentByCard.GetValueOrDefault(c.Id));
 
-            var definitionRun = c.DispatchMode == AgentDispatchTargetModes.Builtin
-                && lastWp5RunByCard.TryGetValue(c.Id, out var latest)
-                && latest.AssignmentRevision == c.AssignmentRevision && latest.AgentDefinitionId.HasValue
+            var matchingRun = lastWp5RunByCard.TryGetValue(c.Id, out var latest)
+                && latest.AssignmentRevision == c.AssignmentRevision
                 ? latest : null;
+
+            var definitionRun = c.DispatchMode == AgentDispatchTargetModes.Builtin
+                && matchingRun != null && matchingRun.AgentDefinitionId.HasValue
+                ? matchingRun : null;
+            // A Custom executor is Builtin without an agent definition: its harness/model are operator input,
+            // so expose them to prefill the re-dispatch dialog. Agent-definition runs resolve theirs instead.
+            var customRun = c.DispatchMode == AgentDispatchTargetModes.Builtin
+                && matchingRun != null && !matchingRun.AgentDefinitionId.HasValue
+                ? matchingRun : null;
 
             return new BoardCardDto
             {
@@ -235,8 +250,17 @@ internal static class BoardCardHydrator
                 TargetAgentInstanceName = c.TargetAgentInstanceId.HasValue
                     ? ResolveInstanceDisplayName(c.TargetAgentInstanceId.Value)
                     : null,
+                TargetAssigneeUserId = c.TargetAssigneeUserId,
+                TargetAssigneeUserName = c.TargetAssigneeUserId.HasValue
+                    ? users.GetValueOrDefault(c.TargetAssigneeUserId.Value)
+                    : null,
                 DispatchDeadlineAt = c.DispatchDeadlineAt,
+                DispatchClosedAt = c.DispatchClosedAt,
+                DispatchClosedReason = c.DispatchClosedReason,
+                DispatchHarness = customRun?.DispatchHarness,
+                DispatchModel = customRun?.DispatchModel,
                 CurrentAgentRunId = c.CurrentAgentRunId,
+                LastAgentRunId = matchingRun?.AgentRunId,
                 LastAgentName = lastAgentName,
                 LatestEventSequence = latestEventSeqByCard.GetValueOrDefault(c.Id),
                 DeliveredAt = c.DeliveredAt,
@@ -301,13 +325,17 @@ internal static class BoardCardHydrator
             const string sql = """
                 SELECT DISTINCT ON (d.source_id)
                        d.source_id AS card_id,
+                       d.agent_run_id,
                        d.assignment_revision,
                        r.agent_definition_id,
                        CASE WHEN jsonb_typeof(r.task_jsonb -> 'agentDefinitionName') = 'string'
                             THEN r.task_jsonb ->> 'agentDefinitionName' END AS agent_definition_name,
                        COALESCE(r.agent_instance_id, d.agent_instance_id) AS agent_instance_id,
                        r.agent_host_type AS agent_host_type,
-                       r.agent_instance_snapshot_jsonb::text AS agent_instance_snapshot_json
+                       r.agent_instance_snapshot_jsonb::text AS agent_instance_snapshot_json,
+                       r.harness AS dispatch_harness,
+                       CASE WHEN jsonb_typeof(r.task_jsonb -> 'model') = 'string'
+                            THEN r.task_jsonb ->> 'model' END AS dispatch_model
                 FROM agent_run_dispatch d
                 JOIN agent_run r ON r.id = d.agent_run_id AND r.team_id = d.team_id
                 WHERE d.team_id = @teamId
@@ -335,12 +363,15 @@ internal static class BoardCardHydrator
             select new CardLastWp5RunRow
             {
                 CardId = d.SourceId,
+                AgentRunId = d.AgentRunId,
                 AssignmentRevision = d.AssignmentRevision,
                 AgentDefinitionId = r.AgentDefinitionId,
                 AgentDefinitionName = r.AgentDefinitionId.HasValue ? ReadDefinitionName(r.TaskJson) : null,
                 AgentInstanceId = r.AgentInstanceId ?? d.AgentInstanceId,
                 AgentHostType = r.AgentHostType,
                 AgentInstanceSnapshotJson = r.AgentInstanceSnapshotJson,
+                DispatchHarness = r.Harness,
+                DispatchModel = ReadTaskModel(r.TaskJson),
             })
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -350,6 +381,25 @@ internal static class BoardCardHydrator
     }
 
     private static string? ReadDefinitionName(string taskJson) => TryReadSnapshotNames(taskJson)?.AgentDefinitionName;
+
+    private static string? ReadTaskModel(string taskJson)
+    {
+        if (string.IsNullOrWhiteSpace(taskJson)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(taskJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object
+                || !doc.RootElement.TryGetProperty("model", out var model)
+                || model.ValueKind != JsonValueKind.String)
+                return null;
+            var value = model.GetString();
+            return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 
     private static SnapshotNames? TryReadSnapshotNames(string? snapshotJson)
     {

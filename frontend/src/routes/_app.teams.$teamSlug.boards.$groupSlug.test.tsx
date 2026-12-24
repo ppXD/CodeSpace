@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -99,6 +100,11 @@ vi.mock("@/hooks/use-boards", () => ({
     updateBoard: { mutateAsync: updateBoardMutate, isPending: false },
     deleteBoard: { mutateAsync: deleteBoardMutate, isPending: false },
     createCard: { mutateAsync: createCardMutate, isPending: false },
+    createAndDispatchCard: { mutateAsync: vi.fn(), isPending: false },
+    updateCard: { mutateAsync: vi.fn(), isPending: false },
+    archiveCard: { mutateAsync: vi.fn(), isPending: false },
+    confirmCardReview: { mutateAsync: vi.fn(), isPending: false },
+    returnCardReview: { mutateAsync: vi.fn(), isPending: false },
     reorderBoards: { mutate: reorderBoardsMutate, isPending: false },
   }),
 }));
@@ -119,6 +125,13 @@ vi.mock("@/hooks/use-team-management", () => ({
 }));
 
 import { BoardGroupPage, Route } from "./_app.teams.$teamSlug.boards.$groupSlug";
+
+function renderWithProviders(ui: React.ReactElement) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  return render(ui, {
+    wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>,
+  });
+}
 
 function makeGroup(overrides: Partial<BoardGroupSummary> = {}): BoardGroupSummary {
   return {
@@ -223,7 +236,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
   it("keeps cached workspace, 4-column cards, and open CardDetailDrawer mounted during transient 503 polling errors", () => {
     searchParamsState.card = "card-1";
 
-    const { rerender } = render(<BoardGroupPage />);
+    const { rerender } = renderWithProviders(<BoardGroupPage />);
     expect(screen.getAllByText("Keep workspace mounted during 503").length).toBeGreaterThanOrEqual(2); // card + drawer
     expect(screen.getByRole("dialog", { name: "Card detail" })).toBeTruthy();
 
@@ -258,7 +271,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     groupQueryState.data = undefined;
     groupQueryState.error = new ApiError(503, "unavailable", "Initial load failed");
 
-    render(<BoardGroupPage />);
+    renderWithProviders(<BoardGroupPage />);
     expect(screen.getByText("Couldn't load board group")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(groupQueryState.refetch).toHaveBeenCalledTimes(1);
@@ -268,7 +281,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     groupQueryState.data = undefined;
     groupQueryState.error = new ApiError(404, "not_found", "Not found");
 
-    render(<BoardGroupPage />);
+    renderWithProviders(<BoardGroupPage />);
     expect(screen.getByText("Board group not found")).toBeTruthy();
     const backBtn = screen.getByRole("button", { name: "Back to AI Board" });
     fireEvent.click(backBtn);
@@ -278,7 +291,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
   it("hides write controls for Viewer role", () => {
     permissionsState.canWrite = false;
 
-    render(<BoardGroupPage />);
+    renderWithProviders(<BoardGroupPage />);
     expect(screen.queryByRole("button", { name: /Group settings/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Board settings/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /New board/i })).toBeNull();
@@ -290,7 +303,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     searchParamsState.board = "board-a";
     groupQueryState.data = { group: makeGroup({ boardCount: 2 }), boards: [boardA, boardB] };
 
-    const { rerender } = render(<BoardGroupPage />);
+    const { rerender } = renderWithProviders(<BoardGroupPage />);
     fireEvent.click(screen.getByRole("button", { name: /Board settings/i }));
 
     // User edits Board A draft.
@@ -316,7 +329,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     searchParamsState.board = "board-a";
     groupQueryState.data = { group: makeGroup({ boardCount: 2 }), boards: [boardA, boardB] };
 
-    const { rerender } = render(<BoardGroupPage />);
+    const { rerender } = renderWithProviders(<BoardGroupPage />);
     fireEvent.click(screen.getByRole("button", { name: /Board settings/i }));
     fireEvent.change(screen.getByLabelText(/Board name/i), { target: { value: "Draft for A" } });
     expect(screen.getByRole("dialog", { name: "Board settings" })).toBeTruthy();
@@ -334,7 +347,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     searchParamsState.board = "board-a";
     groupQueryState.data = { group: makeGroup(), boards: [boardA] };
 
-    const { rerender } = render(<BoardGroupPage />);
+    const { rerender } = renderWithProviders(<BoardGroupPage />);
     fireEvent.click(screen.getByRole("button", { name: /Board settings/i }));
     fireEvent.change(screen.getByLabelText(/Board name/i), { target: { value: "My In-Progress Edit" } });
 
@@ -373,7 +386,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
       },
     ]);
 
-    render(<BoardGroupPage />);
+    renderWithProviders(<BoardGroupPage />);
 
     // Pagination bar clearly signals >page cards and triggers fetchNextPage on click.
     expect(screen.getByText(/Showing 2 of 501 cards/i)).toBeTruthy();
@@ -427,7 +440,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
 
     vi.useFakeTimers();
     try {
-      render(<BoardGroupPage />);
+      renderWithProviders(<BoardGroupPage />);
       fireEvent.change(screen.getByLabelText("Filter cards"), { target: { value: "front" } });
       act(() => {
         vi.advanceTimersByTime(250);
@@ -451,7 +464,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
 
     vi.useFakeTimers();
     try {
-      const { container } = render(<BoardGroupPage />);
+      const { container } = renderWithProviders(<BoardGroupPage />);
       const tablist = screen.getByRole("tablist", { name: "Boards in group" });
       const newBoardBtn = screen.getByRole("button", { name: /New board/i });
       const bar = container.querySelector(".brd-tabs-bar")!;
@@ -494,7 +507,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     ];
     groupQueryState.data = { group: makeGroup({ id: "group-1", boardCount: 4 }), boards };
 
-    const { rerender } = render(<BoardGroupPage />);
+    const { rerender } = renderWithProviders(<BoardGroupPage />);
     const tabA = screen.getByRole("tab", { name: /^A/ });
     const tabC = screen.getByRole("tab", { name: /^C/ });
     expect(tabA.getAttribute("draggable")).toBe("true");
@@ -588,7 +601,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     searchParamsState.board = undefined;
     groupQueryState.data = { group: makeGroup({ id: "group-1", boardCount: 4 }), boards };
 
-    const { rerender } = render(<BoardGroupPage />);
+    const { rerender } = renderWithProviders(<BoardGroupPage />);
     expect(screen.getByRole("tab", { name: /^A/ }).getAttribute("aria-selected")).toBe("true");
 
     // Another teammate reorders [A, B, C, D] -> [B, C, A, D] and our next poll receives the new list.
@@ -623,7 +636,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
       opts?.onError?.(new ApiError(500, "server_error", "Temporary database error."));
     });
 
-    render(<BoardGroupPage />);
+    renderWithProviders(<BoardGroupPage />);
     const tabA = screen.getByRole("tab", { name: /^A/ });
     fireEvent.keyDown(tabA, { key: "ArrowRight", altKey: true });
 
@@ -662,7 +675,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     ];
     groupQueryState.data = { group: makeGroup({ id: "group-1", boardCount: 3 }), boards };
 
-    const { rerender } = render(<BoardGroupPage />);
+    const { rerender } = renderWithProviders(<BoardGroupPage />);
 
     // 1. Keyboard reorder on tablist: Alt+ArrowRight moves A right -> [B, A, C], preserving focus after React commits the DOM reorder.
     const tabA = screen.getByRole("tab", { name: /^A/ });
@@ -764,7 +777,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     });
 
     permissionsState.canWrite = false;
-    const { rerender } = render(<BoardGroupPage />);
+    const { rerender } = renderWithProviders(<BoardGroupPage />);
     expect(screen.queryByRole("button", { name: /New card/i })).toBeNull();
 
     permissionsState.canWrite = true;
@@ -773,7 +786,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     expect(screen.getByRole("dialog", { name: "New card" })).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "Created from toolbar" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create card" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create only" }));
 
     await waitFor(() => {
       expect(createCardMutate).toHaveBeenCalledWith({
@@ -799,12 +812,12 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
     let resolveFirst!: (card: BoardCardDto) => void;
     createCardMutate.mockImplementationOnce(() => new Promise<BoardCardDto>((resolve) => { resolveFirst = resolve; }));
 
-    render(<BoardGroupPage />);
+    renderWithProviders(<BoardGroupPage />);
 
     // Open modal A, type Draft A, submit (request stays in flight), then close via Cancel.
     fireEvent.click(screen.getByRole("button", { name: /New card/i }));
     fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "Draft A" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create card" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create only" }));
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog", { name: "New card" })).toBeNull();
 
@@ -872,7 +885,7 @@ describe("BoardGroupPage — polling error preservation, accessibility, Viewer R
         opts?.onError?.(new ApiError(409, "conflict", "Board order changed concurrently."));
       });
 
-    const { rerender } = render(<BoardGroupPage />);
+    const { rerender } = renderWithProviders(<BoardGroupPage />);
 
     // User reorders [A, B, C] -> [B, A, C] via Alt+ArrowRight on Board A tab.
     const tabA = screen.getByRole("tab", { name: /Board A/i });

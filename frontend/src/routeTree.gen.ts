@@ -53,6 +53,7 @@ import { Route as AppTeamsTeamSlugRepositoriesRepoFullPathPullsRouteImport } fro
 import { Route as AppTeamsTeamSlugRepositoriesRepoFullPathOverviewRouteImport } from './routes/_app.teams.$teamSlug.repositories.$repoFullPath.overview'
 import { Route as AppTeamsTeamSlugRepositoriesRepoFullPathIssuesRouteImport } from './routes/_app.teams.$teamSlug.repositories.$repoFullPath.issues'
 import { Route as AppTeamsTeamSlugRepositoriesRepoFullPathCodeRouteImport } from './routes/_app.teams.$teamSlug.repositories.$repoFullPath.code'
+import { Route as AppTeamsTeamSlugAgentsRunsRunIdRouteImport } from './routes/_app.teams.$teamSlug.agents.runs.$runId'
 import { Route as AppTeamsTeamSlugAgentsInstancesInstanceIdRouteImport } from './routes/_app.teams.$teamSlug.agents.instances.$instanceId'
 import { Route as AppTeamsTeamSlugRepositoriesRepoFullPathReleasesIndexRouteImport } from './routes/_app.teams.$teamSlug.repositories.$repoFullPath.releases.index'
 import { Route as AppTeamsTeamSlugRepositoriesRepoFullPathPullsIndexRouteImport } from './routes/_app.teams.$teamSlug.repositories.$repoFullPath.pulls.index'
@@ -308,6 +309,12 @@ const AppTeamsTeamSlugRepositoriesRepoFullPathCodeRoute =
     path: '/code',
     getParentRoute: () => AppTeamsTeamSlugRepositoriesRepoFullPathRoute,
   } as any)
+const AppTeamsTeamSlugAgentsRunsRunIdRoute =
+  AppTeamsTeamSlugAgentsRunsRunIdRouteImport.update({
+    id: '/runs/$runId',
+    path: '/runs/$runId',
+    getParentRoute: () => AppTeamsTeamSlugAgentsRoute,
+  } as any)
 const AppTeamsTeamSlugAgentsInstancesInstanceIdRoute =
   AppTeamsTeamSlugAgentsInstancesInstanceIdRouteImport.update({
     id: '/instances/$instanceId',
@@ -386,6 +393,7 @@ export interface FileRoutesByFullPath {
   '/teams/$teamSlug/settings/': typeof AppTeamsTeamSlugSettingsIndexRoute
   '/teams/$teamSlug/workflows/': typeof AppTeamsTeamSlugWorkflowsIndexRoute
   '/teams/$teamSlug/agents/instances/$instanceId': typeof AppTeamsTeamSlugAgentsInstancesInstanceIdRoute
+  '/teams/$teamSlug/agents/runs/$runId': typeof AppTeamsTeamSlugAgentsRunsRunIdRoute
   '/teams/$teamSlug/repositories/$repoFullPath/code': typeof AppTeamsTeamSlugRepositoriesRepoFullPathCodeRoute
   '/teams/$teamSlug/repositories/$repoFullPath/issues': typeof AppTeamsTeamSlugRepositoriesRepoFullPathIssuesRouteWithChildren
   '/teams/$teamSlug/repositories/$repoFullPath/overview': typeof AppTeamsTeamSlugRepositoriesRepoFullPathOverviewRoute
@@ -430,6 +438,7 @@ export interface FileRoutesByTo {
   '/teams/$teamSlug/settings': typeof AppTeamsTeamSlugSettingsIndexRoute
   '/teams/$teamSlug/workflows': typeof AppTeamsTeamSlugWorkflowsIndexRoute
   '/teams/$teamSlug/agents/instances/$instanceId': typeof AppTeamsTeamSlugAgentsInstancesInstanceIdRoute
+  '/teams/$teamSlug/agents/runs/$runId': typeof AppTeamsTeamSlugAgentsRunsRunIdRoute
   '/teams/$teamSlug/repositories/$repoFullPath/code': typeof AppTeamsTeamSlugRepositoriesRepoFullPathCodeRoute
   '/teams/$teamSlug/repositories/$repoFullPath/overview': typeof AppTeamsTeamSlugRepositoriesRepoFullPathOverviewRoute
   '/teams/$teamSlug/repositories/$repoFullPath/webhooks': typeof AppTeamsTeamSlugRepositoriesRepoFullPathWebhooksRoute
@@ -481,6 +490,7 @@ export interface FileRoutesById {
   '/_app/teams/$teamSlug/settings/': typeof AppTeamsTeamSlugSettingsIndexRoute
   '/_app/teams/$teamSlug/workflows/': typeof AppTeamsTeamSlugWorkflowsIndexRoute
   '/_app/teams/$teamSlug/agents/instances/$instanceId': typeof AppTeamsTeamSlugAgentsInstancesInstanceIdRoute
+  '/_app/teams/$teamSlug/agents/runs/$runId': typeof AppTeamsTeamSlugAgentsRunsRunIdRoute
   '/_app/teams/$teamSlug/repositories/$repoFullPath/code': typeof AppTeamsTeamSlugRepositoriesRepoFullPathCodeRoute
   '/_app/teams/$teamSlug/repositories/$repoFullPath/issues': typeof AppTeamsTeamSlugRepositoriesRepoFullPathIssuesRouteWithChildren
   '/_app/teams/$teamSlug/repositories/$repoFullPath/overview': typeof AppTeamsTeamSlugRepositoriesRepoFullPathOverviewRoute
@@ -535,6 +545,7 @@ export interface FileRouteTypes {
     | '/teams/$teamSlug/settings/'
     | '/teams/$teamSlug/workflows/'
     | '/teams/$teamSlug/agents/instances/$instanceId'
+    | '/teams/$teamSlug/agents/runs/$runId'
     | '/teams/$teamSlug/repositories/$repoFullPath/code'
     | '/teams/$teamSlug/repositories/$repoFullPath/issues'
     | '/teams/$teamSlug/repositories/$repoFullPath/overview'
@@ -579,6 +590,7 @@ export interface FileRouteTypes {
     | '/teams/$teamSlug/settings'
     | '/teams/$teamSlug/workflows'
     | '/teams/$teamSlug/agents/instances/$instanceId'
+    | '/teams/$teamSlug/agents/runs/$runId'
     | '/teams/$teamSlug/repositories/$repoFullPath/code'
     | '/teams/$teamSlug/repositories/$repoFullPath/overview'
     | '/teams/$teamSlug/repositories/$repoFullPath/webhooks'
@@ -629,6 +641,7 @@ export interface FileRouteTypes {
     | '/_app/teams/$teamSlug/settings/'
     | '/_app/teams/$teamSlug/workflows/'
     | '/_app/teams/$teamSlug/agents/instances/$instanceId'
+    | '/_app/teams/$teamSlug/agents/runs/$runId'
     | '/_app/teams/$teamSlug/repositories/$repoFullPath/code'
     | '/_app/teams/$teamSlug/repositories/$repoFullPath/issues'
     | '/_app/teams/$teamSlug/repositories/$repoFullPath/overview'
@@ -966,6 +979,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppTeamsTeamSlugRepositoriesRepoFullPathCodeRouteImport
       parentRoute: typeof AppTeamsTeamSlugRepositoriesRepoFullPathRoute
     }
+    '/_app/teams/$teamSlug/agents/runs/$runId': {
+      id: '/_app/teams/$teamSlug/agents/runs/$runId'
+      path: '/runs/$runId'
+      fullPath: '/teams/$teamSlug/agents/runs/$runId'
+      preLoaderRoute: typeof AppTeamsTeamSlugAgentsRunsRunIdRouteImport
+      parentRoute: typeof AppTeamsTeamSlugAgentsRoute
+    }
     '/_app/teams/$teamSlug/agents/instances/$instanceId': {
       id: '/_app/teams/$teamSlug/agents/instances/$instanceId'
       path: '/instances/$instanceId'
@@ -1021,6 +1041,7 @@ declare module '@tanstack/react-router' {
 interface AppTeamsTeamSlugAgentsRouteChildren {
   AppTeamsTeamSlugAgentsIndexRoute: typeof AppTeamsTeamSlugAgentsIndexRoute
   AppTeamsTeamSlugAgentsInstancesInstanceIdRoute: typeof AppTeamsTeamSlugAgentsInstancesInstanceIdRoute
+  AppTeamsTeamSlugAgentsRunsRunIdRoute: typeof AppTeamsTeamSlugAgentsRunsRunIdRoute
   AppTeamsTeamSlugAgentsInstancesIndexRoute: typeof AppTeamsTeamSlugAgentsInstancesIndexRoute
 }
 
@@ -1029,6 +1050,7 @@ const AppTeamsTeamSlugAgentsRouteChildren: AppTeamsTeamSlugAgentsRouteChildren =
     AppTeamsTeamSlugAgentsIndexRoute: AppTeamsTeamSlugAgentsIndexRoute,
     AppTeamsTeamSlugAgentsInstancesInstanceIdRoute:
       AppTeamsTeamSlugAgentsInstancesInstanceIdRoute,
+    AppTeamsTeamSlugAgentsRunsRunIdRoute: AppTeamsTeamSlugAgentsRunsRunIdRoute,
     AppTeamsTeamSlugAgentsInstancesIndexRoute:
       AppTeamsTeamSlugAgentsInstancesIndexRoute,
   }

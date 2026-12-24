@@ -10,11 +10,26 @@ import {
   isCardDispatchExpired,
   resolveActiveAgentName,
   resolveHistoricalAgentName,
+  resolvePendingDispatchResolution,
   resolveQueuedTargetLabel,
   useDispatchExpirationNow,
 } from "./boardDispatchUtils";
 
 const CLAIM_PULSE_DURATION_MS = 900;
+
+// Compact chip copy for a WP5 dispatch that ended without a live claim. Board tiles render no
+// timeline, so these states come from the card row's dispatchClosedReason only.
+const RETURNED_DISPATCH_CHIP_LABELS: Record<string, string> = {
+  closed: "Dispatch closed",
+  returned_review: "Returned",
+  returned_blocked: "Returned · blocked",
+  returned_needs_input: "Returned · needs input",
+  returned_failed: "Returned · failed",
+};
+
+// Close reasons that describe a still-healthy card (delivery awaiting review, a rework via status
+// change, or a closed board) must not render as a "returned/failed" chip.
+const NON_ACTIONABLE_CLOSE_REASONS = new Set(["delivered", "reviewed", "statuschanged", "boarddeleted"]);
 
 function buildStatusSnapshot(cards: readonly BoardCardDto[]): Record<string, BoardCardStatus> {
   const snapshot: Record<string, BoardCardStatus> = {};
@@ -171,8 +186,25 @@ function BoardCardTile({
   const showPrTag = card.status === "PendingReview" && Boolean(prTag);
   const showDone = card.status === "Done";
   const showQueuedAgent = card.status === "PendingDispatch" && Boolean(queuedAgentName);
+  const showAwaitingClaim = card.status === "PendingDispatch"
+    && card.dispatchManaged === true
+    && Boolean(card.currentExecutionRequestId)
+    && !dispatchExpired
+    && (card.dispatchMode === "Member" || card.dispatchMode === "Instance");
   const showArchived = Boolean(card.archivedAt);
-  const hasFooter = showActiveAgent || showHistoricalAgent || showPrTag || showDone || showQueuedAgent || dispatchExpired || showArchived;
+  // Board lists load no timeline, so a returned or explicitly closed WP5 dispatch is only visible
+  // through the card row (dispatchClosedReason). Expired and awaiting-claim already have their own chips.
+  const closedReason = card.dispatchClosedReason?.trim().toLowerCase() ?? "";
+  const pendingResolution = showArchived || !closedReason || NON_ACTIONABLE_CLOSE_REASONS.has(closedReason)
+    ? null
+    : resolvePendingDispatchResolution(card, [], nowMs);
+  const returnedChip = pendingResolution
+    && pendingResolution.state !== "pending"
+    && pendingResolution.state !== "expired"
+      ? RETURNED_DISPATCH_CHIP_LABELS[pendingResolution.state] ?? null
+      : null;
+  const hasFooter = showActiveAgent || showHistoricalAgent || showPrTag || showDone || showQueuedAgent
+    || showAwaitingClaim || dispatchExpired || Boolean(returnedChip) || showArchived;
 
   return (
     <button
@@ -258,6 +290,13 @@ function BoardCardTile({
             </span>
           )}
 
+          {showAwaitingClaim && (
+            <span className="brd-card-chip" data-tone="queued" title="Waiting for a matching team member or agent instance to claim">
+              <Ic.Zap size={11} />
+              Awaiting claim
+            </span>
+          )}
+
           {dispatchExpired && (
             <span
               className="brd-card-chip brd-dispatch-expired-chip"
@@ -270,6 +309,18 @@ function BoardCardTile({
             >
               <Ic.Clock size={11} />
               Dispatch expired
+            </span>
+          )}
+
+          {returnedChip && pendingResolution && (
+            <span
+              className="brd-card-chip"
+              data-tone="warn"
+              data-dispatch-resolution={pendingResolution.state}
+              title={pendingResolution.reason ?? pendingResolution.nextStep}
+            >
+              <Ic.Triangle size={11} />
+              {returnedChip}
             </span>
           )}
 

@@ -172,7 +172,7 @@ describe("DispatchCardModal", () => {
     dispatchCardMutate.mockResolvedValueOnce({ executionRequestId: "22222222-2222-4222-8222-222222222222" });
 
     renderWithQuery(<DispatchCardModal card={makeCard()} onClose={onClose} />);
-    fireEvent.click(screen.getByRole("radio", { name: "Instance" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Agent instance" }));
 
     // Initial error renders inline notice + Retry button.
     expect(await screen.findByText("Instances temporarily unavailable")).toBeInTheDocument();
@@ -215,7 +215,7 @@ describe("DispatchCardModal", () => {
     renderWithQuery(<DispatchCardModal card={makeCard()} isRedispatch onClose={onClose} />);
     expect(screen.getByText("Re-dispatch #42")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Custom execution" }));
     fireEvent.change(screen.getByLabelText("Harness"), { target: { value: "claude-code" } });
     fireEvent.change(screen.getByLabelText("Model"), { target: { value: "claude-sonnet-4" } });
     fireEvent.click(screen.getByRole("button", { name: "Dispatch timeout" }));
@@ -250,7 +250,7 @@ describe("DispatchCardModal", () => {
 
     const onClose = vi.fn();
     renderWithQuery(<DispatchCardModal card={makeCard()} onClose={onClose} />);
-    fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Custom execution" }));
 
     // 1st attempt fails transiently -> generates UUID A.
     fireEvent.click(screen.getByRole("button", { name: "Dispatch" }));
@@ -296,7 +296,7 @@ describe("DispatchCardModal", () => {
   it("blocks invalid commit SHA client-side and respects IME/Escape layering", async () => {
     const onClose = vi.fn();
     renderWithQuery(<DispatchCardModal card={makeCard()} onClose={onClose} />);
-    fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Custom execution" }));
 
     fireEvent.change(screen.getByLabelText("Commit SHA"), { target: { value: "nothex!" } });
     fireEvent.click(screen.getByRole("button", { name: "Dispatch" }));
@@ -338,7 +338,7 @@ describe("DispatchCardModal", () => {
     dispatchCardMutate.mockImplementationOnce(() => new Promise((r) => { resolveSubmit = r; }));
 
     const { rerender } = renderWithQuery(<DispatchCardModal card={makeCard()} onClose={vi.fn()} />);
-    fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Custom execution" }));
 
     const btn = screen.getByRole("button", { name: "Dispatch" });
     fireEvent.click(btn);
@@ -455,7 +455,7 @@ describe("DispatchCardModal", () => {
       sharedQc,
     );
 
-    fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Custom execution" }));
     fireEvent.click(screen.getByRole("button", { name: "Dispatch" }));
 
     // While submitting, Cancel, Close (X), backdrop click, and Escape MUST all be blocked.
@@ -476,7 +476,7 @@ describe("DispatchCardModal", () => {
       <DispatchCardModal card={makeCard()} onClose={onClose} onDispatched={onDispatched} />,
       sharedQc,
     );
-    fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Custom execution" }));
     fireEvent.click(screen.getByRole("button", { name: "Dispatch" }));
 
     await waitFor(() => {
@@ -501,7 +501,7 @@ describe("DispatchCardModal", () => {
 
     // After a successful dispatch cleared the pending key, reopening generates a fresh UUID D.
     renderWithQuery(<DispatchCardModal card={makeCard()} onClose={vi.fn()} />, sharedQc);
-    fireEvent.click(screen.getByRole("radio", { name: "Builtin" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Custom execution" }));
     fireEvent.click(screen.getByRole("button", { name: "Dispatch" }));
     await waitFor(() => {
       expect(dispatchCardMutate).toHaveBeenNthCalledWith(
@@ -922,7 +922,7 @@ describe("CloseCardDispatchModal", () => {
     });
 
     renderWithQuery(<DispatchCardModal card={makeCard()} onClose={vi.fn()} />);
-    fireEvent.click(screen.getByRole("radio", { name: "Instance" }));
+    fireEvent.click(screen.getByRole("radio", { name: "Agent instance" }));
     await waitFor(() => expect(listInstancesMock).toHaveBeenCalledTimes(1));
     fireEvent.click(await screen.findByRole("button", { name: "Target agent instance" }));
     expect(await screen.findByRole("option", { name: /Frontend Specialist.*#frontend #review · 2 skills, 1 MCP · React and CSS reviewer/i })).toBeInTheDocument();

@@ -3,6 +3,7 @@ using CodeSpace.Core.DependencyInjection;
 using CodeSpace.Core.Middlewares.Transactional;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Core.Services.Agents.Dispatch;
 using CodeSpace.Messages.Authorization;
 using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Dtos.Boards;
@@ -815,7 +816,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
         foreach (var card in cards)
         {
             await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, "Board deleted", cancellationToken).ConfigureAwait(false);
-            CloseUnclaimedWp5DispatchIfAny(card, now, "BoardDeleted");
+            await CloseUnclaimedWp5DispatchIfAnyAsync(card, now, "BoardDeleted", returnToPending: false, cancellationToken).ConfigureAwait(false);
             card.ArchivedAt = now;
             card.LastModifiedDate = now;
             card.LastModifiedBy = actorUserId;
@@ -1435,7 +1436,13 @@ public sealed class BoardService : IBoardService, IScopedDependency
         var validatedTitle = input.Title != null ? ValidateTitle(input.Title) : null;
         ValidateDescription(input.DescriptionMd);
         var validatedLabelsJson = input.Labels != null ? BoardCardStateMachine.SerializeLabels(ValidateLabels(input.Labels)) : null;
+        if (input.PrUrl != null && input.ClearPrUrl)
+            throw BoardException.Invalid("prUrl and clearPrUrl cannot both be provided.");
+        if (input.RepositoryId.HasValue && input.ClearRepository)
+            throw BoardException.Invalid("repositoryId and clearRepository cannot both be provided.");
         var validatedPrUrl = input.PrUrl != null ? BoardInputRules.OptionalHttpUrl(input.PrUrl, "prUrl") : null;
+        var repositoryProvided = input.RepositoryId.HasValue || input.ClearRepository;
+        var prUrlProvided = input.PrUrl != null || input.ClearPrUrl;
 
         await using var tx = _db.Database.IsNpgsql()
             ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
@@ -1449,25 +1456,37 @@ public sealed class BoardService : IBoardService, IScopedDependency
         if (card.ArchivedAt.HasValue)
             throw BoardException.Conflict("Archived cards cannot be modified.");
 
-        await ValidateOptionalRefsAsync(teamId, input.RepositoryId, null, cancellationToken).ConfigureAwait(false);
+        // Editing is restricted to cards with no live work so an in-flight dispatch keeps a stable
+        // configuration snapshot (task_jsonb already records the dispatched repository/agent settings).
+        if (card.ActiveLeaseId.HasValue || card.CurrentAgentRunId.HasValue || card.CurrentExecutionRequestId.HasValue)
+            throw BoardException.Conflict("Cards with an active dispatch, run, or lease cannot be modified.");
+
+        await ValidateOptionalRefsAsync(teamId, input.ClearRepository ? null : input.RepositoryId, null, cancellationToken).ConfigureAwait(false);
+
+        var nextRepositoryId = input.ClearRepository ? null : input.RepositoryId;
+        var repositoryChanged = repositoryProvided && card.RepositoryId != nextRepositoryId;
+        var nextPrUrl = input.ClearPrUrl ? null : validatedPrUrl;
+        var prUrlChanged = prUrlProvided && !string.Equals(card.PrUrl, nextPrUrl, StringComparison.Ordinal);
 
         var changedFields = new List<string>();
-        if (validatedTitle != null) changedFields.Add("title");
-        if (input.DescriptionMd != null) changedFields.Add("description");
-        if (validatedLabelsJson != null) changedFields.Add("labels");
-        if (input.RepositoryId.HasValue) changedFields.Add("repository");
-        if (input.PrUrl != null) changedFields.Add("prUrl");
+        if (validatedTitle != null && !string.Equals(card.Title, validatedTitle, StringComparison.Ordinal)) changedFields.Add("title");
+        if (input.DescriptionMd != null && !string.Equals(card.DescriptionMd, input.DescriptionMd, StringComparison.Ordinal)) changedFields.Add("description");
+        if (validatedLabelsJson != null && !string.Equals(card.LabelsJson, validatedLabelsJson, StringComparison.Ordinal)) changedFields.Add("labels");
+        if (repositoryChanged) changedFields.Add("repository");
+        if (prUrlChanged) changedFields.Add("prUrl");
 
         if (changedFields.Count > 0)
         {
             var now = DateTimeOffset.UtcNow;
             var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
+            var previousRepositoryId = card.RepositoryId;
+            var previousPrUrl = card.PrUrl;
 
             if (validatedTitle != null) card.Title = validatedTitle;
             if (input.DescriptionMd != null) card.DescriptionMd = input.DescriptionMd;
             if (validatedLabelsJson != null) card.LabelsJson = validatedLabelsJson;
-            if (input.RepositoryId.HasValue) card.RepositoryId = input.RepositoryId;
-            if (input.PrUrl != null) card.PrUrl = validatedPrUrl;
+            if (repositoryChanged) card.RepositoryId = nextRepositoryId;
+            if (prUrlChanged) card.PrUrl = nextPrUrl;
 
             card.LastModifiedDate = now;
             if (actor.Type == BoardEventActorType.User && actor.Id.HasValue) card.LastModifiedBy = actor.Id.Value;
@@ -1481,7 +1500,14 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 ActorType = actor.Type,
                 ActorId = actor.Id,
                 ActorNameSnapshot = actorName,
-                PayloadJson = JsonSerializer.Serialize(new { fields = changedFields }, JsonOptions),
+                PayloadJson = JsonSerializer.Serialize(new
+                {
+                    fields = changedFields,
+                    previousRepositoryId,
+                    repositoryId = card.RepositoryId,
+                    previousPrUrl,
+                    prUrl = card.PrUrl,
+                }, JsonOptions),
                 CreatedDate = now,
             });
 
@@ -1695,8 +1721,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
             // Rule: if the card currently holds an Active lease, revoke it BEFORE applying the status change.
             leaseRevoked = await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? $"Status changed to {targetStatus}", cancellationToken).ConfigureAwait(false);
-            if (targetStatus != BoardCardStatus.PendingDispatch)
-                CloseUnclaimedWp5DispatchIfAny(card, now, "StatusChanged");
+            await CloseUnclaimedWp5DispatchIfAnyAsync(card, now, "StatusChanged", returnToPending: targetStatus == BoardCardStatus.PendingDispatch, cancellationToken).ConfigureAwait(false);
 
             card.Status = targetStatus;
             if (targetStatus == BoardCardStatus.Done && !card.CompletedAt.HasValue)
@@ -1799,6 +1824,251 @@ public sealed class BoardService : IBoardService, IScopedDependency
         };
     }
 
+    public async Task<ConfirmBoardCardReviewResult> ConfirmCardReviewAsync(Guid teamId, Guid cardId, long expectedAssignmentRevision, DateTimeOffset? expectedDeliveredAt, string? reason, BoardActor actor, CancellationToken cancellationToken)
+    {
+        var normalizedReason = BoardInputRules.OptionalText(reason, 2000, "reason");
+        BoardCardDto dto;
+        BoardCardStatus previous;
+        var alreadyCompleted = false;
+
+        await using (var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null)
+        {
+            if (_db.Database.IsNpgsql())
+                await LockCardForUpdateAsync(teamId, cardId, cancellationToken).ConfigureAwait(false);
+
+            var card = await LoadCardOnLiveBoardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false)
+                ?? throw BoardException.NotFound("Board card not found.");
+            if (card.ArchivedAt.HasValue)
+                throw BoardException.Conflict("Archived cards cannot be confirmed.");
+            if (card.ActiveLeaseId.HasValue || card.CurrentAgentRunId.HasValue || card.CurrentExecutionRequestId.HasValue)
+                throw BoardException.Conflict("Card still has an active lease, run, or dispatch and cannot be confirmed.");
+            ValidateReviewDeliveryVersion(card, expectedAssignmentRevision, expectedDeliveredAt);
+
+            previous = card.Status;
+            if (card.Status == BoardCardStatus.Done)
+            {
+                alreadyCompleted = true;
+                dto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+                if (tx != null) await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                if (card.Status != BoardCardStatus.PendingReview)
+                    throw BoardException.Conflict("Only deliveries awaiting review can be confirmed.");
+
+                var now = DateTimeOffset.UtcNow;
+                var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
+
+                card.Status = BoardCardStatus.Done;
+                card.CompletedAt ??= now;
+                card.LastModifiedDate = now;
+                if (actor.Type == BoardEventActorType.User && actor.Id.HasValue) card.LastModifiedBy = actor.Id.Value;
+
+                _db.BoardCardEvent.Add(new BoardCardEvent
+                {
+                    Id = Guid.NewGuid(),
+                    TeamId = teamId,
+                    CardId = card.Id,
+                    EventType = "Completed",
+                    ActorType = actor.Type,
+                    ActorId = actor.Id,
+                    ActorNameSnapshot = actorName,
+                    BodyMd = normalizedReason,
+                    PayloadJson = JsonSerializer.Serialize(new
+                    {
+                        from = previous.ToString(),
+                        to = BoardCardStatus.Done.ToString(),
+                        assignmentRevision = card.AssignmentRevision,
+                        deliveredAt = card.DeliveredAt,
+                        deliverySummary = card.DeliverySummary,
+                        prUrl = card.PrUrl,
+                        reason = normalizedReason,
+                    }, JsonOptions),
+                    CreatedDate = now,
+                });
+
+                await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+                dto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+                if (tx != null) await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        // Only a fresh transition wakes waiting workflows; idempotent repeats and rolled-back attempts
+        // never push a second notification.
+        if (!alreadyCompleted)
+            await _postCommit.RunAfterCommitAsync(ct => _waitNotifier.NotifyCardChangedAsync(dto, ct), cancellationToken).ConfigureAwait(false);
+
+        return new ConfirmBoardCardReviewResult
+        {
+            Card = dto,
+            PreviousStatus = previous,
+            AlreadyCompleted = alreadyCompleted,
+        };
+    }
+
+    public async Task<ReturnBoardCardReviewResult> ReturnCardReviewAsync(Guid teamId, Guid cardId, long expectedAssignmentRevision, DateTimeOffset? expectedDeliveredAt, string reason, BoardActor actor, CancellationToken cancellationToken)
+    {
+        var normalizedReason = BoardInputRules.OptionalText(reason, 2000, "reason");
+        if (normalizedReason == null)
+            throw BoardException.Invalid("A return reason is required.");
+
+        BoardCardDto dto;
+        BoardCardStatus previous;
+        var alreadyReturned = false;
+
+        await using (var tx = _db.Database.IsNpgsql()
+            ? await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false)
+            : null)
+        {
+            if (_db.Database.IsNpgsql())
+                await LockCardForUpdateAsync(teamId, cardId, cancellationToken).ConfigureAwait(false);
+
+            var card = await LoadCardOnLiveBoardAsync(teamId, cardId, cancellationToken).ConfigureAwait(false)
+                ?? throw BoardException.NotFound("Board card not found.");
+            if (card.ArchivedAt.HasValue)
+                throw BoardException.Conflict("Archived cards cannot be returned.");
+            if (card.ActiveLeaseId.HasValue || card.CurrentAgentRunId.HasValue || card.CurrentExecutionRequestId.HasValue)
+                throw BoardException.Conflict("Card still has an active lease, run, or dispatch and cannot be returned.");
+            if (card.AssignmentRevision != expectedAssignmentRevision)
+                throw BoardException.Conflict("Card delivery is stale; refresh and review the current delivery.");
+
+            previous = card.Status;
+            if (card.Status == BoardCardStatus.PendingDispatch)
+            {
+                var latestReturn = await _db.BoardCardEvent.AsNoTracking()
+                    .Where(e => e.TeamId == teamId && e.CardId == cardId && e.EventType == "ReviewReturned")
+                    .OrderByDescending(e => e.Sequence).ThenByDescending(e => e.CreatedDate)
+                    .FirstOrDefaultAsync(cancellationToken).ConfigureAwait(false);
+                if (latestReturn != null
+                    && IsMatchingReturnEvent(latestReturn.PayloadJson, card.AssignmentRevision, expectedDeliveredAt))
+                {
+                    alreadyReturned = true;
+                    dto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+                    if (tx != null) await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    throw BoardException.Conflict("Only deliveries awaiting review can be returned.");
+                }
+            }
+            else
+            {
+                if (card.Status != BoardCardStatus.PendingReview)
+                    throw BoardException.Conflict("Only deliveries awaiting review can be returned.");
+                // Mirror ConfirmCardReviewAsync: a caller without a delivery timestamp must not bypass the
+                // check for a card that has one (legacy/manual deliveries keep AssignmentRevision at 0).
+                if (card.DeliveredAt.HasValue != expectedDeliveredAt.HasValue
+                    || (card.DeliveredAt.HasValue && !SameDeliveryInstant(card.DeliveredAt.Value, expectedDeliveredAt!.Value)))
+                    throw BoardException.Conflict("Card delivery is stale; refresh and review the current delivery.");
+
+                var now = DateTimeOffset.UtcNow;
+                var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
+                var previousDeliveredAt = card.DeliveredAt;
+                var previousDeliverySummary = card.DeliverySummary;
+                var previousPrUrl = card.PrUrl;
+
+                card.Status = BoardCardStatus.PendingDispatch;
+                card.DeliveredAt = null;
+                card.DeliverySummary = null;
+                card.PrUrl = null;
+                // The delivery closed its WP5 dispatch with 'Delivered'; returning it re-opens the card for
+                // another revision, so the closed reason must say WHY the card sits in PendingDispatch —
+                // board lists have no timeline and read this column to show "returned for re-dispatch".
+                card.DispatchClosedAt = now;
+                card.DispatchClosedReason = "ReviewReturned";
+                card.LastModifiedDate = now;
+                if (actor.Type == BoardEventActorType.User && actor.Id.HasValue) card.LastModifiedBy = actor.Id.Value;
+
+                _db.BoardCardEvent.Add(new BoardCardEvent
+                {
+                    Id = Guid.NewGuid(),
+                    TeamId = teamId,
+                    CardId = card.Id,
+                    EventType = "ReviewReturned",
+                    ActorType = actor.Type,
+                    ActorId = actor.Id,
+                    ActorNameSnapshot = actorName,
+                    BodyMd = normalizedReason,
+                    PayloadJson = JsonSerializer.Serialize(new
+                    {
+                        from = previous.ToString(),
+                        to = BoardCardStatus.PendingDispatch.ToString(),
+                        reason = normalizedReason,
+                        assignmentRevision = card.AssignmentRevision,
+                        deliveredAt = previousDeliveredAt,
+                        deliverySummary = previousDeliverySummary,
+                        prUrl = previousPrUrl,
+                    }, JsonOptions),
+                    CreatedDate = now,
+                });
+
+                await _db.SaveBoardChangesAsync(cancellationToken).ConfigureAwait(false);
+                dto = (await HydrateCardsAsync(teamId, [card], cancellationToken).ConfigureAwait(false))[0];
+                if (tx != null) await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return new ReturnBoardCardReviewResult
+        {
+            Card = dto,
+            PreviousStatus = previous,
+            AlreadyReturned = alreadyReturned,
+        };
+    }
+
+    private static void ValidateReviewDeliveryVersion(BoardCard card, long expectedAssignmentRevision, DateTimeOffset? expectedDeliveredAt)
+    {
+        if (card.AssignmentRevision != expectedAssignmentRevision)
+            throw BoardException.Conflict("Card delivery is stale; refresh and review the current delivery.");
+        // A caller that omits the delivery timestamp must not silently skip the check for a card that
+        // HAS one: stale dialogs could otherwise confirm a newer delivery whenever the revision did
+        // not move (legacy/manual deliveries keep AssignmentRevision at 0). Both sides must agree.
+        if (card.DeliveredAt.HasValue != expectedDeliveredAt.HasValue
+            || (card.DeliveredAt.HasValue && !SameDeliveryInstant(card.DeliveredAt.Value, expectedDeliveredAt!.Value)))
+            throw BoardException.Conflict("Card delivery is stale; refresh and review the current delivery.");
+    }
+
+    private static bool IsMatchingReturnEvent(string? payloadJson, long assignmentRevision, DateTimeOffset? expectedDeliveredAt)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson)) return false;
+        try
+        {
+            using var doc = JsonDocument.Parse(payloadJson);
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
+            if (!doc.RootElement.TryGetProperty("assignmentRevision", out var revisionProp)) return false;
+            long revision;
+            if (revisionProp.ValueKind == JsonValueKind.Number && revisionProp.TryGetInt64(out var numeric))
+                revision = numeric;
+            else if (revisionProp.ValueKind == JsonValueKind.String && long.TryParse(revisionProp.GetString(), out var parsed))
+                revision = parsed;
+            else
+                return false;
+            if (revision != assignmentRevision) return false;
+
+            var hasPayloadDeliveredAt = doc.RootElement.TryGetProperty("deliveredAt", out var deliveredProp)
+                && deliveredProp.ValueKind == JsonValueKind.String
+                && DateTimeOffset.TryParse(deliveredProp.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out _);
+            if (!expectedDeliveredAt.HasValue)
+            {
+                // No timestamp was supplied, so only a return event that also recorded none can match;
+                // otherwise a retry without a timestamp would claim an unrelated delivery's return.
+                return !hasPayloadDeliveredAt;
+            }
+            if (!hasPayloadDeliveredAt) return false;
+            DateTimeOffset.TryParse(deliveredProp.GetString(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind, out var deliveredAt);
+            return SameDeliveryInstant(deliveredAt, expectedDeliveredAt.Value);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static bool SameDeliveryInstant(DateTimeOffset left, DateTimeOffset right) =>
+        Math.Abs((left.ToUniversalTime() - right.ToUniversalTime()).Ticks) < TimeSpan.TicksPerMillisecond;
+
     public async Task<BoardCardDto> ArchiveCardAsync(Guid teamId, Guid cardId, string? reason, BoardActor actor, CancellationToken cancellationToken)
     {
         BoardCardDto dto;
@@ -1819,11 +2089,14 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 return existingDto;
             }
 
+            if (card.CurrentAgentRunId.HasValue)
+                throw BoardException.Conflict("Card has an active agent run; cancel the run and wait for settlement before archiving.");
+
             var now = DateTimeOffset.UtcNow;
             var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
 
             await RevokeActiveLeaseIfAnyAsync(card, now, actor, actorName, reason ?? "Card archived", cancellationToken).ConfigureAwait(false);
-            CloseUnclaimedWp5DispatchIfAny(card, now, "Archived");
+            await CloseUnclaimedWp5DispatchIfAnyAsync(card, now, "Archived", returnToPending: false, cancellationToken).ConfigureAwait(false);
 
             card.ArchivedAt = now;
             card.LastModifiedDate = now;
@@ -1944,12 +2217,20 @@ public sealed class BoardService : IBoardService, IScopedDependency
              .Replace("%", "\\%", StringComparison.Ordinal)
              .Replace("_", "\\_", StringComparison.Ordinal);
 
-    private static void CloseUnclaimedWp5DispatchIfAny(BoardCard card, DateTimeOffset now, string reason)
+    private async Task CloseUnclaimedWp5DispatchIfAnyAsync(
+        BoardCard card,
+        DateTimeOffset now,
+        string reason,
+        bool returnToPending,
+        CancellationToken cancellationToken)
     {
         if (!card.CurrentExecutionRequestId.HasValue || card.CurrentAgentRunId.HasValue) return;
+        var unclaimedRequestId = card.CurrentExecutionRequestId.Value;
         card.CurrentExecutionRequestId = null;
         card.DispatchClosedAt = now;
         card.DispatchClosedReason = reason;
+        await BoardDispatchLifecycleService.CloseUnclaimedAssignmentAsync(
+            _db, card.TeamId, card.Id, unclaimedRequestId, reason, returnToPending, now, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<bool> RevokeActiveLeaseIfAnyAsync(BoardCard card, DateTimeOffset now, BoardActor actor, string? actorName, string reason, CancellationToken cancellationToken)

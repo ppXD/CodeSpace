@@ -136,9 +136,59 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         CreateAndDispatchBoardCardsResult result;
 
         var hasExplicitRequestId = dispatchInput.ExecutionRequestId is { } explicitRequestId && explicitRequestId != Guid.Empty;
+        if (hasExplicitRequestId)
+        {
+            var rawSplitMode = string.IsNullOrWhiteSpace(createInput.SplitMode) ? "by_label" : createInput.SplitMode.Trim();
+            if (string.Equals(rawSplitMode, "by_label", StringComparison.OrdinalIgnoreCase)
+                && BoardCardStateMachine.NormalizeLabels(createInput.Labels).Count > 1)
+            {
+                throw BoardException.Invalid(
+                    "executionRequestId cannot be reused across multiple split cards; set splitMode='single' or omit executionRequestId.");
+            }
+        }
         try
         {
             await using var tx = await ScopedTransaction.OwnOrJoinAsync(_db.Database, cancellationToken).ConfigureAwait(false);
+
+            if (hasExplicitRequestId)
+            {
+                var existingView = await _lifecycle.GetAsync(teamId, dispatchInput.ExecutionRequestId!.Value, cancellationToken).ConfigureAwait(false);
+                if (existingView != null)
+                {
+                    if (existingView.TeamId != teamId || existingView.BoardId != createInput.BoardId)
+                        throw BoardException.Conflict("executionRequestId is already bound to another board or card.");
+
+                    var existingCard = await _boardService.GetCardAsync(teamId, existingView.CardId, cancellationToken).ConfigureAwait(false)
+                        ?? throw BoardException.Conflict("The card created for this executionRequestId is no longer available.");
+                    if (existingCard.ArchivedAt.HasValue)
+                        throw BoardException.Conflict("The card created for this executionRequestId is archived and cannot be dispatched.");
+                    if (!MatchesExistingCreateRequest(existingCard, createInput))
+                        throw BoardException.Conflict("executionRequestId was already used with different card parameters.");
+
+                    // Replay through the normal dispatch path: target mode, deadline, commit/acceptance,
+                    // workflow authority and the immutable BuiltIn dispatch fingerprint are all checked
+                    // there, and a still-Queued Builtin run is re-enqueued safely instead of being skipped.
+                    // Runtime-resolved values written back to agent_run (harness, task model) never take
+                    // part in this comparison because they are not parameters of the original request.
+                    var replayed = await DispatchWithinTransactionAsync(
+                        teamId, existingView.CardId, normalizedMode, dispatchInput, actor, cancellationToken).ConfigureAwait(false);
+                    result = new CreateAndDispatchBoardCardsResult
+                    {
+                        Created = new CreateBoardCardResult
+                        {
+                            Card = replayed.Card,
+                            Cards = [replayed.Card],
+                            SplitBatchId = replayed.Card.SplitBatchId,
+                            Deduplicated = true,
+                        },
+                        Dispatches = [replayed],
+                    };
+                    await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+                    if (ownsTx)
+                        await _postCommit.RunAllAsync(cancellationToken).ConfigureAwait(false);
+                    return result;
+                }
+            }
 
             var created = await _boardService.CreateCardAsync(teamId, createInput, actor, cancellationToken).ConfigureAwait(false);
             if (hasExplicitRequestId && created.Cards.Count > 1)
@@ -433,6 +483,27 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         }
 
         return DateTimeOffset.UtcNow.AddSeconds(input.DispatchTimeoutSeconds.Value);
+    }
+
+    private static bool MatchesExistingCreateRequest(
+        BoardCardDto existingCard,
+        CreateBoardCardInput createInput)
+    {
+        var expectedTitle = (createInput.Title ?? string.Empty).Trim();
+        var expectedDescription = createInput.DescriptionMd ?? string.Empty;
+        if (!string.Equals(existingCard.Title, expectedTitle, StringComparison.Ordinal)
+            || !string.Equals(existingCard.DescriptionMd, expectedDescription, StringComparison.Ordinal)
+            || existingCard.RepositoryId != createInput.RepositoryId
+            || existingCard.AssigneeUserId != createInput.AssigneeUserId)
+            return false;
+
+        var expectedLabels = BoardCardStateMachine.NormalizeLabels(createInput.Labels);
+        var existingLabels = existingCard.Labels ?? [];
+        if (!expectedLabels.SequenceEqual(existingLabels, StringComparer.Ordinal))
+            return false;
+
+        return !createInput.CompletionPolicyOverride.HasValue
+            || existingCard.CompletionPolicy == createInput.CompletionPolicyOverride.Value;
     }
 
     private static string NormalizeTargetMode(string? raw)

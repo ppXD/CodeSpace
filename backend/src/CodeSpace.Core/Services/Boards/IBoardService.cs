@@ -130,6 +130,8 @@ public sealed record UpdateBoardCardInput
     public IReadOnlyList<string>? Labels { get; init; }
     public Guid? RepositoryId { get; init; }
     public string? PrUrl { get; init; }
+    public bool ClearRepository { get; init; }
+    public bool ClearPrUrl { get; init; }
 }
 
 public sealed record ListBoardCardsFilter
@@ -195,5 +197,7 @@ public interface IBoardService
     Task<BoardCardEventDto> CommentCardAsync(Guid teamId, Guid cardId, string bodyMd, BoardActor actor, CancellationToken cancellationToken);
     Task<SetBoardCardStatusResult> SetCardStatusAsync(Guid teamId, Guid cardId, BoardCardStatus targetStatus, string? reason, BoardActor actor, CancellationToken cancellationToken);
     Task<SetBoardCardStatusResult> SetCardStatusAsync(Guid teamId, Guid cardId, BoardCardStatus targetStatus, string? reason, BoardActor actor, string? expectedPrUrl, CancellationToken cancellationToken);
+    Task<ConfirmBoardCardReviewResult> ConfirmCardReviewAsync(Guid teamId, Guid cardId, long expectedAssignmentRevision, DateTimeOffset? expectedDeliveredAt, string? reason, BoardActor actor, CancellationToken cancellationToken);
+    Task<ReturnBoardCardReviewResult> ReturnCardReviewAsync(Guid teamId, Guid cardId, long expectedAssignmentRevision, DateTimeOffset? expectedDeliveredAt, string reason, BoardActor actor, CancellationToken cancellationToken);
     Task<BoardCardDto> ArchiveCardAsync(Guid teamId, Guid cardId, string? reason, BoardActor actor, CancellationToken cancellationToken);
 }

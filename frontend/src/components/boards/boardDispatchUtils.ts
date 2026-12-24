@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
-import type { BoardCardDto, DispatchBoardCardResult } from "@/api/boards";
+import type { BoardCardDto, BoardCardEventDto, DispatchBoardCardResult } from "@/api/boards";
 import type { TeamMemberSummary } from "@/api/teams";
 import { TeamPermissions } from "@/hooks/use-team-management";
 
@@ -120,14 +120,15 @@ export function resolveActiveAgentName(card: BoardCardDto): string | null {
     return nonEmpty(card.activeLease.agentName) ?? nonEmpty(card.activeLease.clientInstanceId);
   }
   if (card.status === "InProgress" && card.dispatchManaged === true) {
+    const member = nonEmpty(card.targetAssigneeUserName) ?? nonEmpty(card.assigneeUserName);
     return (
       builtinAgentName(card)
       ?? nonEmpty(card.lastAgentName)
       ?? nonEmpty(card.targetAgentInstanceName)
       ?? (card.dispatchMode === "Builtin"
         ? "Builtin agent"
-        : nonEmpty(card.assigneeUserName)
-          ? `${card.assigneeUserName!.trim()}'s agent`
+        : member
+          ? `${member.trim()}'s agent`
           : "Dispatched agent")
     );
   }
@@ -144,13 +145,49 @@ export function resolveQueuedTargetLabel(card: BoardCardDto): string | null {
     if (card.dispatchMode === "Builtin") return builtinAgentName(card) ?? "Builtin agent";
     const instanceName = nonEmpty(card.targetAgentInstanceName);
     if (instanceName) return instanceName;
-    const assignee = nonEmpty(card.assigneeUserName);
-    if (assignee) return `${assignee}'s agent`;
+    const member = nonEmpty(card.targetAssigneeUserName) ?? nonEmpty(card.assigneeUserName);
+    if (member) return `${member}'s agent`;
     if (card.dispatchMode === "Instance") return "Target instance";
+    if (card.dispatchMode === "Member") return "Team member";
     return null;
   }
   const assignee = nonEmpty(card.assigneeUserName);
   return assignee ? `${assignee}'s agent` : null;
+}
+
+/**
+ * Human-readable executor target for a WP5-managed card, independent of whether it is still pending,
+ * running, or already delivered (used by the create-and-dispatch confirmation screen and detail banner).
+ */
+export function resolveDispatchTargetLabel(card: BoardCardDto): string | null {
+  if (card.dispatchMode === "Builtin") {
+    return builtinAgentName(card) ?? "Builtin agent";
+  }
+  if (card.dispatchMode === "Instance") {
+    return nonEmpty(card.targetAgentInstanceName) ?? nonEmpty(card.targetAgentInstanceId) ?? "Agent instance";
+  }
+  if (card.dispatchMode === "Member") {
+    return nonEmpty(card.targetAssigneeUserName) ?? nonEmpty(card.assigneeUserName) ?? "Team member";
+  }
+  return null;
+}
+
+/**
+ * Status wording for dispatch results: a dispatched Member/Instance card explicitly waits for a claimant
+ * until run status arrives, while an InProgress card is executing.
+ */
+export function resolveDispatchResultStatusLabel(
+  card: Pick<BoardCardDto, "status" | "dispatchManaged" | "dispatchMode">,
+): string {
+  if (card.status === "PendingDispatch") {
+    if (card.dispatchManaged) {
+      return card.dispatchMode === "Builtin" ? "Queued" : "Awaiting claim";
+    }
+    return "Pending dispatch";
+  }
+  if (card.status === "InProgress") return "In progress";
+  if (card.status === "PendingReview") return "Pending review";
+  return "Done";
 }
 
 /**
@@ -162,6 +199,208 @@ export function resolveHistoricalAgentName(card: BoardCardDto): string | null {
 
 function builtinAgentName(card: BoardCardDto): string | null {
   return card.dispatchMode === "Builtin" ? nonEmpty(card.agentDefinitionName) : null;
+}
+
+type DispatchOutcomeTimelineEvent = Pick<
+  BoardCardEventDto,
+  "eventType" | "payloadJson" | "bodyMd" | "sequence" | "createdDate"
+>;
+
+export type PendingDispatchState =
+  | "pending"
+  | "expired"
+  | "closed"
+  | "returned_review"
+  | "returned_blocked"
+  | "returned_needs_input"
+  | "returned_failed";
+
+export interface PendingDispatchResolution {
+  state: PendingDispatchState;
+  label: string;
+  reason: string | null;
+  nextStep: string;
+}
+
+const FAILED_DISPATCH_CLOSE_REASONS = new Set([
+  "failed",
+  "cancelled",
+  "forcereleased",
+  "releasedbeforestart",
+]);
+
+function parsePayloadObject(payloadJson: string | null | undefined): Record<string, unknown> {
+  if (!payloadJson) return {};
+  try {
+    const parsed: unknown = JSON.parse(payloadJson);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function payloadText(payload: Record<string, unknown>, key: string): string | null {
+  const value = payload[key];
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function parseCardEventPayload(payloadJson: string | null | undefined): Record<string, unknown> {
+  return parsePayloadObject(payloadJson);
+}
+
+/**
+ * Describes the current PendingDispatch state for a WP5-managed card: awaiting claim, expired,
+ * explicitly closed, returned after review, or returned by an agent outcome (blocked / needs_input / failure).
+ * Returns null for cards that are not WP5-managed pending dispatches.
+ */
+export function resolvePendingDispatchResolution(
+  card: Pick<BoardCardDto, "status" | "dispatchManaged" | "dispatchDeadlineAt" | "currentExecutionRequestId" | "dispatchClosedReason">,
+  timeline: ReadonlyArray<DispatchOutcomeTimelineEvent>,
+  nowMs: number = Date.now(),
+): PendingDispatchResolution | null {
+  if (card.status !== "PendingDispatch" || card.dispatchManaged !== true) return null;
+
+  if (isCardDispatchExpired(card, nowMs)) {
+    return {
+      state: "expired",
+      label: "Dispatch expired — re-dispatch required",
+      reason: "Dispatch deadline expired without a claim.",
+      nextStep: "Re-dispatch with a new window, or close this dispatch.",
+    };
+  }
+
+  if (hasOpenWp5Dispatch({ dispatchManaged: card.dispatchManaged, currentExecutionRequestId: card.currentExecutionRequestId })) {
+    return {
+      state: "pending",
+      label: "WP5 dispatch · Awaiting claim",
+      reason: null,
+      nextStep: "Waiting for a matching agent instance or team member to claim this dispatch.",
+    };
+  }
+
+  const ordered = [...timeline].sort((a, b) => {
+    if (a.sequence !== b.sequence) return a.sequence - b.sequence;
+    return a.createdDate.localeCompare(b.createdDate);
+  });
+  const latest = [...ordered].reverse().find((ev) => {
+    const isClosingEvent = ev.eventType === "ReviewReturned"
+      || ev.eventType === "DispatchClosed"
+      || ev.eventType === "DispatchExpired"
+      || ev.eventType === "Failed"
+      || ev.eventType === "Cancelled"
+      || ev.eventType === "ForceReleased"
+      || ev.eventType === "ReleasedBeforeStart";
+    if (!isClosingEvent) return false;
+    const payload = parsePayloadObject(ev.payloadJson);
+    return payload.historyOnly !== true;
+  });
+
+  if (latest) {
+    const payload = parsePayloadObject(latest.payloadJson);
+    const reason = payloadText(payload, "reason")
+      ?? (latest.bodyMd?.trim() ? latest.bodyMd.trim() : null);
+    const outcome = payloadText(payload, "outcome")?.toLowerCase() ?? null;
+
+    if (latest.eventType === "ReviewReturned") {
+      return {
+        state: "returned_review",
+        label: "WP5 dispatch · Returned for re-dispatch",
+        reason: reason ?? "The delivery was returned to Pending dispatch.",
+        nextStep: "Update the card if needed, then dispatch explicitly to start a new revision.",
+      };
+    }
+    if (latest.eventType === "DispatchExpired" || payloadText(payload, "reason")?.toLowerCase() === "expired") {
+      return {
+        state: "expired",
+        label: "Dispatch expired — re-dispatch required",
+        reason: reason ?? "Dispatch deadline expired without a claim.",
+        nextStep: "Re-dispatch with a new window, or close this dispatch.",
+      };
+    }
+    if (outcome === "blocked") {
+      return {
+        state: "returned_blocked",
+        label: "WP5 dispatch · Returned (blocked)",
+        reason: reason ?? "The agent reported a blocker.",
+        nextStep: "Review the blocker, update the card, and dispatch again.",
+      };
+    }
+    if (outcome === "needs_input") {
+      return {
+        state: "returned_needs_input",
+        label: "WP5 dispatch · Returned (needs input)",
+        reason: reason ?? "The agent requested more input.",
+        nextStep: "Provide the missing input, then dispatch again.",
+      };
+    }
+    if (latest.eventType === "DispatchClosed") {
+      return {
+        state: "closed",
+        label: "WP5 dispatch · Closed",
+        reason: reason ?? "Dispatch was closed.",
+        nextStep: "Dispatch explicitly to start a new attempt.",
+      };
+    }
+    return {
+      state: "returned_failed",
+      label: "WP5 dispatch · Returned after failure",
+      reason: reason ?? "The execution ended without delivery.",
+      nextStep: "Review the failure, update the card, and dispatch again.",
+    };
+  }
+
+  const closedReason = nonEmpty(card.dispatchClosedReason);
+  if (closedReason?.toLowerCase() === "expired") {
+    return {
+      state: "expired",
+      label: "Dispatch expired — re-dispatch required",
+      reason: "Dispatch deadline expired without a claim.",
+      nextStep: "Re-dispatch with a new window, or close this dispatch.",
+    };
+  }
+  if (closedReason?.toLowerCase() === "blocked") {
+    return {
+      state: "returned_blocked",
+      label: "WP5 dispatch · Returned (blocked)",
+      reason: "The agent reported a blocker.",
+      nextStep: "Review the blocker, update the card, and dispatch again.",
+    };
+  }
+  if (closedReason?.toLowerCase() === "needs_input") {
+    return {
+      state: "returned_needs_input",
+      label: "WP5 dispatch · Returned (needs input)",
+      reason: "The agent requested more input.",
+      nextStep: "Provide the missing input, then dispatch again.",
+    };
+  }
+  // Board lists load no timeline, so a review return must be recognizable from the card row alone.
+  if (closedReason?.toLowerCase() === "reviewreturned") {
+    return {
+      state: "returned_review",
+      label: "WP5 dispatch · Returned for re-dispatch",
+      reason: "The delivery was returned to Pending dispatch.",
+      nextStep: "Update the card if needed, then dispatch explicitly to start a new revision.",
+    };
+  }
+  // The execution-event sink records the closing event kind verbatim, so a released run leaves
+  // one of these reasons on the card row even though the timeline is not loaded by board lists.
+  if (FAILED_DISPATCH_CLOSE_REASONS.has(closedReason?.toLowerCase() ?? "")) {
+    return {
+      state: "returned_failed",
+      label: "WP5 dispatch · Returned after failure",
+      reason: closedReason ?? "The execution ended without delivery.",
+      nextStep: "Review the failure, update the card, and dispatch again.",
+    };
+  }
+  return {
+    state: "closed",
+    label: "WP5 dispatch · Closed",
+    reason: closedReason ?? "Dispatch was closed.",
+    nextStep: "Dispatch explicitly to start a new attempt.",
+  };
 }
 
 export function formatDispatchMode(mode: string | null | undefined): string {

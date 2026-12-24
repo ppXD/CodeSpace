@@ -87,8 +87,15 @@ export interface BoardCardDto {
   agentDefinitionName?: string | null;
   targetAgentInstanceId?: string | null;
   targetAgentInstanceName?: string | null;
+  targetAssigneeUserId?: string | null;
+  targetAssigneeUserName?: string | null;
   dispatchDeadlineAt?: string | null;
+  dispatchClosedAt?: string | null;
+  dispatchClosedReason?: string | null;
+  dispatchHarness?: string | null;
+  dispatchModel?: string | null;
   currentAgentRunId?: string | null;
+  lastAgentRunId?: string | null;
   lastAgentName?: string | null;
   latestEventSequence?: number;
   deliveredAt: string | null;
@@ -171,6 +178,42 @@ export interface CreateBoardCardInput {
   assigneeUserId?: string | null;
 }
 
+export interface UpdateBoardCardInput {
+  title?: string;
+  descriptionMd?: string | null;
+  labels?: string[];
+  repositoryId?: string | null;
+  prUrl?: string | null;
+}
+
+export interface ArchiveBoardCardInput {
+  reason?: string | null;
+}
+
+export interface ConfirmBoardCardReviewInput {
+  expectedAssignmentRevision: number;
+  expectedDeliveredAt?: string | null;
+  reason?: string | null;
+}
+
+export interface ConfirmBoardCardReviewResult {
+  card: BoardCardDto;
+  previousStatus: BoardCardStatus;
+  alreadyCompleted: boolean;
+}
+
+export interface ReturnBoardCardReviewInput {
+  expectedAssignmentRevision: number;
+  expectedDeliveredAt?: string | null;
+  reason: string;
+}
+
+export interface ReturnBoardCardReviewResult {
+  card: BoardCardDto;
+  previousStatus: BoardCardStatus;
+  alreadyReturned: boolean;
+}
+
 export interface DispatchBoardCardInput {
   targetMode: BoardDispatchTargetMode;
   agentDefinitionId?: string | null;
@@ -196,6 +239,14 @@ export interface DispatchBoardCardResult {
   commitSha: string | null;
   acceptanceCriteria: string | null;
   agentRunId: string | null;
+}
+
+export interface CreateAndDispatchBoardCardInput extends CreateBoardCardInput {
+  dispatch: DispatchBoardCardInput;
+}
+
+export interface CreateAndDispatchBoardCardResult extends DispatchBoardCardResult {
+  deduplicated?: boolean;
 }
 
 export interface CloseBoardCardDispatchInput {
@@ -275,8 +326,38 @@ export const boardsApi = {
       body: JSON.stringify(input),
     }),
 
+  createAndDispatchCard: (boardId: string, input: CreateAndDispatchBoardCardInput) =>
+    fetchJson<CreateAndDispatchBoardCardResult>(`/api/boards/${boardId}/cards/create-and-dispatch`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
   getCardDetail: (cardId: string) =>
     fetchJson<BoardCardDetailDto>(`/api/board-cards/${encodeURIComponent(cardId)}`),
+
+  updateCard: (cardId: string, input: UpdateBoardCardInput) =>
+    fetchJson<BoardCardDto>(`/api/board-cards/${encodeURIComponent(cardId)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+
+  archiveCard: (cardId: string, input?: ArchiveBoardCardInput) =>
+    fetchJson<BoardCardDto>(`/api/board-cards/${encodeURIComponent(cardId)}/archive`, {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
+    }),
+
+  confirmCardReview: (cardId: string, input: ConfirmBoardCardReviewInput) =>
+    fetchJson<ConfirmBoardCardReviewResult>(`/api/board-cards/${encodeURIComponent(cardId)}/review/confirm`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+
+  returnCardReview: (cardId: string, input: ReturnBoardCardReviewInput) =>
+    fetchJson<ReturnBoardCardReviewResult>(`/api/board-cards/${encodeURIComponent(cardId)}/review/return`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
 
   dispatchCard: (cardId: string, input: DispatchBoardCardInput) =>
     fetchJson<DispatchBoardCardResult>(`/api/board-cards/${encodeURIComponent(cardId)}/dispatch`, {

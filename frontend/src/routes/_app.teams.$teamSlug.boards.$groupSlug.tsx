@@ -670,6 +670,12 @@ export function BoardGroupPage() {
               params: { teamSlug },
             })
           }
+          onNavigateToAgentRun={(runId) =>
+            navigate({
+              to: "/teams/$teamSlug/agents/runs/$runId",
+              params: { teamSlug, runId },
+            })
+          }
           onClose={() => setSearch({ card: undefined })}
         />
       )}
@@ -751,6 +757,7 @@ export function BoardGroupPage() {
           <CreateBoardCardModal
             key={session}
             board={boards.find((b) => b.id === targetBoard.id) ?? targetBoard}
+            teamSlug={teamSlug}
             suggestedLabels={seenLabels}
             targetDeleted={createCardBoardDeleted}
             onClose={() => setCreateCardBoardTarget((cur) => (cur?.session === session ? null : cur))}
@@ -758,6 +765,12 @@ export function BoardGroupPage() {
               if ((created.latestEventSequence ?? 0) > 0) {
                 markCardSeen(created.id, created.latestEventSequence!);
               }
+            }}
+            onViewCard={(created) => {
+              if ((created.latestEventSequence ?? 0) > 0) {
+                markCardSeen(created.id, created.latestEventSequence!);
+              }
+              setSearch({ card: created.id });
             }}
           />
         );

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -10,6 +10,10 @@ import { ApiError } from "@/api/request";
 const detailRefetch = vi.fn();
 const dispatchCardMutate = vi.fn();
 const closeCardDispatchMutate = vi.fn();
+const confirmCardReviewMutate = vi.fn();
+const returnCardReviewMutate = vi.fn();
+const updateCardMutate = vi.fn();
+const archiveCardMutate = vi.fn();
 const permissionsState = { canWrite: true };
 const detailState: {
   data?: { card: BoardCardDto; timeline: BoardCardEventDto[] };
@@ -31,6 +35,11 @@ vi.mock("@/hooks/use-boards", () => ({
   useBoardMutations: () => ({
     dispatchCard: { mutateAsync: dispatchCardMutate, isPending: false },
     closeCardDispatch: { mutateAsync: closeCardDispatchMutate, isPending: false },
+    confirmCardReview: { mutateAsync: confirmCardReviewMutate, isPending: false },
+    returnCardReview: { mutateAsync: returnCardReviewMutate, isPending: false },
+    updateCard: { mutateAsync: updateCardMutate, isPending: false },
+    archiveCard: { mutateAsync: archiveCardMutate, isPending: false },
+    createAndDispatchCard: { mutateAsync: vi.fn(), isPending: false },
   }),
 }));
 
@@ -96,6 +105,10 @@ describe("CardDetailDrawer", () => {
     detailRefetch.mockReset();
     dispatchCardMutate.mockReset();
     closeCardDispatchMutate.mockReset();
+    confirmCardReviewMutate.mockReset();
+    returnCardReviewMutate.mockReset();
+    updateCardMutate.mockReset();
+    archiveCardMutate.mockReset();
     capturedStreamOnEvent = null;
     mockStreamLive = false;
   });
@@ -115,8 +128,9 @@ describe("CardDetailDrawer", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it("stays strictly read-only with no status, archive or comment controls on web", () => {
-    render(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+  it("stays strictly read-only for viewers with no status, archive or comment controls on web", () => {
+    permissionsState.canWrite = false;
+    renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
 
     expect(screen.getByText("Review me")).toBeInTheDocument();
     expect(screen.getByText(/Read-only · managed by workflows & agents/)).toBeInTheDocument();
@@ -310,10 +324,48 @@ describe("CardDetailDrawer", () => {
       }));
     });
 
-    expect(screen.getByText(/· dispatch expired — returned to queue$/)).toBeInTheDocument();
+    expect(screen.getByText(/Dispatch expired — re-dispatch required$/)).toBeInTheDocument();
     expect(screen.getByText(/· closed dispatch$/)).toBeInTheDocument();
     expect(detailRefetch).toHaveBeenCalledTimes(2);
   });
+
+  it.each(["Failed", "Cancelled", "ForceReleased", "ReleasedBeforeStart"])(
+    "refreshes the card when a %s event arrives over SSE",
+    (eventType) => {
+      mockStreamLive = true;
+      detailState.data = {
+        card: makeCard({
+          status: "PendingDispatch",
+          dispatchManaged: true,
+          currentExecutionRequestId: "req-live",
+          assignmentRevision: 2,
+          latestEventSequence: 1,
+        }),
+        timeline: [
+          makeEvent({ id: "e0", sequence: 1, eventType: "Dispatched", actorType: "User", actorNameSnapshot: "Alice" }),
+        ],
+      };
+
+      render(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+      expect(capturedStreamOnEvent).not.toBeNull();
+
+      // These closing events release the card back to PendingDispatch, so the row-level dispatch
+      // state changes and the drawer must refetch instead of only appending a timeline entry.
+      act(() => {
+        capturedStreamOnEvent?.(makeEvent({
+          id: `e-${eventType}`,
+          sequence: 2,
+          eventType,
+          actorType: "System",
+          actorNameSnapshot: "WP5",
+          payloadJson: JSON.stringify({ reason: `${eventType} over SSE` }),
+        }));
+      });
+
+      expect(detailRefetch).toHaveBeenCalledTimes(1);
+      expect(screen.getByText("Timeline (2)")).toBeInTheDocument();
+    },
+  );
 
   it("shows the assigned Builtin snapshot in the agent row and dispatch target", () => {
     detailState.data = {
@@ -362,13 +414,14 @@ describe("CardDetailDrawer", () => {
     expect(screen.getByText("Instance")).toBeInTheDocument();
     expect(screen.getByText("99999999-8888-4777-8666-555555555555")).toBeInTheDocument();
 
-    // Verify links point strictly to the real agent-instance route, never a fake /runs/{agentRunId} URL.
-    const links = screen.getAllByRole("link");
-    for (const link of links) {
-      expect(link.getAttribute("href")).toBe("/teams/acme/agents/instances/inst-abc");
-      expect(link.getAttribute("href")).not.toContain("99999999-8888");
-    }
-    fireEvent.click(screen.getByRole("link", { name: /View instance runs/i }));
+    // The single agent-run link targets the dedicated agent-run route, never the workflow Run number route.
+    const runLink = screen.getByRole("link", { name: /View agent run/i });
+    expect(runLink.getAttribute("href")).toBe("/teams/acme/agents/runs/99999999-8888-4777-8666-555555555555");
+    expect(runLink.getAttribute("href")).not.toBe("/teams/acme/runs/99999999-8888-4777-8666-555555555555");
+    expect(screen.getByRole("link", { name: /View instance/i }).getAttribute("href")).toBe(
+      "/teams/acme/agents/instances/inst-abc",
+    );
+    fireEvent.click(screen.getByRole("link", { name: /View instance/i }));
     expect(onNavInstance).toHaveBeenCalledWith("inst-abc");
 
     // Before deadline: Close dispatch is available, Re-dispatch is not yet shown.
@@ -379,8 +432,8 @@ describe("CardDetailDrawer", () => {
     act(() => {
       vi.advanceTimersByTime(12_000);
     });
-    expect(screen.getAllByText("Dispatch expired").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText(/Dispatch deadline expired without claim/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Dispatch expired — re-dispatch required/).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Dispatch deadline expired without a claim/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Re-dispatch" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Close dispatch" })).toBeInTheDocument();
   });
@@ -394,9 +447,11 @@ describe("CardDetailDrawer", () => {
 
     // 1. Writer on actionable PendingDispatch card sees Dispatch + truthful subtitle, still zero status/archive/comment controls.
     const { rerender } = renderDrawer(<CardDetailDrawer cardId="card-1" onClose={onClose} />);
-    expect(screen.getByText(/dispatch controls available/i)).toBeInTheDocument();
+    expect(screen.getByText(/Card actions available/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Dispatch" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /Confirm done|Archive|Restore/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Archive" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Confirm done|Restore/ })).not.toBeInTheDocument();
     expect(screen.queryByPlaceholderText(/Add a comment/)).not.toBeInTheDocument();
 
     // Opening Dispatch modal layers Escape cleanly: first Escape closes modal only, drawer stays open.
@@ -488,6 +543,148 @@ describe("CardDetailDrawer", () => {
         Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
       }
     }
+  });
+
+  it("confirms or returns a PendingReview delivery with assignment revision and deliveredAt guards", async () => {
+    const reviewCard = makeCard({
+      status: "PendingReview",
+      assignmentRevision: 4,
+      deliveredAt: "2026-12-18T01:00:00Z",
+      deliverySummary: "Implemented and verified",
+      prUrl: null,
+    });
+    detailState.data = { card: reviewCard, timeline: [] };
+    confirmCardReviewMutate.mockResolvedValueOnce({
+      card: { ...reviewCard, status: "Done" },
+      previousStatus: "PendingReview",
+      alreadyCompleted: false,
+    });
+    returnCardReviewMutate.mockResolvedValueOnce({
+      card: { ...reviewCard, status: "PendingDispatch" },
+      previousStatus: "PendingReview",
+      alreadyReturned: false,
+    });
+
+    renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Confirm done" }));
+    const confirmDialog = screen.getByRole("dialog", { name: /Confirm completion #7/i });
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: "Confirm done" }));
+    await waitFor(() => {
+      expect(confirmCardReviewMutate).toHaveBeenCalledWith({
+        cardId: "card-1",
+        input: { expectedAssignmentRevision: 4, expectedDeliveredAt: "2026-12-18T01:00:00Z" },
+      });
+    });
+    expect(screen.queryByRole("dialog", { name: /Confirm completion #7/i })).toBeNull();
+    expect(detailRefetch).toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Return to Pending dispatch" }));
+    const returnDialog = screen.getByRole("dialog", { name: /Return to Pending dispatch #7/i });
+    // The reason field must be editable for a healthy pending-review card (only a blocked card disables it).
+    const reasonField = within(returnDialog).getByLabelText(/Return reason/i) as HTMLTextAreaElement;
+    expect(reasonField.disabled).toBe(false);
+    const returnSubmit = within(returnDialog).getByRole("button", { name: "Return to Pending dispatch" }) as HTMLButtonElement;
+    expect(returnSubmit.disabled).toBe(true);
+    fireEvent.change(within(returnDialog).getByLabelText(/Return reason/i), { target: { value: "  Needs regression test  " } });
+    expect(returnSubmit.disabled).toBe(false);
+    fireEvent.click(returnSubmit);
+    await waitFor(() => {
+      expect(returnCardReviewMutate).toHaveBeenCalledWith({
+        cardId: "card-1",
+        input: {
+          expectedAssignmentRevision: 4,
+          expectedDeliveredAt: "2026-12-18T01:00:00Z",
+          reason: "Needs regression test",
+        },
+      });
+    });
+  });
+
+  it("shows card owner separately from the dispatch target and links every agent run to agent-run details", () => {
+    const onNavRun = vi.fn();
+    detailState.data = {
+      card: makeCard({
+        status: "PendingDispatch",
+        dispatchManaged: true,
+        currentExecutionRequestId: null,
+        assignmentRevision: 2,
+        dispatchMode: "Member",
+        assigneeUserId: "u-alice",
+        assigneeUserName: "Alice",
+        targetAssigneeUserId: "u-bob",
+        targetAssigneeUserName: "Bob",
+        lastAgentRunId: "run-last",
+        dispatchClosedReason: "Failed",
+      }),
+      timeline: [
+        makeEvent({
+          id: "e-run-1",
+          sequence: 1,
+          eventType: "Dispatched",
+          payloadJson: JSON.stringify({ agentRunId: "run-1" }),
+          createdDate: "2026-12-18T00:00:00Z",
+        }),
+        makeEvent({
+          id: "e-run-2",
+          sequence: 2,
+          eventType: "Failed",
+          payloadJson: JSON.stringify({ agentRunId: "run-2", outcome: "blocked", reason: "Missing API key" }),
+          bodyMd: "Missing API key",
+          createdDate: "2026-12-18T00:01:00Z",
+        }),
+      ],
+    };
+
+    renderDrawer(
+      <CardDetailDrawer
+        cardId="card-1"
+        teamSlug="acme"
+        onNavigateToAgentRun={onNavRun}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(within(screen.getByText("Card owner").parentElement!).getByText("Alice")).toBeInTheDocument();
+    expect(screen.getAllByText("Bob").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("WP5 dispatch · Returned (blocked)")).toBeInTheDocument();
+    expect(screen.getAllByText("Missing API key").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Review the blocker, update the card, and dispatch again/i)).toBeInTheDocument();
+    expect(screen.getByText(/reported failure \(blocked\)/i)).toBeInTheDocument();
+
+    const runLinks = screen.getAllByRole("link", { name: /View agent run/i });
+    const hrefs = runLinks.map((link) => link.getAttribute("href"));
+    expect(hrefs).toEqual(expect.arrayContaining([
+      "/teams/acme/agents/runs/run-last",
+      "/teams/acme/agents/runs/run-1",
+      "/teams/acme/agents/runs/run-2",
+    ]));
+    for (const href of hrefs) {
+      expect(href).not.toMatch(/^\/teams\/acme\/runs\//);
+    }
+
+    fireEvent.click(screen.getAllByRole("link", { name: /View agent run details/i })[0]);
+    expect(onNavRun).toHaveBeenCalledWith("run-1");
+  });
+
+  it("refetches card detail when Claimed, StartGranted, or RunStarted live events arrive", () => {
+    detailState.data = {
+      card: makeCard({ status: "PendingDispatch", dispatchManaged: true }),
+      timeline: [],
+    };
+    renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+
+    expect(capturedStreamOnEvent).not.toBeNull();
+    for (const [index, eventType] of (["Claimed", "StartGranted", "RunStarted"] as const).entries()) {
+      act(() => {
+        capturedStreamOnEvent!(makeEvent({
+          id: `ev-${eventType}`,
+          sequence: index + 1,
+          eventType,
+        }));
+      });
+    }
+
+    expect(detailRefetch).toHaveBeenCalledTimes(3);
   });
 });
 

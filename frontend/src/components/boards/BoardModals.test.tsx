@@ -1,4 +1,6 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BoardCardDto, BoardGroupSummary, BoardSummary } from "@/api/boards";
@@ -11,6 +13,11 @@ const {
   updateGroupMutate,
   deleteGroupMutate,
   createCardMutate,
+  createAndDispatchMutate,
+  updateCardMutate,
+  archiveCardMutate,
+  confirmCardReviewMutate,
+  returnCardReviewMutate,
   confirmMock,
   reposData,
   membersData,
@@ -21,6 +28,11 @@ const {
   updateGroupMutate: vi.fn(),
   deleteGroupMutate: vi.fn(),
   createCardMutate: vi.fn(),
+  createAndDispatchMutate: vi.fn(),
+  updateCardMutate: vi.fn(),
+  archiveCardMutate: vi.fn(),
+  confirmCardReviewMutate: vi.fn(),
+  returnCardReviewMutate: vi.fn(),
   confirmMock: vi.fn(),
   reposData: [
     { id: "repo-1", fullPath: "acme/web", defaultBranch: "main" },
@@ -44,6 +56,11 @@ vi.mock("@/hooks/use-boards", () => ({
     updateBoard: { mutateAsync: updateBoardMutate, isPending: false },
     deleteBoard: { mutateAsync: deleteBoardMutate, isPending: false },
     createCard: { mutateAsync: createCardMutate, isPending: false },
+    createAndDispatchCard: { mutateAsync: createAndDispatchMutate, isPending: false },
+    updateCard: { mutateAsync: updateCardMutate, isPending: false },
+    archiveCard: { mutateAsync: archiveCardMutate, isPending: false },
+    confirmCardReview: { mutateAsync: confirmCardReviewMutate, isPending: false },
+    returnCardReview: { mutateAsync: returnCardReviewMutate, isPending: false },
   }),
 }));
 
@@ -59,7 +76,7 @@ vi.mock("@/components/dialog", () => ({
   useConfirm: () => confirmMock,
 }));
 
-import { BoardGroupModal, BoardModal, CreateBoardCardModal } from "./BoardModals";
+import { ArchiveBoardCardModal, BoardGroupModal, BoardModal, CreateBoardCardModal, EditBoardCardModal } from "./BoardModals";
 
 const sampleBoard: BoardSummary = {
   id: "board-1",
@@ -91,6 +108,13 @@ const sampleGroup: BoardGroupSummary = {
   doneCount: 0,
   createdDate: "2026-12-14T00:00:00Z",
 };
+
+function renderModal(ui: ReactNode) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  return render(ui, {
+    wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>,
+  });
+}
 
 describe("BoardModals — validation and accurate copy", () => {
   beforeEach(() => {
@@ -379,7 +403,7 @@ describe("BoardModals — validation and accurate copy", () => {
     };
     createCardMutate.mockResolvedValue(createdCard);
 
-    render(
+    renderModal(
       <CreateBoardCardModal
         board={sampleBoard}
         suggestedLabels={["frontend", "qa"]}
@@ -389,7 +413,7 @@ describe("BoardModals — validation and accurate copy", () => {
     );
 
     expect(document.querySelector("select")).toBeNull();
-    expect((screen.getByRole("button", { name: "Create card" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Create only" }) as HTMLButtonElement).disabled).toBe(true);
 
     fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "  Ship manual card modal  " } });
     fireEvent.change(screen.getByLabelText(/Description/i), { target: { value: "Supports **markdown**" } });
@@ -405,13 +429,13 @@ describe("BoardModals — validation and accurate copy", () => {
     fireEvent.click(screen.getByRole("button", { name: /No repository/i }));
     fireEvent.click(screen.getByRole("option", { name: /acme\/api/i }));
 
-    fireEvent.click(screen.getByRole("button", { name: /Unassigned/i }));
+    fireEvent.click(screen.getByRole("button", { name: /No owner/i }));
     fireEvent.click(screen.getByRole("option", { name: /Alice/i }));
 
     fireEvent.click(screen.getByRole("button", { name: /Inherit board default/i }));
     fireEvent.click(screen.getByRole("option", { name: /Complete on delivery/i }));
 
-    fireEvent.click(screen.getByRole("button", { name: "Create card" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create only" }));
 
     await waitFor(() => {
       expect(createCardMutate).toHaveBeenCalledWith({
@@ -434,7 +458,7 @@ describe("BoardModals — validation and accurate copy", () => {
     const onClose = vi.fn();
     createCardMutate.mockRejectedValueOnce(new ApiError(400, "invalid", "Server rejected card."));
 
-    const { rerender } = render(
+    const { rerender } = renderModal(
       <CreateBoardCardModal
         board={sampleBoard}
         suggestedLabels={["Frontend", "frontend", "QA"]}
@@ -473,21 +497,21 @@ describe("BoardModals — validation and accurate copy", () => {
     expect(screen.getByRole("button", { name: `Remove label ${"😀".repeat(64)}` })).toBeInTheDocument();
 
     // API failure renders error alert without closing the modal.
-    fireEvent.click(screen.getByRole("button", { name: "Create card" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create only" }));
     expect(await screen.findByText("Server rejected card.")).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
 
     rerender(<CreateBoardCardModal board={sampleBoard} targetDeleted onClose={onClose} />);
     expect(screen.getByText(/This board no longer exists/i)).toBeTruthy();
-    expect((screen.getByRole("button", { name: "Create card" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Create only" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("filters regular Viewers and deactivated Members out of CreateBoardCardModal Assignee options while keeping global-admin Viewers with boards.write", () => {
-    render(<CreateBoardCardModal board={sampleBoard} onClose={vi.fn()} />);
+    renderModal(<CreateBoardCardModal board={sampleBoard} onClose={vi.fn()} />);
 
     expect(screen.getByText(/Only members with board write access can be assigned/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Unassigned/i }));
+    fireEvent.click(screen.getByRole("button", { name: /No owner/i }));
     expect(screen.getByRole("option", { name: /Alice/i })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: /Bob/i })).toBeInTheDocument();
     expect(screen.getByRole("option", { name: /Grace AdminViewer/i })).toBeInTheDocument();
@@ -501,10 +525,10 @@ describe("BoardModals — validation and accurate copy", () => {
 
     const onClose = vi.fn();
     const onCreated = vi.fn();
-    const { unmount } = render(<CreateBoardCardModal board={sampleBoard} onClose={onClose} onCreated={onCreated} />);
+    const { unmount } = renderModal(<CreateBoardCardModal board={sampleBoard} onClose={onClose} onCreated={onCreated} />);
 
     fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "Draft A" } });
-    fireEvent.click(screen.getByRole("button", { name: "Create card" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create only" }));
     unmount();
 
     resolveCreate({
@@ -557,5 +581,254 @@ describe("BoardModals — validation and accurate copy", () => {
     await Promise.resolve();
     expect(onBoardSaved).not.toHaveBeenCalled();
     expect(onBoardClose).not.toHaveBeenCalled();
+  });
+
+  it("creates and dispatches directly, shows card number/target/status, and reuses the request id on retry", async () => {
+    const uuidSpy = vi.spyOn(crypto, "randomUUID").mockReturnValue("11111111-1111-4111-8111-111111111111");
+    const onClose = vi.fn();
+    const onCreated = vi.fn();
+    const onViewCard = vi.fn();
+    const dispatchedCard: BoardCardDto = {
+      id: "card-42",
+      teamId: "team-1",
+      boardId: "board-1",
+      cardNumber: 42,
+      title: "Ship direct dispatch",
+      descriptionMd: "Details",
+      status: "PendingDispatch",
+      completionPolicy: "ExternalConfirm",
+      labels: [],
+      sourceType: null,
+      sourceId: null,
+      sourceUrl: null,
+      splitBatchId: null,
+      repositoryId: null,
+      repositoryFullPath: null,
+      prUrl: null,
+      deliverySummary: null,
+      assigneeUserId: null,
+      assigneeUserName: null,
+      activeLeaseId: null,
+      activeLease: null,
+      dispatchManaged: true,
+      currentExecutionRequestId: "11111111-1111-4111-8111-111111111111",
+      assignmentRevision: 1,
+      dispatchMode: "Member",
+      targetAssigneeUserId: "user-2",
+      targetAssigneeUserName: "Bob",
+      latestEventSequence: 1,
+      deliveredAt: null,
+      completedAt: null,
+      archivedAt: null,
+      createdDate: "2026-12-18T00:00:00Z",
+      lastModifiedDate: "2026-12-18T00:00:00Z",
+    };
+    createAndDispatchMutate
+      .mockRejectedValueOnce(new ApiError(500, "internal", "Transient dispatch error"))
+      .mockResolvedValueOnce({
+        card: dispatchedCard,
+        executionRequestId: "11111111-1111-4111-8111-111111111111",
+        assignmentRevision: 1,
+        dispatchMode: "Member",
+        targetAssigneeUserId: "user-2",
+        targetAgentInstanceId: null,
+        dispatchDeadlineAt: "2026-12-19T00:00:00Z",
+        commitSha: null,
+        acceptanceCriteria: "Tests pass",
+        agentRunId: null,
+        deduplicated: false,
+      });
+
+    renderModal(
+      <CreateBoardCardModal
+        board={sampleBoard}
+        suggestedLabels={["frontend", "qa"]}
+        onClose={onClose}
+        onCreated={onCreated}
+        onViewCard={onViewCard}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "Ship direct dispatch" } });
+    expect((screen.getByRole("button", { name: "Create & dispatch" }) as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole("radio", { name: "Team member" }));
+    fireEvent.click(screen.getByRole("button", { name: "Target member" }));
+    fireEvent.click(screen.getByRole("option", { name: /Bob/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Dispatch timeout" }));
+    fireEvent.click(screen.getByRole("option", { name: "72 hours" }));
+    fireEvent.change(screen.getByLabelText("Acceptance criteria"), { target: { value: "  Tests pass  " } });
+
+    const submitBtn = screen.getByRole("button", { name: "Create & dispatch" }) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(false);
+    fireEvent.click(submitBtn);
+    expect(await screen.findByText("Transient dispatch error")).toBeInTheDocument();
+
+    // Retry with unchanged inputs keeps the same idempotent executionRequestId.
+    fireEvent.click(submitBtn);
+    await waitFor(() => {
+      expect(createAndDispatchMutate).toHaveBeenCalledTimes(2);
+    });
+    const expectedInput = {
+      title: "Ship direct dispatch",
+      descriptionMd: null,
+      labels: undefined,
+      completionPolicyOverride: null,
+      repositoryId: null,
+      assigneeUserId: null,
+      dispatch: {
+        targetMode: "Member",
+        targetUserId: "user-2",
+        executionRequestId: "11111111-1111-4111-8111-111111111111",
+        dispatchTimeoutSeconds: 259200,
+        acceptanceCriteria: "Tests pass",
+      },
+    };
+    expect(createAndDispatchMutate).toHaveBeenNthCalledWith(1, { boardId: "board-1", input: expectedInput });
+    expect(createAndDispatchMutate).toHaveBeenNthCalledWith(2, { boardId: "board-1", input: expectedInput });
+    expect(uuidSpy).toHaveBeenCalledTimes(1);
+    expect(createCardMutate).not.toHaveBeenCalled();
+
+    // Success view shows card number, target and current status without reopening the card.
+    expect(await screen.findByText("Card #42 · Ship direct dispatch")).toBeInTheDocument();
+    expect(screen.getByText("Bob")).toBeInTheDocument();
+    expect(screen.getByText("Awaiting claim")).toBeInTheDocument();
+    expect(onCreated).toHaveBeenCalledWith(dispatchedCard);
+
+    fireEvent.click(screen.getByRole("button", { name: "View card" }));
+    expect(onViewCard).toHaveBeenCalledWith(dispatchedCard);
+    expect(onClose).toHaveBeenCalled();
+    uuidSpy.mockRestore();
+  });
+
+  it("keeps owner-only creation from starting dispatch and disables Create & dispatch without an executor", async () => {
+    createCardMutate.mockResolvedValue({ id: "card-owner-only", teamId: "team-1", boardId: "board-1", cardNumber: 3, title: "Owner only", status: "PendingDispatch", completionPolicy: "ExternalConfirm", labels: [] });
+    renderModal(<CreateBoardCardModal board={sampleBoard} onClose={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "Owner only" } });
+    fireEvent.click(screen.getByRole("button", { name: /No owner/i }));
+    fireEvent.click(screen.getByRole("option", { name: /Alice/i }));
+
+    expect(screen.getByText(/Setting an owner alone does not start a task/i)).toBeInTheDocument();
+    expect((screen.getByRole("button", { name: "Create & dispatch" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Create only" }));
+    await waitFor(() => expect(createCardMutate).toHaveBeenCalledTimes(1));
+    expect(createAndDispatchMutate).not.toHaveBeenCalled();
+  });
+
+  it("edits card fields, clears repository/pr links, and blocks editing while active work exists", async () => {
+    const baseCard: BoardCardDto = {
+      id: "card-edit",
+      teamId: "team-1",
+      boardId: "board-1",
+      cardNumber: 9,
+      title: "Old title",
+      descriptionMd: "Old body",
+      status: "PendingDispatch",
+      completionPolicy: "ExternalConfirm",
+      labels: ["backend"],
+      sourceType: null,
+      sourceId: null,
+      sourceUrl: null,
+      splitBatchId: null,
+      repositoryId: "repo-1",
+      repositoryFullPath: "acme/web",
+      prUrl: "https://example.test/pr/1",
+      deliverySummary: null,
+      assigneeUserId: "user-1",
+      assigneeUserName: "Alice",
+      activeLeaseId: null,
+      activeLease: null,
+      latestEventSequence: 1,
+      deliveredAt: null,
+      completedAt: null,
+      archivedAt: null,
+      createdDate: "2026-12-18T00:00:00Z",
+      lastModifiedDate: "2026-12-18T00:00:00Z",
+    };
+    const onClose = vi.fn();
+    const onSaved = vi.fn();
+    updateCardMutate.mockResolvedValueOnce({ ...baseCard, title: "New title", prUrl: null, repositoryId: null, repositoryFullPath: null });
+    const editView = renderModal(<EditBoardCardModal card={baseCard} onClose={onClose} onSaved={onSaved} />);
+    fireEvent.change(screen.getByLabelText(/Title/i), { target: { value: "  New title  " } });
+    fireEvent.click(screen.getByRole("button", { name: /acme\/web/i }));
+    fireEvent.click(screen.getByRole("option", { name: "No repository" }));
+    fireEvent.change(screen.getByLabelText(/PR URL/i), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => {
+      expect(updateCardMutate).toHaveBeenCalledWith({
+        cardId: "card-edit",
+        input: {
+          title: "New title",
+          descriptionMd: "Old body",
+          labels: ["backend"],
+          repositoryId: null,
+          prUrl: null,
+        },
+      });
+    });
+    expect(onSaved).toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalled();
+    editView.unmount();
+
+    const active = { ...baseCard, currentAgentRunId: "run-1" };
+    renderModal(<EditBoardCardModal card={active} onClose={vi.fn()} />);
+    expect(screen.getByText(/Card cannot be edited/i)).toBeInTheDocument();
+    expect((screen.getByRole("button", { name: "Save changes" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("confirms archive target and impact, blocks active runs, and submits optional reason", async () => {
+    const baseCard: BoardCardDto = {
+      id: "card-archive",
+      teamId: "team-1",
+      boardId: "board-1",
+      cardNumber: 11,
+      title: "Archive target",
+      descriptionMd: "",
+      status: "PendingDispatch",
+      completionPolicy: "ExternalConfirm",
+      labels: [],
+      sourceType: null,
+      sourceId: null,
+      sourceUrl: null,
+      splitBatchId: null,
+      repositoryId: null,
+      repositoryFullPath: null,
+      prUrl: null,
+      deliverySummary: null,
+      assigneeUserId: "user-1",
+      assigneeUserName: "Alice",
+      activeLeaseId: "lease-1",
+      activeLease: null,
+      dispatchManaged: true,
+      currentExecutionRequestId: "req-1",
+      dispatchMode: "Member",
+      targetAssigneeUserName: "Bob",
+      latestEventSequence: 1,
+      deliveredAt: null,
+      completedAt: null,
+      archivedAt: null,
+      createdDate: "2026-12-18T00:00:00Z",
+      lastModifiedDate: "2026-12-18T00:00:00Z",
+    };
+    const onArchived = vi.fn();
+    const onClose = vi.fn();
+    archiveCardMutate.mockResolvedValueOnce({ ...baseCard, archivedAt: "2026-12-18T01:00:00Z" });
+    const archiveView = renderModal(<ArchiveBoardCardModal card={baseCard} onClose={onClose} onArchived={onArchived} />);
+    expect(screen.getByText(/Card #11 · Archive target/)).toBeInTheDocument();
+    expect(screen.getByText(/active legacy lease will be revoked/i)).toBeInTheDocument();
+    expect(screen.getByText(/unclaimed WP5 dispatch will be closed/i)).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText(/Reason/i), { target: { value: "Superseded" } });
+    fireEvent.click(screen.getByRole("button", { name: "Archive card" }));
+    await waitFor(() => {
+      expect(archiveCardMutate).toHaveBeenCalledWith({ cardId: "card-archive", input: { reason: "Superseded" } });
+    });
+    expect(onArchived).toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalled();
+    archiveView.unmount();
+
+    const activeRunCard = { ...baseCard, activeLeaseId: null, currentAgentRunId: "run-1" };
+    renderModal(<ArchiveBoardCardModal card={activeRunCard} onClose={vi.fn()} />);
+    expect(screen.getByText(/Card has an active agent run/i)).toBeInTheDocument();
+    expect((screen.getByRole("button", { name: "Archive card" }) as HTMLButtonElement).disabled).toBe(true);
   });
 });
