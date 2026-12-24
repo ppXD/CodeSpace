@@ -16,6 +16,7 @@ Status: implemented
 - `RegisterAgentInstanceCommand` 仅在首次创建实例时写入上述元数据；命中已有未撤销绑定时返回 `Existing`、不覆盖已存元数据。后续更新与清空统一走 `ChangeAgentInstanceStateCommand`（`PATCH /api/agent-instances/{id}/settings`），对可空文本字段采用三态语义：`null` 保持不变，空串或纯空白清空为 `null`，非空写入裁剪后的值；`capabilitiesSummary` 为 `null` 时保持不变，传入对象时整体替换。
 - `AgentInstanceProjection` 与 `AgentInstanceDto` 返回 `description`、`hostDeviceKey`、`capabilitiesSummary`（为空时省略）以及 `requireLabelMatch`；`AgentInstanceProjection` 与 `AgentRunService.CreateExternalAsync` 共用 `AgentInstanceProfileMetadata.ResolveDisplayName`（空白时 `client` 回退 `用户名·HostAppName`、`cloud` 回退 `云端执行端`）。
 - `BoardDispatchEligibility.Evaluate` 仅在 `Member` 模式且卡片无标签时检查 `instance.RequireLabelMatch`：若为 `true` 则返回 `LabelMismatch`，避免无标签卡片被专职角色抢单。卡片带标签时仍按原有标签子集规则校验；显式 `Instance` 派工不受 `RequireLabelMatch` 限制。
+- WS v1 的 `Authenticate` 与 `Heartbeat` 支持可选 `deviceLabel`（经 `AgentInstanceProfileMetadata.TryNormalizeDeviceLabel` 校验去空白、禁 NUL、上限 128 字符，与 `agent_instance_presence.device_label` 一致）。认证成功立即写入初始在线记录，心跳更新 `last_seen_at` 并通过 `COALESCE` 仅在传入非空值时更新 `device_label`（旧客户端省略字段不清空已有设备名；乱序较早时间戳不回退时间或设备名）。
 
 前端执行端列表保持单一 `role="list"` 结构，当两个及以上实例共享非空 `hostDeviceKey` 时在同一列表内渲染设备分组头（优先选用已上报心跳且非 6 位短 ID 回退值的 `deviceLabel`，其次选用任意非短 ID 的 `deviceLabel`）并展示角色描述与能力数量；详情页展示角色描述、`Member dispatch` 约束与只读 `Capabilities` 卡片；看板派工弹框的 `Instance` 选择器补充展示描述、能力摘要与可见的 `#label`（沿用既有权限边界，非 owner/admin 选择他人实例时不暴露 `#label`）。
 

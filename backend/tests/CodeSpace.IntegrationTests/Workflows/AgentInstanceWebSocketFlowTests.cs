@@ -8,6 +8,7 @@ using CodeSpace.Core.Services.Agents.Instances;
 using CodeSpace.IntegrationTests.Infrastructure;
 using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Commands.Agents;
+using CodeSpace.Messages.Queries.Agents;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -585,6 +586,63 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         var ack = await ExchangeAsync(client, "Heartbeat", new { });
         ack.GetProperty("serverTime").GetDateTimeOffset().ShouldBe(_heartbeat!.ReceivedAt);
         _heartbeat.AgentInstanceId.ShouldBe(_seed.Instance.AgentInstanceId);
+    }
+
+    [Theory]
+    [InlineData("not-a-string")]
+    [InlineData("too-long")]
+    [InlineData("has-nul")]
+    public async Task Rejects_invalid_device_label_during_authentication(string kind)
+    {
+        using var client = Client();
+        await client.ConnectAsync(_uri, _timeout.Token);
+        object payload = kind switch
+        {
+            "not-a-string" => new { token = "valid", deviceLabel = 123 },
+            "too-long" => new { token = "valid", deviceLabel = new string('x', AgentInstanceProfileMetadata.MaxDeviceLabelLength + 1) },
+            _ => new { token = "valid", deviceLabel = "bad\0label" }
+        };
+        var frame = WsEnvelope.Create("Authenticate", "auth-bad-label", payload);
+        await client.SendAsync(JsonSerializer.SerializeToUtf8Bytes(frame, WsEnvelope.JsonOptions),
+            WebSocketMessageType.Text, true, _timeout.Token);
+        var response = await client.ReceiveAsync(new ArraySegment<byte>(new byte[1024]), _timeout.Token);
+        response.CloseStatus.ShouldBe(WebSocketCloseStatus.PolicyViolation);
+    }
+
+    [Fact]
+    public async Task Authenticate_and_heartbeat_persist_device_label_and_preserve_on_omission()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var hostDeviceKey = "device-" + Guid.NewGuid().ToString("N");
+        var first = await t.Send(t.Binding("profile-a") with { HostDeviceKey = hostDeviceKey });
+        var second = await t.Send(t.Binding("profile-b") with { HostDeviceKey = hostDeviceKey });
+        using var root = fixture.BeginScope();
+        await using var host = await StartBindingHostAsync(root);
+        var uri = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = "/ws/agent-instances" }.Uri;
+
+        using var client = Client();
+        await client.ConnectAsync(uri, _timeout.Token);
+        await ExchangeAsync(client, "Authenticate", new { token = first.RawToken, deviceLabel = "  MacBook-Pro (a1b2c3d4)  " });
+
+        (await t.Send(new GetAgentInstanceQuery(first.InstanceId))).DeviceLabel.ShouldBe("MacBook-Pro (a1b2c3d4)");
+        (await t.Send(new ListAgentInstancesQuery())).Items.Single(x => x.Id == first.InstanceId).DeviceLabel
+            .ShouldBe("MacBook-Pro (a1b2c3d4)");
+        (await t.Send(new ListAgentInstancesQuery())).Items.Single(x => x.Id == second.InstanceId).DeviceLabel
+            .ShouldBe(second.InstanceId.ToString("N")[^6..]);
+
+        await ExchangeAsync(client, "Heartbeat", new { });
+        (await t.Send(new GetAgentInstanceQuery(first.InstanceId))).DeviceLabel.ShouldBe("MacBook-Pro (a1b2c3d4)");
+
+        await ExchangeAsync(client, "Heartbeat", new { deviceLabel = "MacBook-Studio (a1b2c3d4)" });
+        (await t.Send(new GetAgentInstanceQuery(first.InstanceId))).DeviceLabel.ShouldBe("MacBook-Studio (a1b2c3d4)");
+
+        await ExchangeAsync(client, "Heartbeat",
+            new { deviceLabel = new string('z', AgentInstanceProfileMetadata.MaxDeviceLabelLength + 1) },
+            expectedError: "Invalid");
+        (await t.Send(new GetAgentInstanceQuery(first.InstanceId))).DeviceLabel.ShouldBe("MacBook-Studio (a1b2c3d4)");
+
+        await ExchangeAsync(client, "Heartbeat", new { deviceLabel = "bad\0label" }, expectedError: "Invalid");
+        (await t.Send(new GetAgentInstanceQuery(first.InstanceId))).DeviceLabel.ShouldBe("MacBook-Studio (a1b2c3d4)");
     }
 
     [Fact]

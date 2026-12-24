@@ -50,7 +50,7 @@ public sealed class AgentInstanceWsMiddleware
     }
 
     // 连接升级不代表认证成功。仅允许一条有大小和时间上限的认证消息。
-    private async Task<(AuthenticatedAgentInstance Instance, string Token, string RequestId)?> AuthenticateAsync(
+    private async Task<(AuthenticatedAgentInstance Instance, string Token, string RequestId, string? DeviceLabel)?> AuthenticateAsync(
         WebSocket socket, CancellationToken aborted)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(aborted);
@@ -72,9 +72,16 @@ public sealed class AgentInstanceWsMiddleware
             if (frame is not { Type: "Authenticate", ProtocolVersion: 1, Payload.ValueKind: JsonValueKind.Object }
                 || string.IsNullOrWhiteSpace(frame.RequestId) || frame.RequestId.Length > 128
                 || !frame.Payload.TryGetProperty("token", out var value) || value.ValueKind != JsonValueKind.String
-                || value.GetString() is not { Length: > 0 } token || string.IsNullOrWhiteSpace(token)
-                || await VerifyAsync(token, ct) is not { CanMaintainLease: true } instance) return null;
-            return (instance, token, frame.RequestId);
+                || value.GetString() is not { Length: > 0 } token || string.IsNullOrWhiteSpace(token)) return null;
+            string? deviceLabel = null;
+            if (frame.Payload.TryGetProperty("deviceLabel", out var labelElement) && labelElement.ValueKind != JsonValueKind.Null)
+            {
+                if (labelElement.ValueKind != JsonValueKind.String
+                    || !AgentInstanceProfileMetadata.TryNormalizeDeviceLabel(labelElement.GetString(), out deviceLabel))
+                    return null;
+            }
+            if (await VerifyAsync(token, ct) is not { CanMaintainLease: true } instance) return null;
+            return (instance, token, frame.RequestId, deviceLabel);
         }
         catch (JsonException) { return null; }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
@@ -103,7 +110,7 @@ public sealed class AgentInstanceWsMiddleware
             }
             return;
         }
-        var (instance, token, requestId) = authenticated.Value;
+        var (instance, token, requestId, authDeviceLabel) = authenticated.Value;
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted);
         var stopped = lifetime.Token;
         var gate = new SemaphoreSlim(1, 1);
@@ -296,6 +303,10 @@ public sealed class AgentInstanceWsMiddleware
             await acknowledging;
             await using (var scope = _scopes.CreateAsyncScope())
             {
+                var presenceRecorder = scope.ServiceProvider.GetService<IAgentInstancePresenceRecorder>();
+                if (presenceRecorder != null)
+                    await presenceRecorder.RecordHeartbeatAsync(new(instance.TeamId, instance.AgentInstanceId, DateTimeOffset.UtcNow, authDeviceLabel), stopped);
+
                 var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
                 var pending = await db.AgentRunDispatch.Where(row => row.TeamId == instance.TeamId
                         && row.AgentInstanceId == instance.AgentInstanceId && row.CancelRequestedAt != null
@@ -366,10 +377,13 @@ public sealed class AgentInstanceWsMiddleware
                 {
                     var notice = frame.Payload.Deserialize<HeartbeatNotice>(WsEnvelope.JsonOptions) ?? throw new JsonException();
                     var (heartbeatAck, cancelRunId) = await HeartbeatAsync(services, verified, notice, stopped);
-                    if (notice is (null, null, null))
-                        await ScanPendingBoardTasksAsync(services, verified, stopped);
-                    else if (notice is (Guid, Guid, long))
-                        ResetPushWindow();
+                    if (heartbeatAck.Error == null)
+                    {
+                        if (notice is { AgentRunId: null, LeaseId: null, LeaseGeneration: null })
+                            await ScanPendingBoardTasksAsync(services, verified, stopped);
+                        else if (notice is { AgentRunId: Guid, LeaseId: Guid, LeaseGeneration: long })
+                            ResetPushWindow();
+                    }
                     await SendAsync(WsEnvelope.Create("HeartbeatAck", frame.RequestId, heartbeatAck), stopped);
                     if (cancelRunId is { } runId)
                         await SendAsync(WsEnvelope.Create("CancelRequested", Guid.NewGuid().ToString(), new CancelRequestedNotice(runId)), stopped);
@@ -430,10 +444,12 @@ public sealed class AgentInstanceWsMiddleware
         AuthenticatedAgentInstance instance, HeartbeatNotice heartbeat, CancellationToken cancellationToken)
     {
         var now = DateTimeOffset.UtcNow;
+        if (!AgentInstanceProfileMetadata.TryNormalizeDeviceLabel(heartbeat.DeviceLabel, out var deviceLabel))
+            return (new("Invalid", now, null), null);
         var recorder = services.GetRequiredService<IAgentInstancePresenceRecorder>();
-        await recorder.RecordHeartbeatAsync(new(instance.TeamId, instance.AgentInstanceId, now), cancellationToken);
-        if (heartbeat is (null, null, null)) return (new(null, now, null), null);
-        if (heartbeat is not (Guid runId, Guid leaseId, long generation)) return (new("Invalid", now, null), null);
+        await recorder.RecordHeartbeatAsync(new(instance.TeamId, instance.AgentInstanceId, now, deviceLabel), cancellationToken);
+        if (heartbeat is { AgentRunId: null, LeaseId: null, LeaseGeneration: null }) return (new(null, now, null), null);
+        if (heartbeat is not { AgentRunId: Guid runId, LeaseId: Guid leaseId, LeaseGeneration: long generation }) return (new("Invalid", now, null), null);
         var service = services.GetRequiredService<IAgentDispatchService>();
         var renewed = await service.RenewLeaseAsync(instance, new(runId, leaseId, generation), cancellationToken);
         return (new(renewed.Error, now, renewed.LeaseExpiresAt), renewed.CancelRequested ? runId : null);
