@@ -244,7 +244,7 @@ public sealed partial class AgentRunService : IAgentRunService, IExternalAgentRu
         if (host is not (AgentHostTypes.Client or AgentHostTypes.Cloud))
             throw new ArgumentException("外部运行的宿主类型无效。", nameof(task));
 
-        var snapshot = await (from instance in _db.AgentInstance.AsNoTracking()
+        var row = await (from instance in _db.AgentInstance.AsNoTracking()
             join user in _db.User on instance.OwnerUserId equals (Guid?)user.Id into users
             from user in users.DefaultIfEmpty()
             join presence in _db.AgentInstancePresence on instance.Id equals presence.AgentInstanceId into observations
@@ -254,16 +254,34 @@ public sealed partial class AgentRunService : IAgentRunService, IExternalAgentRu
                 && instance.LifecycleStatus == "Active" && instance.Harness == task.Harness
             select new
             {
-                SchemaVersion = 1,
-                instance.AgentHostType, instance.Os, instance.Harness, instance.Model, instance.DriverKey,
-                DisplayName = instance.DisplayName ?? (instance.AgentHostType == AgentHostTypes.Client
-                    ? (user == null ? "成员" : user.Name) + "·" + instance.HostAppName
-                    : "云端执行端"),
+                instance.AgentHostType,
+                instance.Os,
+                instance.Harness,
+                instance.Model,
+                instance.DriverKey,
+                instance.DisplayName,
+                instance.HostAppName,
+                UserName = user == null ? null : user.Name,
                 ClientVersion = presence == null ? null : presence.ClientVersion,
                 ProtocolVersion = presence == null ? (int?)null : presence.ProtocolVersion,
                 instance.Version
             }).SingleOrDefaultAsync(cancellationToken).ConfigureAwait(false);
-        if (snapshot == null) throw new AgentInstanceUnavailableException();
+        if (row == null) throw new AgentInstanceUnavailableException();
+
+        var snapshot = new
+        {
+            SchemaVersion = 1,
+            row.AgentHostType,
+            row.Os,
+            row.Harness,
+            row.Model,
+            row.DriverKey,
+            DisplayName = AgentInstanceProfileMetadata.ResolveDisplayName(
+                row.DisplayName, row.AgentHostType, row.UserName, row.HostAppName),
+            row.ClientVersion,
+            row.ProtocolVersion,
+            row.Version
+        };
 
         return await CreateCoreAsync(task, teamId, null, null, "", target.AgentInstanceId,
             JsonSerializer.Serialize(snapshot, AgentJson.Options), cancellationToken).ConfigureAwait(false);

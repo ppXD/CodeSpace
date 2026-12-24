@@ -785,6 +785,38 @@ public sealed partial class AgentInstanceManagementTests(PostgresFixture fixture
             snapshot.GetProperty("displayName").GetString().ShouldBe("Frontend Agent");
         }
 
+        // Repeating RegisterAgentInstanceCommand for an existing binding keeps existing metadata unchanged.
+        var rebind = await t.Send(new RegisterAgentInstanceCommand
+        {
+            HostAppId = "metis", HostAppName = "MetisWork", BindingKey = "dev-1:fe", Os = "macos",
+            Harness = "metis-work", RepositoryIds = [t.Repository],
+            DisplayName = "Should Not Overwrite", Description = "Ignored", HostDeviceKey = "other-device",
+        });
+        rebind.InstanceId.ShouldBe(first.InstanceId);
+        rebind.Created.ShouldBeFalse();
+        var afterRebind = await t.Send(new GetAgentInstanceQuery(first.InstanceId));
+        afterRebind.DisplayName.ShouldBe("Frontend Agent");
+        afterRebind.Description.ShouldBe("Handles UI tasks");
+        afterRebind.HostDeviceKey.ShouldBe("device-1");
+
+        // Passing null fields in settings (alongside an unchanged non-null flag) leaves existing metadata and capabilities intact.
+        var keepNull = await t.Send(new ChangeAgentInstanceStateCommand(
+            first.InstanceId, loaded.Version, "settings",
+            AutoAcceptEnabled: true,
+            DisplayName: null, Description: null, HostDeviceKey: null, CapabilitiesSummary: null));
+        keepNull.Version.ShouldBe(loaded.Version);
+        keepNull.DisplayName.ShouldBe("Frontend Agent");
+        keepNull.Description.ShouldBe("Handles UI tasks");
+        keepNull.HostDeviceKey.ShouldBe("device-1");
+        keepNull.CapabilitiesSummary.ShouldNotBeNull();
+        keepNull.CapabilitiesSummary.SkillNames.ShouldBe(["react", "ts-standards"]);
+
+        // Non-owner member (including Admin) cannot update another member's instance settings.
+        var denied = await Should.ThrowAsync<AgentInstanceException>(() => t.Send(
+            new ChangeAgentInstanceStateCommand(first.InstanceId, loaded.Version, "settings", DisplayName: "Hijack"),
+            actor: t.Admin));
+        denied.Kind.ShouldBe(FailureKind.Forbidden);
+
         // Clearing optional text fields with empty strings restores default fallback name.
         var cleared = await t.Send(new ChangeAgentInstanceStateCommand(
             first.InstanceId, loaded.Version, "settings",
@@ -796,5 +828,37 @@ public sealed partial class AgentInstanceManagementTests(PostgresFixture fixture
         cleared.HostDeviceKey.ShouldBeNull();
         cleared.RequireLabelMatch.ShouldBeFalse();
         cleared.CapabilitiesSummary.ShouldBeNull();
+
+        // Cloud instance with whitespace display_name still falls back to "云端执行端" in run snapshots.
+        var cloudInstanceId = Guid.NewGuid();
+        using (var scope = fixture.BeginScope())
+        {
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            db.AgentInstance.Add(new AgentInstance
+            {
+                Id = cloudInstanceId,
+                TeamId = t.Id,
+                OwnerUserId = t.Member,
+                AgentHostType = AgentHostTypes.Cloud,
+                BindingKey = $"cloud-{cloudInstanceId:N}",
+                Harness = "codex-cli",
+                DriverKey = "cloud-driver",
+                DisplayName = "   ",
+                LifecycleStatus = "Active",
+                AutoAcceptEnabled = true,
+            });
+            await db.SaveChangesAsync();
+        }
+        var loadedCloud = await t.Send(new GetAgentInstanceQuery(cloudInstanceId));
+        loadedCloud.DisplayName.ShouldBe("云端执行端");
+        using (var scope = fixture.BeginScopeAs(t.Member, t.Id))
+        {
+            var runs = scope.Resolve<IExternalAgentRunService>();
+            var cloudRun = await runs.CreateExternalAsync(
+                new AgentTask { Goal = "Cloud task", Harness = "codex-cli", AgentHostType = AgentHostTypes.Cloud },
+                t.Id, new AgentRunInstanceTarget(cloudInstanceId, t.Member));
+            var cloudSnapshot = JsonDocument.Parse(cloudRun.AgentInstanceSnapshotJson!).RootElement;
+            cloudSnapshot.GetProperty("displayName").GetString().ShouldBe("云端执行端");
+        }
     }
 }

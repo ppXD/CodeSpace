@@ -236,6 +236,8 @@ public sealed class AgentInstanceContractTests
         parsed.McpServerNames.ShouldBe(["mcp-a"]);
         AgentInstanceProfileMetadata.SummaryEquals(serialized, """{"skillNames": ["alpha", "beta"], "mcpServerNames": ["mcp-a"]}""")
             .ShouldBeTrue();
+        AgentInstanceProfileMetadata.SummaryEquals(serialized, """{"skillNames": ["beta", "alpha"], "mcpServerNames": ["mcp-a"]}""")
+            .ShouldBeTrue();
         AgentInstanceProfileMetadata.ParseSummary("{}").ShouldBeNull();
         AgentInstanceProfileMetadata.SerializeSummary(new AgentInstanceCapabilitiesSummary { SkillNames = [], McpServerNames = [] })
             .ShouldBe("{}");
@@ -248,14 +250,23 @@ public sealed class AgentInstanceContractTests
                 SkillNames = Enumerable.Range(0, AgentInstanceProfileMetadata.MaxCapabilityItems + 1).Select(i => $"s-{i}").ToArray(),
             }))
             .Kind.ShouldBe(FailureKind.Invalid);
+        Should.Throw<AgentInstanceException>(() =>
+            AgentInstanceProfileMetadata.SerializeSummary(new AgentInstanceCapabilitiesSummary
+            {
+                SkillNames = Enumerable.Repeat("dup", AgentInstanceProfileMetadata.MaxCapabilityInputItems + 1).ToArray(),
+            }))
+            .Kind.ShouldBe(FailureKind.Invalid);
     }
 
     [Theory]
     [InlineData("Member", true, "[]", false, BoardDispatchEligibility.LabelMismatch)]
+    [InlineData("Member", true, "   ", false, BoardDispatchEligibility.LabelMismatch)]
+    [InlineData("Member", true, "{not-json", false, BoardDispatchEligibility.LabelMismatch)]
     [InlineData("Member", false, "[]", true, null)]
     [InlineData("Member", true, "[\"frontend\"]", true, null)]
     [InlineData("Member", true, "[\"backend\"]", false, BoardDispatchEligibility.LabelMismatch)]
     [InlineData("Instance", true, "[]", true, null)]
+    [InlineData("Instance", true, "[\"backend\"]", false, BoardDispatchEligibility.LabelMismatch)]
     public void Board_dispatch_eligibility_enforces_require_label_match_only_for_untagged_member_dispatch(
         string dispatchMode, bool requireLabelMatch, string cardLabelsJson, bool expectedEligible, string? expectedReason)
     {
