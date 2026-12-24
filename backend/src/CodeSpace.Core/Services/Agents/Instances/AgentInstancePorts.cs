@@ -39,17 +39,30 @@ public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock
                 i.Os!, i.Model, i.LifecycleStatus, i.AutoAcceptEnabled)).SingleOrDefaultAsync(cancellationToken);
     }
 
-    public Task RecordHeartbeatAsync(AgentInstanceHeartbeatRecord record, CancellationToken cancellationToken) =>
-        db.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO agent_instance_presence (team_id, agent_instance_id, last_seen_at)
-            SELECT team_id, id, {record.ReceivedAt.ToUniversalTime()} FROM agent_instance
+    public Task RecordHeartbeatAsync(AgentInstanceHeartbeatRecord record, CancellationToken cancellationToken)
+    {
+        if (!AgentInstanceProfileMetadata.TryNormalizeDeviceLabel(record.DeviceLabel, out var deviceLabel))
+            throw AgentInstanceException.Invalid();
+        return db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO agent_instance_presence (team_id, agent_instance_id, last_seen_at, device_label)
+            SELECT team_id, id, {record.ReceivedAt.ToUniversalTime()}, {deviceLabel} FROM agent_instance
             WHERE team_id = {record.TeamId} AND id = {record.AgentInstanceId} AND lifecycle_status <> 'Revoked'
               AND EXISTS (SELECT 1 FROM team WHERE id = {record.TeamId} AND deleted_date IS NULL)
             FOR SHARE
-            ON CONFLICT (agent_instance_id) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at
+            ON CONFLICT (agent_instance_id) DO UPDATE
+              SET last_seen_at = EXCLUDED.last_seen_at,
+                  device_label = COALESCE(EXCLUDED.device_label, agent_instance_presence.device_label)
             WHERE agent_instance_presence.team_id = EXCLUDED.team_id
-              AND agent_instance_presence.last_seen_at < EXCLUDED.last_seen_at
+              AND (
+                agent_instance_presence.last_seen_at < EXCLUDED.last_seen_at
+                OR (
+                  agent_instance_presence.last_seen_at = EXCLUDED.last_seen_at
+                  AND EXCLUDED.device_label IS NOT NULL
+                  AND agent_instance_presence.device_label IS DISTINCT FROM EXCLUDED.device_label
+                )
+              )
             """, cancellationToken);
+    }
 
     public async Task<AgentInstanceEligibilityResult> CheckAsync(AgentInstanceEligibilityQuery query,
         CancellationToken cancellationToken)

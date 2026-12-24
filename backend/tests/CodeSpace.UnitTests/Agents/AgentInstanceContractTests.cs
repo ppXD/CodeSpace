@@ -293,4 +293,52 @@ public sealed class AgentInstanceContractTests
         verdict.Eligible.ShouldBe(expectedEligible);
         verdict.Reason.ShouldBe(expectedReason);
     }
+
+    [Fact]
+    public void Try_normalize_device_label_handles_null_whitespace_trim_bounds_and_nul()
+    {
+        AgentInstanceProfileMetadata.TryNormalizeDeviceLabel(null, out var nullValue).ShouldBeTrue();
+        nullValue.ShouldBeNull();
+
+        AgentInstanceProfileMetadata.TryNormalizeDeviceLabel("   ", out var blankValue).ShouldBeTrue();
+        blankValue.ShouldBeNull();
+
+        AgentInstanceProfileMetadata.TryNormalizeDeviceLabel("  MacBook (12345678)  ", out var trimmed).ShouldBeTrue();
+        trimmed.ShouldBe("MacBook (12345678)");
+
+        var max = new string('a', AgentInstanceProfileMetadata.MaxDeviceLabelLength);
+        AgentInstanceProfileMetadata.TryNormalizeDeviceLabel(max, out var maxResult).ShouldBeTrue();
+        maxResult.ShouldBe(max);
+
+        AgentInstanceProfileMetadata.TryNormalizeDeviceLabel(new string('a', AgentInstanceProfileMetadata.MaxDeviceLabelLength + 1), out var overResult).ShouldBeFalse();
+        overResult.ShouldBeNull();
+
+        AgentInstanceProfileMetadata.TryNormalizeDeviceLabel("bad\0label", out var nulResult).ShouldBeFalse();
+        nulResult.ShouldBeNull();
+    }
+
+    [Fact]
+    public void Heartbeat_notice_deserializes_optional_device_label_with_or_without_lease()
+    {
+        var idle = JsonSerializer.Deserialize<HeartbeatNotice>("{}", WsEnvelope.JsonOptions).ShouldNotBeNull();
+        idle.AgentRunId.ShouldBeNull();
+        idle.DeviceLabel.ShouldBeNull();
+
+        var idleWithLabel = JsonSerializer.Deserialize<HeartbeatNotice>(
+            """{"deviceLabel":"MacBook (deadbeef)"}""", WsEnvelope.JsonOptions).ShouldNotBeNull();
+        idleWithLabel.AgentRunId.ShouldBeNull();
+        idleWithLabel.LeaseId.ShouldBeNull();
+        idleWithLabel.LeaseGeneration.ShouldBeNull();
+        idleWithLabel.DeviceLabel.ShouldBe("MacBook (deadbeef)");
+
+        var runId = Guid.NewGuid();
+        var leaseId = Guid.NewGuid();
+        var withLease = JsonSerializer.Deserialize<HeartbeatNotice>(
+            $$$"""{"agentRunId":"{{{runId}}}","leaseId":"{{{leaseId}}}","leaseGeneration":"7","deviceLabel":"MacBook (deadbeef)"}""",
+            WsEnvelope.JsonOptions).ShouldNotBeNull();
+        withLease.AgentRunId.ShouldBe(runId);
+        withLease.LeaseId.ShouldBe(leaseId);
+        withLease.LeaseGeneration.ShouldBe(7);
+        withLease.DeviceLabel.ShouldBe("MacBook (deadbeef)");
+    }
 }

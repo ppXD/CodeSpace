@@ -9,9 +9,37 @@ public static class AgentInstanceProfileMetadata
     public const int MaxDisplayNameLength = 128;
     public const int MaxDescriptionLength = 500;
     public const int MaxHostDeviceKeyLength = 128;
+    public const int MaxDeviceLabelLength = 128;
     public const int MaxCapabilityItems = 50;
     public const int MaxCapabilityInputItems = MaxCapabilityItems * 4;
     public const int MaxCapabilityNameLength = 128;
+
+    public static bool TryNormalizeDeviceLabel(string? value, out string? normalized)
+    {
+        if (value is null)
+        {
+            normalized = null;
+            return true;
+        }
+        if (value.Contains('\0'))
+        {
+            normalized = null;
+            return false;
+        }
+        var trimmed = value.Trim();
+        if (trimmed.Length == 0)
+        {
+            normalized = null;
+            return true;
+        }
+        if (trimmed.Length > MaxDeviceLabelLength)
+        {
+            normalized = null;
+            return false;
+        }
+        normalized = trimmed;
+        return true;
+    }
 
     public static string ResolveDisplayName(
         string? displayName,
