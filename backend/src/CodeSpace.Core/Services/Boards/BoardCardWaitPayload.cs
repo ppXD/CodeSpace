@@ -35,6 +35,11 @@ public static class BoardCardWaitPayload
                 ["status"] = card?.Status.ToString(),
                 ["prUrl"] = card?.PrUrl,
                 ["deliverySummary"] = card?.DeliverySummary,
+                ["branchName"] = card?.ProducedBranch,
+                ["repositoryId"] = card?.RepositoryId,
+                ["projectId"] = card?.ProjectId,
+                ["changedFilesCount"] = card?.ChangedFilesCount,
+                ["defaultBranch"] = card?.RepositoryDefaultBranch,
                 ["timedOut"] = timedOut,
             };
 
@@ -53,6 +58,11 @@ public static class BoardCardWaitPayload
             status = card?.Status.ToString(),
             prUrl = card?.PrUrl,
             deliverySummary = card?.DeliverySummary,
+            branchName = card?.ProducedBranch,
+            repositoryId = card?.RepositoryId,
+            projectId = card?.ProjectId,
+            changedFilesCount = card?.ChangedFilesCount,
+            defaultBranch = card?.RepositoryDefaultBranch,
             timedOut,
         };
     }
@@ -151,6 +161,11 @@ public static class BoardCardWaitPayload
             ["status"] = JsonSerializer.SerializeToElement(card?.Status.ToString(), JsonOptions),
             ["prUrl"] = JsonSerializer.SerializeToElement(card?.PrUrl, JsonOptions),
             ["deliverySummary"] = JsonSerializer.SerializeToElement(card?.DeliverySummary, JsonOptions),
+            ["branchName"] = JsonSerializer.SerializeToElement(card?.ProducedBranch, JsonOptions),
+            ["repositoryId"] = JsonSerializer.SerializeToElement(card?.RepositoryId, JsonOptions),
+            ["projectId"] = JsonSerializer.SerializeToElement(card?.ProjectId, JsonOptions),
+            ["changedFilesCount"] = JsonSerializer.SerializeToElement(card?.ChangedFilesCount, JsonOptions),
+            ["defaultBranch"] = JsonSerializer.SerializeToElement(card?.RepositoryDefaultBranch, JsonOptions),
             ["timedOut"] = JsonSerializer.SerializeToElement(timedOut, JsonOptions),
         };
 

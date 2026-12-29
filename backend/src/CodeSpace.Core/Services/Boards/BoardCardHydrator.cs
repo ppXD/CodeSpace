@@ -56,6 +56,7 @@ internal static class BoardCardHydrator
         if (cards.Count == 0) return Array.Empty<BoardCardDto>();
 
         var cardIds = cards.Select(c => c.Id).Distinct().ToArray();
+        var projectIds = cards.Where(c => c.ProjectId.HasValue).Select(c => c.ProjectId!.Value).Distinct().ToList();
         var repoIds = cards.Where(c => c.RepositoryId.HasValue).Select(c => c.RepositoryId!.Value).Distinct().ToList();
         var userIds = cards.Where(c => c.AssigneeUserId.HasValue).Select(c => c.AssigneeUserId!.Value).Distinct().ToList();
         foreach (var targetUserId in cards.Where(c => c.TargetAssigneeUserId.HasValue).Select(c => c.TargetAssigneeUserId!.Value))
@@ -135,11 +136,21 @@ internal static class BoardCardHydrator
             latestEventSeqByCard = await LoadLatestEventSeqByCardAsync(db, teamId, cardIds, cancellationToken).ConfigureAwait(false);
         }
 
+        var projects = projectIds.Count == 0
+            ? new Dictionary<Guid, (string Slug, string Name)>()
+            : (await db.Project.AsNoTracking()
+                .Where(p => p.TeamId == teamId && projectIds.Contains(p.Id) && p.DeletedDate == null)
+                .Select(p => new { p.Id, p.Slug, p.Name })
+                .ToListAsync(cancellationToken).ConfigureAwait(false))
+                .ToDictionary(p => p.Id, p => (p.Slug, p.Name));
+
         var repos = repoIds.Count == 0
-            ? new Dictionary<Guid, string>()
-            : await db.Repository.AsNoTracking()
+            ? new Dictionary<Guid, (string FullPath, string DefaultBranch)>()
+            : (await db.Repository.AsNoTracking()
                 .Where(r => r.TeamId == teamId && repoIds.Contains(r.Id) && r.DeletedDate == null)
-                .ToDictionaryAsync(r => r.Id, r => r.FullPath, cancellationToken).ConfigureAwait(false);
+                .Select(r => new { r.Id, r.FullPath, r.DefaultBranch })
+                .ToListAsync(cancellationToken).ConfigureAwait(false))
+                .ToDictionary(r => r.Id, r => (r.FullPath, r.DefaultBranch));
 
         var users = userIds.Count == 0
             ? new Dictionary<Guid, string>()
@@ -217,6 +228,11 @@ internal static class BoardCardHydrator
                 && matchingRun != null && !matchingRun.AgentDefinitionId.HasValue
                 ? matchingRun : null;
 
+            var hasProject = c.ProjectId.HasValue && projects.TryGetValue(c.ProjectId.Value, out var projectInfo);
+            var hasRepo = c.RepositoryId.HasValue && repos.TryGetValue(c.RepositoryId.Value, out var repoInfo);
+            projectInfo = hasProject ? projects[c.ProjectId!.Value] : default;
+            repoInfo = hasRepo ? repos[c.RepositoryId!.Value] : default;
+
             return new BoardCardDto
             {
                 Id = c.Id,
@@ -232,8 +248,14 @@ internal static class BoardCardHydrator
                 SourceId = c.SourceId,
                 SourceUrl = c.SourceUrl,
                 SplitBatchId = c.SplitBatchId,
+                ProjectId = c.ProjectId,
+                ProjectSlug = hasProject ? projectInfo.Slug : null,
+                ProjectName = hasProject ? projectInfo.Name : null,
                 RepositoryId = c.RepositoryId,
-                RepositoryFullPath = c.RepositoryId.HasValue ? repos.GetValueOrDefault(c.RepositoryId.Value) : null,
+                RepositoryFullPath = hasRepo ? repoInfo.FullPath : null,
+                RepositoryDefaultBranch = hasRepo ? repoInfo.DefaultBranch : null,
+                ProducedBranch = c.ProducedBranch,
+                ChangedFilesCount = c.ChangedFilesCount,
                 PrUrl = c.PrUrl,
                 DeliverySummary = c.DeliverySummary,
                 AssigneeUserId = c.AssigneeUserId,

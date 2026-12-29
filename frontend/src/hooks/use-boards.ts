@@ -15,6 +15,7 @@ import {
   type CreateBoardGroupInput,
   type CreateBoardInput,
   type DispatchBoardCardInput,
+  type OpenBoardCardPullRequestInput,
   type ReturnBoardCardReviewInput,
   type UpdateBoardCardInput,
   type UpdateBoardGroupInput,
@@ -664,6 +665,11 @@ export function useBoardMutations() {
     closeCardDispatch: useMutation({
       mutationFn: ({ cardId, input }: { cardId: string; input: CloseBoardCardDispatchInput }) =>
         boardsApi.closeCardDispatch(cardId, input),
+      onSuccess: () => onCardDispatchChanged(),
+    }),
+    openCardPullRequest: useMutation({
+      mutationFn: ({ cardId, input }: { cardId: string; input?: OpenBoardCardPullRequestInput }) =>
+        boardsApi.openCardPullRequest(cardId, input),
       onSuccess: () => onCardDispatchChanged(),
     }),
   };

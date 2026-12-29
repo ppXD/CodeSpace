@@ -434,6 +434,7 @@ public sealed class AgentInstanceWsMiddleware
             "RunProgress" => await service.ReportProgressAsync(instance, Read<ReportProgressCommand>(), cancellationToken),
             "RunCompleted" => await service.CompleteAsync(instance, Read<CompleteRunCommand>(), cancellationToken),
             "Reconcile" => await service.ReconcileReconnectAsync(instance, Read<ReconcileReconnectCommand>(), cancellationToken),
+            "OpenPullRequest" => await service.OpenPullRequestAsync(instance, Read<OpenPullRequestCommand>(), cancellationToken),
             _ => throw new JsonException()
         };
         var responseType = frame.Type == "GrantStart" && result is GrantStartResult { Error: null } ? "StartGranted" : frame.Type + "Ack";

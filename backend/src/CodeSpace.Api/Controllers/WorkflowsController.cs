@@ -24,6 +24,22 @@ public class WorkflowsController : ControllerBase
         return Ok(result);
     }
 
+    /// <summary>Backend-managed catalog of preset workflow templates.</summary>
+    [HttpGet("templates")]
+    public async Task<IActionResult> ListTemplates([FromQuery] ListWorkflowTemplatesQuery query, CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(query, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
+
+    /// <summary>Instantiate a preset workflow template into a new team workflow.</summary>
+    [HttpPost("from-template")]
+    public async Task<IActionResult> CreateFromTemplate([FromBody] CreateWorkflowFromTemplateCommand command, CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send(command, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
+
     /// <summary>
     /// Read a single workflow by a URL reference — its GUID (legacy link) or team-unique slug
     /// (canonical clean URL, e.g. <c>/api/workflows/nightly-audit</c>). The response carries the

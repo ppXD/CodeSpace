@@ -386,4 +386,29 @@ describe("BoardColumns", () => {
     });
     expect(tile).not.toHaveAttribute("data-just-claimed");
   });
+
+  it("renders optional project badge, produced branch, and changed files count chips", () => {
+    render(
+      <BoardColumns
+        cards={[
+          makeCard({
+            id: "c-meta",
+            cardNumber: 55,
+            title: "Ship Phase 1",
+            status: "PendingReview",
+            projectName: "Solar",
+            projectSlug: "solar",
+            producedBranch: "codespace/card-55",
+            changedFilesCount: 3,
+          }),
+        ]}
+        selectedCardId={null}
+        onSelectCard={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("Solar")).toBeInTheDocument();
+    expect(screen.getByText("codespace/card-55")).toBeInTheDocument();
+    expect(screen.getByText("3 files")).toBeInTheDocument();
+  });
 });

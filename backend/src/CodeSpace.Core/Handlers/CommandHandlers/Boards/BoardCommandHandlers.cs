@@ -1,8 +1,10 @@
+using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Services.Boards;
 using CodeSpace.Core.Services.Identity;
 using CodeSpace.Messages.Commands.Boards;
 using CodeSpace.Messages.Dtos.Boards;
 using MediatR;
+using Microsoft.EntityFrameworkCore;
 
 namespace CodeSpace.Core.Handlers.CommandHandlers.Boards;
 
@@ -56,6 +58,7 @@ public sealed class CreateBoardCommandHandler : IRequestHandler<CreateBoardComma
         _service.CreateBoardAsync(_team.Id!.Value, new CreateBoardInput
         {
             GroupId = request.GroupId,
+            ProjectId = request.ProjectId,
             Name = request.Name,
             Description = request.Description,
             DefaultCompletionPolicy = request.DefaultCompletionPolicy,
@@ -73,6 +76,8 @@ public sealed class UpdateBoardCommandHandler : IRequestHandler<UpdateBoardComma
     public Task<BoardSummary> Handle(UpdateBoardCommand request, CancellationToken ct) =>
         _service.UpdateBoardAsync(_team.Id!.Value, request.BoardId, new UpdateBoardInput
         {
+            ProjectId = request.ProjectId,
+            ProjectIdProvided = request.ProjectIdProvided,
             Name = request.Name,
             NameProvided = request.NameProvided,
             Description = request.Description,
@@ -123,6 +128,7 @@ public sealed class CreateBoardCardCommandHandler : IRequestHandler<CreateBoardC
             Labels = request.Labels,
             SplitMode = "single",
             CompletionPolicyOverride = request.CompletionPolicyOverride,
+            ProjectId = request.ProjectId,
             RepositoryId = request.RepositoryId,
             AssigneeUserId = request.AssigneeUserId,
         }, actor, ct).ConfigureAwait(false);
@@ -150,6 +156,7 @@ public sealed class CreateAndDispatchBoardCardCommandHandler : IRequestHandler<C
                 Labels = request.Labels,
                 SplitMode = "single",
                 CompletionPolicyOverride = request.CompletionPolicyOverride,
+                ProjectId = request.ProjectId,
                 RepositoryId = request.RepositoryId,
                 AssigneeUserId = request.AssigneeUserId,
             },
@@ -201,6 +208,8 @@ public sealed class UpdateBoardCardCommandHandler : IRequestHandler<UpdateBoardC
             Title = request.Title,
             DescriptionMd = request.DescriptionMd,
             Labels = request.Labels,
+            ProjectId = request.ProjectId,
+            ClearProject = request.ProjectIdProvided && !request.ProjectId.HasValue,
             RepositoryId = request.RepositoryId,
             ClearRepository = request.RepositoryIdProvided && !request.RepositoryId.HasValue,
             PrUrl = request.PrUrl,
@@ -351,4 +360,74 @@ public sealed class CloseBoardCardDispatchCommandHandler : IRequestHandler<Close
             Reason = request.Reason,
             ReturnToPending = request.ReturnToPending,
         }, ct);
+}
+
+public sealed class OpenBoardCardPullRequestCommandHandler : IRequestHandler<OpenBoardCardPullRequestCommand, OpenBoardCardPullRequestResult>
+{
+    private readonly IBoardPullRequestService _pullRequests;
+    private readonly ICurrentTeam _team;
+    private readonly ICurrentUser _user;
+    private readonly CodeSpaceDbContext _db;
+
+    public OpenBoardCardPullRequestCommandHandler(
+        IBoardPullRequestService pullRequests,
+        ICurrentTeam team,
+        ICurrentUser user,
+        CodeSpaceDbContext db)
+    {
+        _pullRequests = pullRequests;
+        _team = team;
+        _user = user;
+        _db = db;
+    }
+
+    public async Task<OpenBoardCardPullRequestResult> Handle(OpenBoardCardPullRequestCommand request, CancellationToken ct)
+    {
+        var teamId = _team.Id!.Value;
+        var sourceBranch = request.SourceBranch?.Trim();
+        var title = request.Title?.Trim();
+
+        if (string.IsNullOrEmpty(sourceBranch) || string.IsNullOrEmpty(title))
+        {
+            var card = await (
+                    from c in _db.BoardCard.AsNoTracking()
+                    join b in _db.Board.AsNoTracking() on c.BoardId equals b.Id
+                    join g in _db.BoardGroup.AsNoTracking() on b.GroupId equals g.Id
+                    where c.Id == request.CardId
+                          && c.TeamId == teamId
+                          && c.DeletedDate == null
+                          && b.DeletedDate == null
+                          && g.DeletedDate == null
+                    select new { c.ProducedBranch, c.Title })
+                .FirstOrDefaultAsync(ct)
+                .ConfigureAwait(false)
+                ?? throw BoardException.NotFound("未找到看板卡片。");
+
+            if (string.IsNullOrEmpty(sourceBranch))
+                sourceBranch = card.ProducedBranch?.Trim();
+            if (string.IsNullOrEmpty(title))
+                title = card.Title?.Trim();
+        }
+
+        if (string.IsNullOrEmpty(sourceBranch))
+            throw BoardException.Invalid("卡片尚未记录产出分支，请显式指定 sourceBranch。");
+        if (string.IsNullOrEmpty(title))
+            throw BoardException.Invalid("PR 标题不能为空。");
+
+        var actorUserId = _user.Id;
+        var actorLabel = string.IsNullOrWhiteSpace(_user.Name) ? "user" : _user.Name.Trim();
+
+        return await _pullRequests.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = request.CardId,
+            SourceBranch = sourceBranch,
+            TargetBranch = request.TargetBranch,
+            Title = title,
+            Body = request.Body,
+            Draft = request.Draft,
+            ActorUserId = actorUserId,
+            ActorLabel = actorLabel,
+        }, ct).ConfigureAwait(false);
+    }
 }

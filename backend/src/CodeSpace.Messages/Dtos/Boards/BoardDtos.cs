@@ -25,6 +25,9 @@ public sealed record BoardSummary
     public required Guid GroupId { get; init; }
     public required string GroupSlug { get; init; }
     public required string GroupName { get; init; }
+    public Guid? ProjectId { get; init; }
+    public string? ProjectSlug { get; init; }
+    public string? ProjectName { get; init; }
     public required string Slug { get; init; }
     public required string Name { get; init; }
     public string? Description { get; init; }
@@ -72,8 +75,14 @@ public sealed record BoardCardDto
     public string? SourceId { get; init; }
     public string? SourceUrl { get; init; }
     public Guid? SplitBatchId { get; init; }
+    public Guid? ProjectId { get; init; }
+    public string? ProjectSlug { get; init; }
+    public string? ProjectName { get; init; }
     public Guid? RepositoryId { get; init; }
     public string? RepositoryFullPath { get; init; }
+    public string? RepositoryDefaultBranch { get; init; }
+    public string? ProducedBranch { get; init; }
+    public int? ChangedFilesCount { get; init; }
     public string? PrUrl { get; init; }
     public string? DeliverySummary { get; init; }
     public Guid? AssigneeUserId { get; init; }

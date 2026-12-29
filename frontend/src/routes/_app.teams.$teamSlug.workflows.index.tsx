@@ -3,9 +3,10 @@ import { createFileRoute, useNavigate } from "@tanstack/react-router";
 
 import { Ic } from "@/_imported/ai-code-space/icons";
 import { ApiError } from "@/api/request";
+import type { CreateWorkflowFromTemplateInput, CreateWorkflowFromTemplateResult } from "@/api/workflows";
 import { useConfirm } from "@/components/dialog/dialog-context";
 import { AddWorkflowModal } from "@/components/workflows/AddWorkflowModal";
-import { useCreateEmptyWorkflow, useCreateWorkflowFromTask, useCreateWorkflowFromTemplate, WORKFLOW_TEMPLATES, type WorkflowTemplate } from "@/hooks/use-workflow-templates";
+import { useCreateEmptyWorkflow, useCreateWorkflowFromTask, useCreateWorkflowFromTemplate, useWorkflowTemplates } from "@/hooks/use-workflow-templates";
 import { useDeleteWorkflow, useSetWorkflowEnabled, useWorkflows } from "@/hooks/use-workflows";
 
 /**
@@ -22,6 +23,7 @@ function WorkflowsListPage() {
   const { teamSlug } = Route.useParams();
   const navigate = useNavigate();
   const workflows = useWorkflows();
+  const templates = useWorkflowTemplates();
   const setEnabled = useSetWorkflowEnabled();
   const remove = useDeleteWorkflow();
   const createEmpty = useCreateEmptyWorkflow();
@@ -29,6 +31,7 @@ function WorkflowsListPage() {
   const fromTemplate = useCreateWorkflowFromTemplate();
   const confirm = useConfirm();
   const [addOpen, setAddOpen] = useState(false);
+  const [templateError, setTemplateError] = useState<string | null>(null);
 
   const rows = workflows.data ?? [];
   const creating = createEmpty.isPending || fromTask.isPending || fromTemplate.isPending;
@@ -50,11 +53,27 @@ function WorkflowsListPage() {
     });
   };
 
-  const handleTemplate = async (template: WorkflowTemplate) => {
-    const result = await fromTemplate.mutateAsync(template);
+  const handleTemplate = async (input: CreateWorkflowFromTemplateInput): Promise<CreateWorkflowFromTemplateResult | void> => {
+    setTemplateError(null);
+    try {
+      const result = await fromTemplate.mutateAsync(input);
+      if (result.externalTriggerSamplePayload != null) {
+        return result;
+      }
+      navigate({
+        to: "/teams/$teamSlug/workflows/$workflowSlug",
+        params: { teamSlug, workflowSlug: result.slug || result.id },
+      });
+    } catch (e) {
+      setTemplateError(e instanceof ApiError ? e.message : "Couldn't create workflow from template.");
+      throw e;
+    }
+  };
+
+  const handleOpenCreatedWorkflow = (result: CreateWorkflowFromTemplateResult) => {
     navigate({
       to: "/teams/$teamSlug/workflows/$workflowSlug",
-      params: { teamSlug, workflowSlug: result.id },
+      params: { teamSlug, workflowSlug: result.slug || result.id },
     });
   };
 
@@ -208,12 +227,20 @@ function WorkflowsListPage() {
 
       {addOpen && (
         <AddWorkflowModal
-          templates={WORKFLOW_TEMPLATES}
+          templates={templates.data ?? []}
+          templatesLoading={templates.isLoading}
+          templatesError={templates.error instanceof ApiError ? templates.error.message : templates.error ? "Couldn't load templates." : null}
           pending={creating}
+          error={templateError}
           onBlank={handleAdd}
           onTask={handleTask}
           onTemplate={handleTemplate}
-          onClose={() => setAddOpen(false)}
+          onClearError={() => setTemplateError(null)}
+          onOpenWorkflow={handleOpenCreatedWorkflow}
+          onClose={() => {
+            setTemplateError(null);
+            setAddOpen(false);
+          }}
         />
       )}
     </section>

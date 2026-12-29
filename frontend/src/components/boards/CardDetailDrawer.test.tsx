@@ -14,6 +14,8 @@ const confirmCardReviewMutate = vi.fn();
 const returnCardReviewMutate = vi.fn();
 const updateCardMutate = vi.fn();
 const archiveCardMutate = vi.fn();
+const openCardPullRequestMutate = vi.fn();
+const openCardPullRequestState = { isPending: false };
 const permissionsState = { canWrite: true };
 const detailState: {
   data?: { card: BoardCardDto; timeline: BoardCardEventDto[] };
@@ -39,6 +41,7 @@ vi.mock("@/hooks/use-boards", () => ({
     returnCardReview: { mutateAsync: returnCardReviewMutate, isPending: false },
     updateCard: { mutateAsync: updateCardMutate, isPending: false },
     archiveCard: { mutateAsync: archiveCardMutate, isPending: false },
+    openCardPullRequest: { mutateAsync: openCardPullRequestMutate, isPending: openCardPullRequestState.isPending },
     createAndDispatchCard: { mutateAsync: vi.fn(), isPending: false },
   }),
 }));
@@ -109,6 +112,8 @@ describe("CardDetailDrawer", () => {
     returnCardReviewMutate.mockReset();
     updateCardMutate.mockReset();
     archiveCardMutate.mockReset();
+    openCardPullRequestMutate.mockReset();
+    openCardPullRequestState.isPending = false;
     capturedStreamOnEvent = null;
     mockStreamLive = false;
   });
@@ -329,7 +334,7 @@ describe("CardDetailDrawer", () => {
     expect(detailRefetch).toHaveBeenCalledTimes(2);
   });
 
-  it.each(["Failed", "Cancelled", "ForceReleased", "ReleasedBeforeStart"])(
+  it.each(["Failed", "Cancelled", "ForceReleased", "ReleasedBeforeStart", "PullRequestOpened"])(
     "refreshes the card when a %s event arrives over SSE",
     (eventType) => {
       mockStreamLive = true;
@@ -685,6 +690,105 @@ describe("CardDetailDrawer", () => {
     }
 
     expect(detailRefetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("shows project, produced branch, changed files count, and triggers Create PR fallback when missing prUrl", async () => {
+    openCardPullRequestMutate.mockResolvedValueOnce({
+      prUrl: "https://github.com/acme/web/pull/99",
+      number: 99,
+      targetBranch: "main",
+      sourceBranch: "codespace/card-7",
+      reused: false,
+    });
+    detailState.data = {
+      card: makeCard({
+        projectId: "proj-1",
+        projectSlug: "solar",
+        projectName: "Solar",
+        repositoryId: "repo-1",
+        repositoryFullPath: "acme/web",
+        repositoryDefaultBranch: "main",
+        producedBranch: "codespace/card-7",
+        changedFilesCount: 4,
+        prUrl: null,
+      }),
+      timeline: [],
+    };
+    renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+
+    expect(screen.getByText("Solar")).toBeInTheDocument();
+    expect(screen.getByText("codespace/card-7")).toBeInTheDocument();
+    expect(screen.getByText("4 files")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Create PR/i }));
+    await waitFor(() => {
+      expect(openCardPullRequestMutate).toHaveBeenCalledWith({ cardId: "card-1" });
+    });
+    expect(await screen.findByText(/PR #99/i)).toBeInTheDocument();
+  });
+
+  it("hides Create PR button when prUrl already exists or repositoryId is missing, and displays server errors verbatim", async () => {
+    detailState.data = {
+      card: makeCard({ repositoryId: "repo-1", producedBranch: "codespace/card-7", prUrl: "https://github.com/acme/web/pull/1" }),
+      timeline: [],
+    };
+    const v1 = renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /Create PR/i })).toBeNull();
+    v1.unmount();
+
+    detailState.data = {
+      card: makeCard({ repositoryId: null, producedBranch: "codespace/card-7", prUrl: null }),
+      timeline: [],
+    };
+    const v2 = renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /Create PR/i })).toBeNull();
+    v2.unmount();
+
+    openCardPullRequestMutate.mockRejectedValueOnce(new ApiError(403, "forbidden", "仓库凭据缺少 PR 写权限，请在设置中更新凭据。"));
+    detailState.data = {
+      card: makeCard({ repositoryId: "repo-1", producedBranch: "codespace/card-7", prUrl: null }),
+      timeline: [],
+    };
+    renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /Create PR/i }));
+    expect(await screen.findByText("仓库凭据缺少 PR 写权限，请在设置中更新凭据。")).toBeInTheDocument();
+  });
+
+  it("isolates in-flight Create PR state and stale completions when switching cardId without unmounting", async () => {
+    let resolveCardA!: (val: { prUrl: string; number: number; targetBranch: string; sourceBranch: string; reused: boolean }) => void;
+    openCardPullRequestMutate.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveCardA = resolve; }),
+    );
+
+    const cardA = makeCard({ id: "card-a", cardNumber: 1, repositoryId: "repo-1", producedBranch: "codespace/card-a", prUrl: null });
+    const cardB = makeCard({ id: "card-b", cardNumber: 2, repositoryId: "repo-1", producedBranch: "codespace/card-b", prUrl: null });
+
+    detailState.data = { card: cardA, timeline: [] };
+    const { rerender } = renderDrawer(<CardDetailDrawer cardId="card-a" onClose={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Create PR/i }));
+    expect(screen.getByRole("button", { name: /Creating PR…/i })).toBeDisabled();
+
+    // Switch drawer to card-b while card-a request is still in flight
+    detailState.data = { card: cardB, timeline: [] };
+    rerender(<CardDetailDrawer cardId="card-b" onClose={vi.fn()} />);
+
+    const cardBButton = screen.getByRole("button", { name: /^Create PR$/i });
+    expect(cardBButton).not.toBeDisabled();
+
+    // Card A resolves late — must NOT overwrite card B's banner or trigger refetch
+    await act(async () => {
+      resolveCardA({
+        prUrl: "https://github.com/acme/web/pull/101",
+        number: 101,
+        targetBranch: "main",
+        sourceBranch: "codespace/card-a",
+        reused: false,
+      });
+    });
+
+    expect(screen.queryByText(/PR #101/i)).toBeNull();
+    expect(detailRefetch).not.toHaveBeenCalled();
   });
 });
 

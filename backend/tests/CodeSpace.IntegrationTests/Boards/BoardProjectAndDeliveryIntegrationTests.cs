@@ -1,0 +1,356 @@
+using System.Text.Json;
+using Autofac;
+using CodeSpace.Core.Persistence.Db;
+using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Core.Services.Agents.Dispatch;
+using CodeSpace.Core.Services.Agents.Instances;
+using CodeSpace.Core.Services.Boards;
+using CodeSpace.IntegrationTests.Infrastructure;
+using CodeSpace.Messages.Agents;
+using CodeSpace.Messages.Commands.Agents;
+using CodeSpace.Messages.Commands.Boards;
+using CodeSpace.Messages.Enums;
+using CodeSpace.Messages.Failures;
+using MediatR;
+using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using Shouldly;
+
+namespace CodeSpace.IntegrationTests.Boards;
+
+[Collection(PostgresCollection.Name)]
+[Trait("Category", "Integration")]
+public sealed class BoardProjectAndDeliveryIntegrationTests
+{
+    private readonly PostgresFixture _fixture;
+
+    public BoardProjectAndDeliveryIntegrationTests(PostgresFixture fixture)
+    {
+        _fixture = fixture;
+    }
+
+    [Fact]
+    public async Task Migration_0269_supports_board_project_resolution_and_delivery_field_writeback()
+    {
+        var (teamId, ownerId, projectId, otherProjectId, repoId) = await SeedTeamProjectsAndRepoAsync();
+
+        Guid boardWithDefaultId;
+        Guid boardNoDefaultId;
+        Guid inferredCardId;
+
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var boards = scope.Resolve<IBoardService>();
+            var group = await boards.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "ProjInt" }, ownerId, CancellationToken.None);
+
+            var boardWithDefault = await boards.CreateBoardAsync(teamId, new CreateBoardInput
+            {
+                GroupId = group.Id,
+                Name = "Default Project Board",
+                ProjectId = projectId,
+                DefaultCompletionPolicy = BoardCompletionPolicy.ExternalConfirm,
+            }, ownerId, CancellationToken.None);
+            boardWithDefaultId = boardWithDefault.Id;
+            boardWithDefault.ProjectId.ShouldBe(projectId);
+            boardWithDefault.ProjectSlug.ShouldNotBeNullOrWhiteSpace();
+            boardWithDefault.ProjectName.ShouldBe("Alpha Project");
+
+            var boardNoDefault = await boards.CreateBoardAsync(teamId, new CreateBoardInput
+            {
+                GroupId = group.Id,
+                Name = "Open Board",
+                DefaultCompletionPolicy = BoardCompletionPolicy.ExternalConfirm,
+            }, ownerId, CancellationToken.None);
+            boardNoDefaultId = boardNoDefault.Id;
+
+            // Unique active project linked to repoId is inferred automatically
+            var created = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+            {
+                BoardId = boardNoDefaultId,
+                Title = "Infer project card",
+                RepositoryId = repoId,
+                SplitMode = "single",
+            }, BoardActor.User(ownerId, "Owner"), CancellationToken.None);
+            inferredCardId = created.Card.Id;
+            created.Card.ProjectId.ShouldBe(projectId);
+            created.Card.ProjectName.ShouldBe("Alpha Project");
+            created.Card.RepositoryDefaultBranch.ShouldBe("develop");
+
+            // Mismatched (otherProjectId, repoId) is rejected with Invalid
+            var mismatchEx = await Should.ThrowAsync<BoardException>(() => boards.CreateCardAsync(teamId, new CreateBoardCardInput
+            {
+                BoardId = boardWithDefaultId,
+                Title = "Mismatch card",
+                ProjectId = otherProjectId,
+                RepositoryId = repoId,
+                SplitMode = "single",
+            }, BoardActor.User(ownerId, "Owner"), CancellationToken.None));
+            mismatchEx.Kind.ShouldBe(FailureKind.Invalid);
+        }
+
+        // Dispatch to an instance and complete with branchName + changedFilesCount
+        var instance = await RegisterInstanceAsync(teamId, ownerId, repoId);
+        Guid reqId;
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var dispatched = await scope.Resolve<IMediator>().Send(new DispatchBoardCardCommand
+            {
+                CardId = inferredCardId,
+                TargetMode = AgentDispatchTargetModes.Instance,
+                TargetAgentInstanceId = instance.AgentInstanceId,
+                DispatchTimeoutSeconds = 600,
+            });
+            reqId = dispatched.ExecutionRequestId;
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IAgentDispatchService>();
+            var claimed = await dispatch.ClaimAsync(instance, new ClaimDispatchCommand(reqId, Guid.NewGuid(), AgentClaimModes.Auto));
+            claimed.Error.ShouldBeNull();
+            var lease = claimed.Lease.ShouldNotBeNull();
+            (await dispatch.GrantStartAsync(instance, new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration))).Error.ShouldBeNull();
+            (await dispatch.MarkStartedAsync(instance, new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "ext-0269"))).Error.ShouldBeNull();
+            var completed = await dispatch.CompleteAsync(instance, new CompleteRunCommand(
+                lease.AgentRunId,
+                lease.LeaseId,
+                lease.LeaseGeneration,
+                AgentRunStatus.Succeeded,
+                JsonSerializer.SerializeToElement(new
+                {
+                    summary = "Implemented task",
+                    outcome = "completed",
+                    prUrl = $"https://github.com/acme/proj-{repoId:N}/pull/99",
+                    branchName = "codespace/task-0269",
+                    changedFilesCount = 5,
+                })));
+            completed.Error.ShouldBeNull();
+
+            await scope.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync(CancellationToken.None);
+        }
+
+        // Verify writeback persisted in DB and hydrated on read
+        using (var scope = _fixture.BeginScope())
+        {
+            var hydrated = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, inferredCardId, CancellationToken.None)).ShouldNotBeNull();
+            hydrated.Status.ShouldBe(BoardCardStatus.PendingReview);
+            hydrated.ProducedBranch.ShouldBe("codespace/task-0269");
+            hydrated.ChangedFilesCount.ShouldBe(5);
+            hydrated.PrUrl.ShouldBe($"https://github.com/acme/proj-{repoId:N}/pull/99");
+            hydrated.RepositoryDefaultBranch.ShouldBe("develop");
+
+            // Negative changed_files_count must be rejected by DB CHECK constraint ck_board_card_changed_files_count
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            await Should.ThrowAsync<PostgresException>(() =>
+                db.Database.ExecuteSqlInterpolatedAsync(
+                    $"UPDATE board_card SET changed_files_count = -1 WHERE id = {inferredCardId}"));
+        }
+
+        // Subsequent failed/released run carrying null/empty branchName and null changedFilesCount must NOT overwrite existing values
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            await scope.Resolve<IMediator>().Send(new ReturnBoardCardReviewCommand
+            {
+                CardId = inferredCardId,
+                ExpectedAssignmentRevision = 1,
+                ExpectedDeliveredAt = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, inferredCardId, CancellationToken.None))!.DeliveredAt,
+                Reason = "Need polish",
+            });
+        }
+
+        Guid reqId2;
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var dispatched = await scope.Resolve<IMediator>().Send(new DispatchBoardCardCommand
+            {
+                CardId = inferredCardId,
+                TargetMode = AgentDispatchTargetModes.Instance,
+                TargetAgentInstanceId = instance.AgentInstanceId,
+                DispatchTimeoutSeconds = 600,
+            });
+            reqId2 = dispatched.ExecutionRequestId;
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IAgentDispatchService>();
+            var claimed = await dispatch.ClaimAsync(instance, new ClaimDispatchCommand(reqId2, Guid.NewGuid(), AgentClaimModes.Auto));
+            var lease = claimed.Lease.ShouldNotBeNull();
+            (await dispatch.GrantStartAsync(instance, new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration))).Error.ShouldBeNull();
+            (await dispatch.MarkStartedAsync(instance, new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "ext-0269-2"))).Error.ShouldBeNull();
+            (await dispatch.CompleteAsync(instance, new CompleteRunCommand(
+                lease.AgentRunId,
+                lease.LeaseId,
+                lease.LeaseGeneration,
+                AgentRunStatus.Failed,
+                JsonSerializer.SerializeToElement(new
+                {
+                    summary = "Blocked with empty branch",
+                    outcome = "blocked",
+                    branchName = "   ",
+                })))).Error.ShouldBeNull();
+
+            await scope.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync(CancellationToken.None);
+
+            var afterFailure = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, inferredCardId, CancellationToken.None)).ShouldNotBeNull();
+            afterFailure.Status.ShouldBe(BoardCardStatus.PendingDispatch);
+            afterFailure.ProducedBranch.ShouldBe("codespace/task-0269");
+            afterFailure.ChangedFilesCount.ShouldBe(5);
+        }
+
+        // Round 3: failed run carrying a NEW non-blank branchName with null changedFilesCount must replace BOTH fields atomically (no mixed-round leakage)
+        Guid reqId3;
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var dispatched = await scope.Resolve<IMediator>().Send(new DispatchBoardCardCommand
+            {
+                CardId = inferredCardId,
+                TargetMode = AgentDispatchTargetModes.Instance,
+                TargetAgentInstanceId = instance.AgentInstanceId,
+                DispatchTimeoutSeconds = 600,
+            });
+            reqId3 = dispatched.ExecutionRequestId;
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IAgentDispatchService>();
+            var claimed = await dispatch.ClaimAsync(instance, new ClaimDispatchCommand(reqId3, Guid.NewGuid(), AgentClaimModes.Auto));
+            var lease = claimed.Lease.ShouldNotBeNull();
+            (await dispatch.GrantStartAsync(instance, new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration))).Error.ShouldBeNull();
+            (await dispatch.MarkStartedAsync(instance, new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "ext-0269-3"))).Error.ShouldBeNull();
+            (await dispatch.CompleteAsync(instance, new CompleteRunCommand(
+                lease.AgentRunId,
+                lease.LeaseId,
+                lease.LeaseGeneration,
+                AgentRunStatus.Failed,
+                JsonSerializer.SerializeToElement(new
+                {
+                    summary = "Blocked on new branch without file count",
+                    outcome = "blocked",
+                    branchName = "  codespace/wip-b  ",
+                })))).Error.ShouldBeNull();
+
+            await scope.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync(CancellationToken.None);
+
+            var afterNewBranchFailure = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, inferredCardId, CancellationToken.None)).ShouldNotBeNull();
+            afterNewBranchFailure.Status.ShouldBe(BoardCardStatus.PendingDispatch);
+            afterNewBranchFailure.ProducedBranch.ShouldBe("codespace/wip-b");
+            afterNewBranchFailure.ChangedFilesCount.ShouldBeNull();
+        }
+    }
+
+    private async Task<(Guid TeamId, Guid OwnerId, Guid ProjectId, Guid OtherProjectId, Guid RepoId)> SeedTeamProjectsAndRepoAsync()
+    {
+        var teamId = Guid.NewGuid();
+        var ownerId = Guid.NewGuid();
+        var projectId = Guid.NewGuid();
+        var otherProjectId = Guid.NewGuid();
+        var providerInstanceId = Guid.NewGuid();
+        var repoId = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+
+        using var scope = _fixture.BeginScope();
+        var db = scope.Resolve<CodeSpaceDbContext>();
+        db.User.Add(new User
+        {
+            Id = ownerId,
+            Email = $"proj-0269-{ownerId:N}@example.test",
+            Name = "Owner",
+            CreatedBy = ownerId,
+            LastModifiedBy = ownerId,
+        });
+        db.Team.Add(new Team
+        {
+            Id = teamId,
+            Slug = $"proj-0269-{teamId:N}",
+            Name = "Project 0269 Team",
+            CreatedBy = ownerId,
+            LastModifiedBy = ownerId,
+        });
+        db.TeamMembership.Add(new TeamMembership
+        {
+            Id = Guid.NewGuid(),
+            TeamId = teamId,
+            UserId = ownerId,
+            Role = TeamRole.Owner,
+        });
+        db.Project.Add(new Project
+        {
+            Id = projectId,
+            TeamId = teamId,
+            Slug = $"alpha-{projectId:N}"[..24],
+            Name = "Alpha Project",
+            CreatedDate = now,
+            CreatedBy = ownerId,
+            LastModifiedDate = now,
+            LastModifiedBy = ownerId,
+        });
+        db.Project.Add(new Project
+        {
+            Id = otherProjectId,
+            TeamId = teamId,
+            Slug = $"beta-{otherProjectId:N}"[..24],
+            Name = "Beta Project",
+            CreatedDate = now,
+            CreatedBy = ownerId,
+            LastModifiedDate = now,
+            LastModifiedBy = ownerId,
+        });
+        db.ProviderInstance.Add(new ProviderInstance
+        {
+            Id = providerInstanceId,
+            TeamId = teamId,
+            Provider = ProviderKind.GitHub,
+            DisplayName = "github-0269",
+            BaseUrl = "https://github.com",
+            CreatedBy = ownerId,
+            LastModifiedBy = ownerId,
+        });
+        db.Repository.Add(new Repository
+        {
+            Id = repoId,
+            TeamId = teamId,
+            ProviderInstanceId = providerInstanceId,
+            ExternalId = $"ext-{repoId:N}",
+            NamespacePath = "acme",
+            FullPath = $"acme/proj-{repoId:N}",
+            Name = "proj-repo",
+            DefaultBranch = "develop",
+            WebUrl = $"https://github.com/acme/proj-{repoId:N}",
+            CreatedBy = ownerId,
+            LastModifiedBy = ownerId,
+        });
+        db.ProjectRepository.Add(new ProjectRepository
+        {
+            TeamId = teamId,
+            ProjectId = projectId,
+            RepositoryId = repoId,
+            CreatedDate = now,
+            CreatedBy = ownerId,
+            LastModifiedDate = now,
+            LastModifiedBy = ownerId,
+        });
+        await db.SaveChangesAsync();
+        return (teamId, ownerId, projectId, otherProjectId, repoId);
+    }
+
+    private async Task<AuthenticatedAgentInstance> RegisterInstanceAsync(Guid teamId, Guid ownerId, Guid repoId)
+    {
+        using var scope = _fixture.BeginScopeAs(ownerId, teamId);
+        var mediator = scope.Resolve<IMediator>();
+        var binding = await mediator.Send(new RegisterAgentInstanceCommand
+        {
+            HostAppId = "codex",
+            HostAppName = "Codex",
+            BindingKey = $"binding-{Guid.NewGuid():N}",
+            Os = "linux",
+            Harness = "codex-cli",
+            RepositoryIds = [repoId],
+            AutoAcceptEnabled = true,
+        });
+        await mediator.Send(new ReplaceAgentInstanceGrantsCommand(binding.InstanceId, 1, [repoId]));
+        return (await scope.Resolve<IAgentInstanceAuthVerifier>().VerifyTokenAsync(binding.RawToken!, CancellationToken.None))
+            .ShouldNotBeNull();
+    }
+}

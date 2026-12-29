@@ -203,8 +203,11 @@ function BoardCardTile({
     && pendingResolution.state !== "expired"
       ? RETURNED_DISPATCH_CHIP_LABELS[pendingResolution.state] ?? null
       : null;
+  const projectLabel = card.projectName ?? card.projectSlug ?? null;
+  const hasChangedFiles = card.changedFilesCount != null;
   const hasFooter = showActiveAgent || showHistoricalAgent || showPrTag || showDone || showQueuedAgent
-    || showAwaitingClaim || dispatchExpired || Boolean(returnedChip) || showArchived;
+    || showAwaitingClaim || dispatchExpired || Boolean(returnedChip) || showArchived
+    || Boolean(projectLabel) || Boolean(card.producedBranch) || hasChangedFiles;
 
   return (
     <button
@@ -321,6 +324,24 @@ function BoardCardTile({
             >
               <Ic.Triangle size={11} />
               {returnedChip}
+            </span>
+          )}
+
+          {projectLabel && (
+            <span className="brd-card-chip" title={card.projectSlug ? `Project: ${projectLabel} (${card.projectSlug})` : `Project: ${projectLabel}`}>
+              {projectLabel}
+            </span>
+          )}
+
+          {card.producedBranch && (
+            <span className="brd-card-chip" title={`Produced branch: ${card.producedBranch}`}>
+              <code style={{ fontSize: 11 }}>{card.producedBranch}</code>
+            </span>
+          )}
+
+          {hasChangedFiles && (
+            <span className="brd-card-chip" title={`${card.changedFilesCount} changed ${card.changedFilesCount === 1 ? "file" : "files"}`}>
+              {card.changedFilesCount} {card.changedFilesCount === 1 ? "file" : "files"}
             </span>
           )}
 

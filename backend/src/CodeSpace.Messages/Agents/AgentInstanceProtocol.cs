@@ -52,4 +52,9 @@ public sealed record HeartbeatNotice(Guid? AgentRunId = null, Guid? LeaseId = nu
 public sealed record HeartbeatAck(string? Error, DateTimeOffset ServerTime, DateTimeOffset? LeaseExpiresAt);
 public record ReconcileRequest(Guid AgentRunId, string? ExternalSessionRef);
 public record ReconcileAck(string? Error, DispatchLease? Lease);
+public record OpenPullRequestRequest(Guid AgentRunId, Guid LeaseId, long LeaseGeneration,
+    string SourceBranch, string Title, string? TargetBranch = null, string? Body = null, bool Draft = false)
+    : LeaseReference(AgentRunId, LeaseId, LeaseGeneration);
+public record OpenPullRequestAck(string? Error, string? PrUrl = null, int? Number = null,
+    bool Reused = false, string? TargetBranch = null);
 public sealed record CancelRequestedNotice(Guid AgentRunId);

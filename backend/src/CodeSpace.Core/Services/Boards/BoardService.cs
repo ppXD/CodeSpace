@@ -358,27 +358,44 @@ public sealed class BoardService : IBoardService, IScopedDependency
         if (rows.Count == 0) return Array.Empty<BoardSummary>();
 
         var boardIds = rows.Select(r => r.Board.Id).ToList();
+        var projectIds = rows.Where(r => r.Board.ProjectId.HasValue).Select(r => r.Board.ProjectId!.Value).Distinct().ToList();
+        var projects = projectIds.Count == 0
+            ? new Dictionary<Guid, (string Slug, string Name)>()
+            : (await _db.Project.AsNoTracking()
+                .Where(p => p.TeamId == teamId && projectIds.Contains(p.Id) && p.DeletedDate == null)
+                .Select(p => new { p.Id, p.Slug, p.Name })
+                .ToListAsync(cancellationToken).ConfigureAwait(false))
+                .ToDictionary(p => p.Id, p => (p.Slug, p.Name));
+
         var counts = await _db.BoardCard.AsNoTracking()
             .Where(c => c.TeamId == teamId && boardIds.Contains(c.BoardId) && c.ArchivedAt == null && c.DeletedDate == null)
             .GroupBy(c => c.BoardId)
             .Select(g => new { BoardId = g.Key, Count = g.Count() })
             .ToDictionaryAsync(x => x.BoardId, x => x.Count, cancellationToken).ConfigureAwait(false);
 
-        return rows.Select(r => new BoardSummary
+        return rows.Select(r =>
         {
-            Id = r.Board.Id,
-            TeamId = r.Board.TeamId,
-            GroupId = r.Board.GroupId,
-            GroupSlug = r.GroupSlug,
-            GroupName = r.GroupName,
-            Slug = r.Board.Slug,
-            Name = r.Board.Name,
-            Description = r.Board.Description,
-            DefaultCompletionPolicy = r.Board.DefaultCompletionPolicy,
-            DefaultLeaseTtlSeconds = r.Board.DefaultLeaseTtlSeconds,
-            SortOrder = r.Board.SortOrder,
-            CardCount = counts.GetValueOrDefault(r.Board.Id),
-            CreatedDate = r.Board.CreatedDate,
+            var hasProject = r.Board.ProjectId.HasValue && projects.TryGetValue(r.Board.ProjectId.Value, out var _);
+            var proj = hasProject ? projects[r.Board.ProjectId!.Value] : default;
+            return new BoardSummary
+            {
+                Id = r.Board.Id,
+                TeamId = r.Board.TeamId,
+                GroupId = r.Board.GroupId,
+                GroupSlug = r.GroupSlug,
+                GroupName = r.GroupName,
+                ProjectId = r.Board.ProjectId,
+                ProjectSlug = hasProject ? proj.Slug : null,
+                ProjectName = hasProject ? proj.Name : null,
+                Slug = r.Board.Slug,
+                Name = r.Board.Name,
+                Description = r.Board.Description,
+                DefaultCompletionPolicy = r.Board.DefaultCompletionPolicy,
+                DefaultLeaseTtlSeconds = r.Board.DefaultLeaseTtlSeconds,
+                SortOrder = r.Board.SortOrder,
+                CardCount = counts.GetValueOrDefault(r.Board.Id),
+                CreatedDate = r.Board.CreatedDate,
+            };
         }).ToList();
     }
 
@@ -397,6 +414,10 @@ public sealed class BoardService : IBoardService, IScopedDependency
             .CountAsync(c => c.TeamId == teamId && c.BoardId == boardId && c.ArchivedAt == null && c.DeletedDate == null, cancellationToken)
             .ConfigureAwait(false);
 
+        var projectInfo = row.Board.ProjectId.HasValue
+            ? await LoadActiveProjectInfoAsync(teamId, row.Board.ProjectId.Value, cancellationToken).ConfigureAwait(false)
+            : null;
+
         return new BoardSummary
         {
             Id = row.Board.Id,
@@ -404,6 +425,9 @@ public sealed class BoardService : IBoardService, IScopedDependency
             GroupId = row.Board.GroupId,
             GroupSlug = row.GroupSlug,
             GroupName = row.GroupName,
+            ProjectId = row.Board.ProjectId,
+            ProjectSlug = projectInfo?.Slug,
+            ProjectName = projectInfo?.Name,
             Slug = row.Board.Slug,
             Name = row.Board.Name,
             Description = row.Board.Description,
@@ -423,6 +447,9 @@ public sealed class BoardService : IBoardService, IScopedDependency
         if (!Enum.IsDefined(input.DefaultCompletionPolicy))
             throw BoardException.Invalid("Invalid defaultCompletionPolicy.");
         int? explicitSortOrder = input.SortOrder.HasValue ? ValidateSortOrder(input.SortOrder.Value) : null;
+        var projectInfo = input.ProjectId.HasValue
+            ? await ValidateProjectRefAsync(teamId, input.ProjectId.Value, cancellationToken).ConfigureAwait(false)
+            : null;
 
         // Hold a FOR NO KEY UPDATE lock on the parent group across board creation so concurrent
         // ReorderBoardsAsync, CreateBoardAsync, SortOrder updates, and DeleteGroupAsync serialize
@@ -501,6 +528,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 Id = Guid.NewGuid(),
                 TeamId = teamId,
                 GroupId = group.Id,
+                ProjectId = input.ProjectId,
                 Slug = slug,
                 Name = name,
                 Description = description,
@@ -537,6 +565,9 @@ public sealed class BoardService : IBoardService, IScopedDependency
                     GroupId = board.GroupId,
                     GroupSlug = group.Slug,
                     GroupName = group.Name,
+                    ProjectId = board.ProjectId,
+                    ProjectSlug = projectInfo?.Slug,
+                    ProjectName = projectInfo?.Name,
                     Slug = board.Slug,
                     Name = board.Name,
                     Description = board.Description,
@@ -581,6 +612,8 @@ public sealed class BoardService : IBoardService, IScopedDependency
             : null;
         if (input.DefaultCompletionPolicy.HasValue && !Enum.IsDefined(input.DefaultCompletionPolicy.Value))
             throw BoardException.Invalid("Invalid defaultCompletionPolicy.");
+        if (input.ProjectIdProvided && input.ProjectId.HasValue)
+            await ValidateProjectRefAsync(teamId, input.ProjectId.Value, cancellationToken).ConfigureAwait(false);
 
         // Serialize order-changing updates with CreateBoardAsync / ReorderBoardsAsync via the parent
         // group's FOR NO KEY UPDATE lock; serialize non-order updates against concurrent soft-delete
@@ -634,6 +667,11 @@ public sealed class BoardService : IBoardService, IScopedDependency
             board.SortOrder = validatedSortOrder.Value;
             changed = true;
         }
+        if (input.ProjectIdProvided && board.ProjectId != input.ProjectId)
+        {
+            board.ProjectId = input.ProjectId;
+            changed = true;
+        }
 
         if (changed)
         {
@@ -646,6 +684,10 @@ public sealed class BoardService : IBoardService, IScopedDependency
             .CountAsync(c => c.BoardId == board.Id && c.TeamId == teamId && c.DeletedDate == null && c.ArchivedAt == null, cancellationToken)
             .ConfigureAwait(false);
 
+        var projectInfo = board.ProjectId.HasValue
+            ? await LoadActiveProjectInfoAsync(teamId, board.ProjectId.Value, cancellationToken).ConfigureAwait(false)
+            : null;
+
         if (tx != null)
             await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
 
@@ -656,6 +698,9 @@ public sealed class BoardService : IBoardService, IScopedDependency
             GroupId = board.GroupId,
             GroupSlug = row.GroupSlug,
             GroupName = row.GroupName,
+            ProjectId = board.ProjectId,
+            ProjectSlug = projectInfo?.Slug,
+            ProjectName = projectInfo?.Name,
             Slug = board.Slug,
             Name = board.Name,
             Description = board.Description,
@@ -1269,6 +1314,13 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 }
             }
 
+            var resolvedProjectId = await ResolveCardProjectIdAsync(
+                teamId,
+                board,
+                input.ProjectId,
+                input.RepositoryId,
+                cancellationToken).ConfigureAwait(false);
+
             var policy = input.CompletionPolicyOverride ?? board.DefaultCompletionPolicy;
             var existingSplitBatchId = existingForSource.Select(c => c.SplitBatchId).FirstOrDefault(id => id.HasValue);
             var joinExistingSplitBatch = !isSingleMode && existingSplitBatchId.HasValue && normalizedLabels.Count == 1;
@@ -1311,6 +1363,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
                         SourceId = sourceId,
                         SourceUrl = sourceUrl,
                         SplitBatchId = splitBatchId,
+                        ProjectId = resolvedProjectId,
                         RepositoryId = input.RepositoryId,
                         PrUrl = prUrl,
                         AssigneeUserId = input.AssigneeUserId,
@@ -1340,6 +1393,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
                             completionPolicy = policy.ToString(),
                             sourceType = card.SourceType,
                             sourceId = card.SourceId,
+                            projectId = card.ProjectId,
                             splitBatchId,
                         }, JsonOptions),
                         CreatedDate = now,
@@ -1438,9 +1492,12 @@ public sealed class BoardService : IBoardService, IScopedDependency
         var validatedLabelsJson = input.Labels != null ? BoardCardStateMachine.SerializeLabels(ValidateLabels(input.Labels)) : null;
         if (input.PrUrl != null && input.ClearPrUrl)
             throw BoardException.Invalid("prUrl and clearPrUrl cannot both be provided.");
+        if (input.ProjectId.HasValue && input.ClearProject)
+            throw BoardException.Invalid("projectId and clearProject cannot both be provided.");
         if (input.RepositoryId.HasValue && input.ClearRepository)
             throw BoardException.Invalid("repositoryId and clearRepository cannot both be provided.");
         var validatedPrUrl = input.PrUrl != null ? BoardInputRules.OptionalHttpUrl(input.PrUrl, "prUrl") : null;
+        var projectProvided = input.ProjectId.HasValue || input.ClearProject;
         var repositoryProvided = input.RepositoryId.HasValue || input.ClearRepository;
         var prUrlProvided = input.PrUrl != null || input.ClearPrUrl;
 
@@ -1463,8 +1520,36 @@ public sealed class BoardService : IBoardService, IScopedDependency
 
         await ValidateOptionalRefsAsync(teamId, input.ClearRepository ? null : input.RepositoryId, null, cancellationToken).ConfigureAwait(false);
 
-        var nextRepositoryId = input.ClearRepository ? null : input.RepositoryId;
+        var nextRepositoryId = repositoryProvided ? (input.ClearRepository ? null : input.RepositoryId) : card.RepositoryId;
         var repositoryChanged = repositoryProvided && card.RepositoryId != nextRepositoryId;
+
+        var nextProjectId = card.ProjectId;
+        var linkValidated = false;
+        if (input.ClearProject)
+        {
+            nextProjectId = null;
+        }
+        else if (input.ProjectId.HasValue)
+        {
+            await ValidateProjectRefAsync(teamId, input.ProjectId.Value, cancellationToken).ConfigureAwait(false);
+            nextProjectId = input.ProjectId.Value;
+        }
+        else if (repositoryChanged && !card.ProjectId.HasValue && nextRepositoryId.HasValue)
+        {
+            var board = await _db.Board.AsNoTracking()
+                .FirstOrDefaultAsync(b => b.Id == card.BoardId && b.TeamId == teamId && b.DeletedDate == null, cancellationToken)
+                .ConfigureAwait(false)
+                ?? throw BoardException.NotFound("Board not found.");
+            nextProjectId = await ResolveCardProjectIdAsync(teamId, board, null, nextRepositoryId, cancellationToken).ConfigureAwait(false);
+            linkValidated = true;
+        }
+
+        if (!linkValidated && (projectProvided || repositoryChanged) && nextProjectId.HasValue && nextRepositoryId.HasValue)
+        {
+            await ValidateProjectRepositoryLinkAsync(teamId, nextProjectId.Value, nextRepositoryId.Value, cancellationToken).ConfigureAwait(false);
+        }
+
+        var projectChanged = (projectProvided || repositoryChanged) && card.ProjectId != nextProjectId;
         var nextPrUrl = input.ClearPrUrl ? null : validatedPrUrl;
         var prUrlChanged = prUrlProvided && !string.Equals(card.PrUrl, nextPrUrl, StringComparison.Ordinal);
 
@@ -1472,6 +1557,7 @@ public sealed class BoardService : IBoardService, IScopedDependency
         if (validatedTitle != null && !string.Equals(card.Title, validatedTitle, StringComparison.Ordinal)) changedFields.Add("title");
         if (input.DescriptionMd != null && !string.Equals(card.DescriptionMd, input.DescriptionMd, StringComparison.Ordinal)) changedFields.Add("description");
         if (validatedLabelsJson != null && !string.Equals(card.LabelsJson, validatedLabelsJson, StringComparison.Ordinal)) changedFields.Add("labels");
+        if (projectChanged) changedFields.Add("project");
         if (repositoryChanged) changedFields.Add("repository");
         if (prUrlChanged) changedFields.Add("prUrl");
 
@@ -1479,12 +1565,14 @@ public sealed class BoardService : IBoardService, IScopedDependency
         {
             var now = DateTimeOffset.UtcNow;
             var actorName = await ResolveActorNameAsync(actor, cancellationToken).ConfigureAwait(false);
+            var previousProjectId = card.ProjectId;
             var previousRepositoryId = card.RepositoryId;
             var previousPrUrl = card.PrUrl;
 
             if (validatedTitle != null) card.Title = validatedTitle;
             if (input.DescriptionMd != null) card.DescriptionMd = input.DescriptionMd;
             if (validatedLabelsJson != null) card.LabelsJson = validatedLabelsJson;
+            if (projectChanged) card.ProjectId = nextProjectId;
             if (repositoryChanged) card.RepositoryId = nextRepositoryId;
             if (prUrlChanged) card.PrUrl = nextPrUrl;
 
@@ -1503,6 +1591,8 @@ public sealed class BoardService : IBoardService, IScopedDependency
                 PayloadJson = JsonSerializer.Serialize(new
                 {
                     fields = changedFields,
+                    previousProjectId,
+                    projectId = card.ProjectId,
                     previousRepositoryId,
                     repositoryId = card.RepositoryId,
                     previousPrUrl,
@@ -2272,6 +2362,88 @@ public sealed class BoardService : IBoardService, IScopedDependency
         CancellationToken cancellationToken,
         IReadOnlyDictionary<Guid, long>? precomputedLatestEventSeq = null) =>
         BoardCardHydrator.HydrateAsync(_db, teamId, cards, cancellationToken, precomputedLatestEventSeq);
+
+    private sealed record ActiveProjectInfo(Guid Id, string Slug, string Name);
+
+    private async Task<ActiveProjectInfo?> LoadActiveProjectInfoAsync(Guid teamId, Guid projectId, CancellationToken cancellationToken)
+    {
+        var proj = await _db.Project.AsNoTracking()
+            .Where(p => p.Id == projectId && p.TeamId == teamId && p.DeletedDate == null)
+            .Select(p => new ActiveProjectInfo(p.Id, p.Slug, p.Name))
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return proj;
+    }
+
+    private async Task<ActiveProjectInfo> ValidateProjectRefAsync(Guid teamId, Guid projectId, CancellationToken cancellationToken) =>
+        await LoadActiveProjectInfoAsync(teamId, projectId, cancellationToken).ConfigureAwait(false)
+        ?? throw BoardException.Invalid("Referenced project does not belong to this team or has been deleted.");
+
+    private async Task ValidateProjectRepositoryLinkAsync(Guid teamId, Guid projectId, Guid repositoryId, CancellationToken cancellationToken)
+    {
+        var linkExists = await (
+            from pr in _db.ProjectRepository.AsNoTracking()
+            join p in _db.Project.AsNoTracking() on pr.ProjectId equals p.Id
+            where pr.TeamId == teamId
+                  && pr.ProjectId == projectId
+                  && pr.RepositoryId == repositoryId
+                  && pr.DeletedDate == null
+                  && p.TeamId == teamId
+                  && p.DeletedDate == null
+            select pr.ProjectId)
+            .AnyAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!linkExists)
+            throw BoardException.Invalid("Referenced repository is not linked to the specified project in this team.");
+    }
+
+    private async Task<Guid?> ResolveCardProjectIdAsync(
+        Guid teamId,
+        Board board,
+        Guid? explicitProjectId,
+        Guid? repositoryId,
+        CancellationToken cancellationToken)
+    {
+        Guid? resolvedProjectId;
+        if (explicitProjectId.HasValue)
+        {
+            await ValidateProjectRefAsync(teamId, explicitProjectId.Value, cancellationToken).ConfigureAwait(false);
+            resolvedProjectId = explicitProjectId.Value;
+        }
+        else if (board.ProjectId.HasValue)
+        {
+            await ValidateProjectRefAsync(teamId, board.ProjectId.Value, cancellationToken).ConfigureAwait(false);
+            resolvedProjectId = board.ProjectId.Value;
+        }
+        else if (repositoryId.HasValue)
+        {
+            var activeProjectIds = await (
+                from pr in _db.ProjectRepository.AsNoTracking()
+                join p in _db.Project.AsNoTracking() on pr.ProjectId equals p.Id
+                where pr.TeamId == teamId
+                      && pr.RepositoryId == repositoryId.Value
+                      && pr.DeletedDate == null
+                      && p.TeamId == teamId
+                      && p.DeletedDate == null
+                select pr.ProjectId)
+                .Distinct()
+                .Take(2)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            resolvedProjectId = activeProjectIds.Count == 1 ? activeProjectIds[0] : null;
+        }
+        else
+        {
+            resolvedProjectId = null;
+        }
+
+        if (resolvedProjectId.HasValue && repositoryId.HasValue)
+            await ValidateProjectRepositoryLinkAsync(teamId, resolvedProjectId.Value, repositoryId.Value, cancellationToken).ConfigureAwait(false);
+
+        return resolvedProjectId;
+    }
 
     private async Task ValidateOptionalRefsAsync(Guid teamId, Guid? repositoryId, Guid? assigneeUserId, CancellationToken cancellationToken)
     {

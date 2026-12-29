@@ -313,6 +313,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
                     delivered_at = {eventTime},
                     delivery_summary = {summary},
                     pr_url = COALESCE({context.Projection.PrUrl}, pr_url),
+                    produced_branch = COALESCE(NULLIF(BTRIM({context.Projection.BranchName}), ''), produced_branch),
+                    changed_files_count = COALESCE({context.Projection.ChangedFilesCount}, changed_files_count),
                     completed_at = CASE WHEN {completedImmediately}
                         THEN COALESCE(completed_at, {eventTime})
                         ELSE completed_at END,
@@ -335,6 +337,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
                     delivered_at = {eventTime},
                     delivery_summary = {summary},
                     pr_url = COALESCE({context.Projection.PrUrl}, pr_url),
+                    produced_branch = COALESCE(NULLIF(BTRIM({context.Projection.BranchName}), ''), produced_branch),
+                    changed_files_count = COALESCE({context.Projection.ChangedFilesCount}, changed_files_count),
                     completed_at = CASE WHEN {completedImmediately}
                         THEN COALESCE(completed_at, {eventTime})
                         ELSE completed_at END,
@@ -745,6 +749,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
                     delivered_at = NULL,
                     delivery_summary = NULL,
                     pr_url = NULL,
+                    produced_branch = CASE WHEN NULLIF(BTRIM({context.Projection.BranchName}), '') IS NOT NULL THEN NULLIF(BTRIM({context.Projection.BranchName}), '') ELSE produced_branch END,
+                    changed_files_count = CASE WHEN NULLIF(BTRIM({context.Projection.BranchName}), '') IS NOT NULL THEN {context.Projection.ChangedFilesCount} ELSE changed_files_count END,
                     last_modified_date = {closedAt}
                 WHERE team_id = {context.Assignment.TeamId}
                   AND id = {context.Assignment.CardId}
@@ -764,6 +770,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
                     delivered_at = NULL,
                     delivery_summary = NULL,
                     pr_url = NULL,
+                    produced_branch = CASE WHEN NULLIF(BTRIM({context.Projection.BranchName}), '') IS NOT NULL THEN NULLIF(BTRIM({context.Projection.BranchName}), '') ELSE produced_branch END,
+                    changed_files_count = CASE WHEN NULLIF(BTRIM({context.Projection.BranchName}), '') IS NOT NULL THEN {context.Projection.ChangedFilesCount} ELSE changed_files_count END,
                     last_modified_date = {closedAt}
                 WHERE team_id = {context.Assignment.TeamId}
                   AND id = {context.Assignment.CardId}

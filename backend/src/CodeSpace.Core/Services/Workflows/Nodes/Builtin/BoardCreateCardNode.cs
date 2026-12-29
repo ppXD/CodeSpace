@@ -47,6 +47,7 @@ public sealed class BoardCreateCardNode : INodeRuntime
                 "sourceType": { "type": "string", "description": "External system identifier (e.g. jira, github, webhook)." },
                 "sourceId": { "type": "string", "description": "Stable external event ID. Creating again with the same sourceType + sourceId returns the existing card(s) instead of duplicating them (deduplicated = true)." },
                 "sourceUrl": { "type": "string", "description": "Optional link back to the external item." },
+                "projectId": { "type": "string", "format": "uuid", "x-selector": "project", "description": "Optional linked project (overrides board default project)." },
                 "repositoryId": { "type": "string", "format": "uuid", "x-selector": "repository", "description": "Optional linked repository." },
                 "assigneeUserId": { "type": "string", "format": "uuid", "x-selector": "user", "description": "Optional assigned team member." },
                 "dispatchMode": { "type": "string", "enum": ["Member", "Instance", "Builtin"], "x-enumLabels": { "Member": "Member", "Instance": "Agent instance", "Builtin": "Built-in" }, "description": "Optional WP5 dispatch mode to atomically dispatch the created card(s)." },
@@ -112,6 +113,8 @@ public sealed class BoardCreateCardNode : INodeRuntime
             return NodeResult.Fail($"Invalid splitMode '{splitMode}'. Expected by_label or single.");
         }
 
+        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "projectId", out var projectId, out var projectError, failOnBoundEmpty: true))
+            return NodeResult.Fail(projectError!);
         if (!BoardNodeHelpers.TryReadOptionalGuid(context, "repositoryId", out var repositoryId, out var repoError, failOnBoundEmpty: true))
             return NodeResult.Fail(repoError!);
         if (!BoardNodeHelpers.TryReadOptionalGuid(context, "assigneeUserId", out var assigneeUserId, out var assigneeError, failOnBoundEmpty: true))
@@ -142,6 +145,7 @@ public sealed class BoardCreateCardNode : INodeRuntime
                 SourceType = sourceType,
                 SourceId = sourceId,
                 SourceUrl = sourceUrl,
+                ProjectId = projectId,
                 RepositoryId = repositoryId,
                 AssigneeUserId = assigneeUserId,
             };

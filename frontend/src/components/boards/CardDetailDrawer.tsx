@@ -5,7 +5,7 @@ import { Ic } from "@/_imported/ai-code-space/icons";
 import type { BoardCardEventDto } from "@/api/boards";
 import { ApiError } from "@/api/request";
 import { useBoardCardEventStream } from "@/hooks/use-board-card-stream";
-import { useBoardCardDetail } from "@/hooks/use-boards";
+import { useBoardCardDetail, useBoardMutations } from "@/hooks/use-boards";
 import { TeamPermissions, useTeamPermissions } from "@/hooks/use-team-management";
 
 import { AgentAvatar } from "./AgentAvatar";
@@ -40,6 +40,7 @@ const CARD_MUTATION_EVENTS = new Set([
   "StartGranted",
   "RunStarted",
   "Delivered",
+  "PullRequestOpened",
   "LeaseReleased",
   "LeaseRevoked",
   "LeaseExpired",
@@ -83,6 +84,7 @@ export function CardDetailDrawer({
   onNavigateToAgentRun?: (runId: string) => void;
 }) {
   const detailQuery = useBoardCardDetail(cardId);
+  const { openCardPullRequest } = useBoardMutations();
   const canWriteBoards = useTeamPermissions().can(TeamPermissions.BoardsWrite);
   const bodyRef = useRef<HTMLDivElement>(null);
   const timelineEndRef = useRef<HTMLDivElement>(null);
@@ -90,6 +92,8 @@ export function CardDetailDrawer({
   const freshTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
+  const activeCardIdRef = useRef(cardId);
+  const openingPrCardsRef = useRef<Set<string>>(new Set());
 
   const [streamScopeCardId, setStreamScopeCardId] = useState(cardId);
   const [liveEvents, setLiveEvents] = useState<BoardCardEventDto[]>([]);
@@ -97,6 +101,9 @@ export function CardDetailDrawer({
   const [hasUnseenBelow, setHasUnseenBelow] = useState(false);
   const [activeModal, setActiveModal] = useState<ActiveDispatchModal>(null);
   const [copyRunState, setCopyRunState] = useState<"idle" | "copied" | "failed">("idle");
+  const [openPrError, setOpenPrError] = useState<string | null>(null);
+  const [openPrNotice, setOpenPrNotice] = useState<string | null>(null);
+  const [openingPrCardIds, setOpeningPrCardIds] = useState<ReadonlySet<string>>(() => new Set());
 
   if (streamScopeCardId !== cardId) {
     setStreamScopeCardId(cardId);
@@ -105,6 +112,8 @@ export function CardDetailDrawer({
     setHasUnseenBelow(false);
     setActiveModal(null);
     setCopyRunState("idle");
+    setOpenPrError(null);
+    setOpenPrNotice(null);
   }
 
   useEffect(() => {
@@ -113,6 +122,7 @@ export function CardDetailDrawer({
 
   useEffect(() => {
     mountedRef.current = true;
+    activeCardIdRef.current = cardId;
     const timers = freshTimersRef.current;
     return () => {
       mountedRef.current = false;
@@ -269,7 +279,53 @@ export function CardDetailDrawer({
   const canArchiveCard = Boolean(
     canWriteBoards && card && !card.archivedAt && !card.currentAgentRunId,
   );
+  const canOpenPullRequest = Boolean(
+    canWriteBoards
+    && card
+    && !card.archivedAt
+    && Boolean(card.producedBranch)
+    && !card.prUrl
+    && Boolean(card.repositoryId),
+  );
+  const openingPr = openingPrCardIds.has(cardId);
   const showActionBar = Boolean(card && canWriteBoards && !card.archivedAt);
+
+  const handleOpenPullRequest = async () => {
+    if (!card || !canOpenPullRequest) return;
+    const requestCardId = card.id;
+    if (openingPrCardsRef.current.has(requestCardId)) return;
+    openingPrCardsRef.current.add(requestCardId);
+    setOpeningPrCardIds((prev) => {
+      const next = new Set(prev);
+      next.add(requestCardId);
+      return next;
+    });
+    setOpenPrError(null);
+    setOpenPrNotice(null);
+    try {
+      const result = await openCardPullRequest.mutateAsync({ cardId: requestCardId });
+      if (!mountedRef.current || activeCardIdRef.current !== requestCardId) return;
+      setOpenPrNotice(
+        result.reused
+          ? `Reused existing PR #${result.number}`
+          : `Created PR #${result.number}`,
+      );
+      void detailRefetchRef.current?.();
+    } catch (e) {
+      if (!mountedRef.current || activeCardIdRef.current !== requestCardId) return;
+      setOpenPrError(e instanceof ApiError ? e.message : "Couldn't create pull request.");
+    } finally {
+      openingPrCardsRef.current.delete(requestCardId);
+      if (mountedRef.current) {
+        setOpeningPrCardIds((prev) => {
+          if (!prev.has(requestCardId)) return prev;
+          const next = new Set(prev);
+          next.delete(requestCardId);
+          return next;
+        });
+      }
+    }
+  };
 
   const instanceHref = card?.targetAgentInstanceId && teamSlug
     ? `/teams/${encodeURIComponent(teamSlug)}/agents/instances/${encodeURIComponent(card.targetAgentInstanceId)}`
@@ -417,6 +473,17 @@ export function CardDetailDrawer({
                       Close dispatch
                     </button>
                   )}
+                  {canOpenPullRequest && (
+                    <button
+                      type="button"
+                      className="btn btn-primary brd-btn-sm"
+                      disabled={openingPr}
+                      onClick={() => void handleOpenPullRequest()}
+                    >
+                      <Ic.PrOpen size={12} />
+                      {openingPr ? "Creating PR…" : "Create PR"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="btn brd-btn-sm"
@@ -479,6 +546,19 @@ export function CardDetailDrawer({
             <div className="cn-banner cn-banner-err">
               <div className="cn-banner-h">Couldn't refresh card</div>
               <div className="cn-banner-p">{loadErrorMessage}</div>
+            </div>
+          )}
+
+          {openPrError && (
+            <div className="cn-banner cn-banner-err" role="alert">
+              <div className="cn-banner-h">Couldn't create pull request</div>
+              <div className="cn-banner-p">{openPrError}</div>
+            </div>
+          )}
+
+          {openPrNotice && (
+            <div className="brd-inline-notice" role="status">
+              <span>{openPrNotice}</span>
             </div>
           )}
 
@@ -546,6 +626,13 @@ export function CardDetailDrawer({
                 </div>
 
                 <div className="brd-meta-item">
+                  <span className="brd-meta-label">Project</span>
+                  <span className="brd-meta-val" title={card.projectSlug ?? undefined}>
+                    {card.projectName || card.projectSlug || <span style={{ color: "var(--muted)" }}>—</span>}
+                  </span>
+                </div>
+
+                <div className="brd-meta-item">
                   <span className="brd-meta-label">Repository &amp; PR</span>
                   <span className="brd-meta-val">
                     {card.repositoryFullPath && <div>{card.repositoryFullPath}</div>}
@@ -560,6 +647,20 @@ export function CardDetailDrawer({
                     )}
                   </span>
                 </div>
+
+                {(card.producedBranch || card.changedFilesCount != null) && (
+                  <div className="brd-meta-item">
+                    <span className="brd-meta-label">Branch &amp; changes</span>
+                    <span className="brd-meta-val">
+                      {card.producedBranch && (
+                        <div><code>{card.producedBranch}</code></div>
+                      )}
+                      {card.changedFilesCount != null && (
+                        <div>{card.changedFilesCount} {card.changedFilesCount === 1 ? "file" : "files"}</div>
+                      )}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {/* Active Legacy Lease Banner */}
@@ -963,6 +1064,7 @@ function formatEventType(type: string): string {
     case "DispatchClosed": return "closed dispatch";
     case "DispatchExpired": return "Dispatch expired — re-dispatch required";
     case "Delivered": return "reported delivered";
+    case "PullRequestOpened": return "opened pull request";
     case "StatusChanged": return "changed status";
     case "Completed": return "marked as done";
     case "ReviewReturned": return "returned delivery to Pending dispatch";

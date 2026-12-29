@@ -53,6 +53,7 @@ public sealed record UpdateBoardGroupInput
 public sealed record CreateBoardInput
 {
     public required Guid GroupId { get; init; }
+    public Guid? ProjectId { get; init; }
     public required string Name { get; init; }
     public string? Description { get; init; }
     public BoardCompletionPolicy DefaultCompletionPolicy { get; init; } = BoardCompletionPolicy.ExternalConfirm;
@@ -68,6 +69,24 @@ public sealed record UpdateBoardInput
     private string? _description;
     private bool _descriptionAssigned;
     private bool? _descriptionProvided;
+    private Guid? _projectId;
+    private bool _projectAssigned;
+    private bool? _projectProvided;
+
+    public Guid? ProjectId
+    {
+        get => _projectId;
+        init
+        {
+            _projectId = value;
+            _projectAssigned = true;
+        }
+    }
+    public bool ProjectIdProvided
+    {
+        get => _projectProvided ?? _projectAssigned;
+        init => _projectProvided = value;
+    }
 
     public string? Name
     {
@@ -118,6 +137,7 @@ public sealed record CreateBoardCardInput
     public string? SourceType { get; init; }
     public string? SourceId { get; init; }
     public string? SourceUrl { get; init; }
+    public Guid? ProjectId { get; init; }
     public Guid? RepositoryId { get; init; }
     public string? PrUrl { get; init; }
     public Guid? AssigneeUserId { get; init; }
@@ -128,8 +148,10 @@ public sealed record UpdateBoardCardInput
     public string? Title { get; init; }
     public string? DescriptionMd { get; init; }
     public IReadOnlyList<string>? Labels { get; init; }
+    public Guid? ProjectId { get; init; }
     public Guid? RepositoryId { get; init; }
     public string? PrUrl { get; init; }
+    public bool ClearProject { get; init; }
     public bool ClearRepository { get; init; }
     public bool ClearPrUrl { get; init; }
 }

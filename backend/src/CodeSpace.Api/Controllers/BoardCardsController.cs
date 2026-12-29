@@ -4,6 +4,7 @@ using CodeSpace.Messages.Commands.Boards;
 using CodeSpace.Messages.Queries.Boards;
 using MediatR;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -88,6 +89,16 @@ public class BoardCardsController : ControllerBase
         CancellationToken cancellationToken)
     {
         var result = await _mediator.Send(command with { CardId = cardId }, cancellationToken).ConfigureAwait(false);
+        return Ok(result);
+    }
+
+    [HttpPost("{cardId:guid}/open-pull-request")]
+    public async Task<IActionResult> OpenPullRequest(
+        [FromRoute] Guid cardId,
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] OpenBoardCardPullRequestCommand? command,
+        CancellationToken cancellationToken)
+    {
+        var result = await _mediator.Send((command ?? new OpenBoardCardPullRequestCommand()) with { CardId = cardId }, cancellationToken).ConfigureAwait(false);
         return Ok(result);
     }
 

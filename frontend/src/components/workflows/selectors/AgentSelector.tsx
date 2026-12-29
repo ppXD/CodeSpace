@@ -15,6 +15,7 @@ function toOption(a: AgentDefinitionSummary): SearchOption {
 interface IAgentSelectorProps {
   value: string;
   onChange: (next: string) => void;
+  inputId?: string;
 }
 
 export function AgentSelector(props: IAgentSelectorProps) {
@@ -22,12 +23,13 @@ export function AgentSelector(props: IAgentSelectorProps) {
   return <AgentPicker {...props} agents={agents.data ?? []} loading={agents.isLoading} />;
 }
 
-export function AgentPicker({ value, onChange, agents, loading }: IAgentSelectorProps & {
+export function AgentPicker({ value, onChange, inputId, agents, loading }: IAgentSelectorProps & {
   agents: AgentDefinitionSummary[];
   loading?: boolean;
 }) {
   return (
     <SearchSelect
+      inputId={inputId}
       options={agents.map(toOption)}
       value={value ? [value] : []}
       onChange={(ids) => onChange(ids[0] ?? "")}

@@ -74,6 +74,7 @@ public sealed record CreateBoardCommand : ICommand<BoardSummary>, IRequireTeamPe
 {
     public string RequiredPermission => TeamPermissions.BoardsWrite;
     public Guid GroupId { get; init; }
+    public Guid? ProjectId { get; init; }
     public required string Name { get; init; }
     public string? Description { get; init; }
     public BoardCompletionPolicy DefaultCompletionPolicy { get; init; } = BoardCompletionPolicy.ExternalConfirm;
@@ -89,9 +90,27 @@ public sealed record UpdateBoardCommand : ICommand<BoardSummary>, IRequireTeamPe
     private string? _description;
     private bool _descriptionAssigned;
     private bool? _descriptionProvided;
+    private Guid? _projectId;
+    private bool _projectAssigned;
+    private bool? _projectProvided;
 
     public string RequiredPermission => TeamPermissions.BoardsWrite;
     public Guid BoardId { get; init; }
+    public Guid? ProjectId
+    {
+        get => _projectId;
+        init
+        {
+            _projectId = value;
+            _projectAssigned = true;
+        }
+    }
+    [JsonIgnore]
+    public bool ProjectIdProvided
+    {
+        get => _projectProvided ?? _projectAssigned;
+        init => _projectProvided = value;
+    }
     public string? Name
     {
         get => _name;
@@ -155,6 +174,7 @@ public sealed record CreateBoardCardCommand : ICommand<BoardCardDto>, IRequireTe
     public string? DescriptionMd { get; init; }
     public IReadOnlyList<string>? Labels { get; init; }
     public BoardCompletionPolicy? CompletionPolicyOverride { get; init; }
+    public Guid? ProjectId { get; init; }
     public Guid? RepositoryId { get; init; }
     public Guid? AssigneeUserId { get; init; }
 }
@@ -182,6 +202,7 @@ public sealed record CreateAndDispatchBoardCardCommand : ICommand<CreateAndDispa
     public string? DescriptionMd { get; init; }
     public IReadOnlyList<string>? Labels { get; init; }
     public BoardCompletionPolicy? CompletionPolicyOverride { get; init; }
+    public Guid? ProjectId { get; init; }
     public Guid? RepositoryId { get; init; }
     public Guid? AssigneeUserId { get; init; }
     public required CreateAndDispatchBoardCardDispatchInput Dispatch { get; init; }
@@ -189,6 +210,9 @@ public sealed record CreateAndDispatchBoardCardCommand : ICommand<CreateAndDispa
 
 public sealed record UpdateBoardCardCommand : ICommand<BoardCardDto>, IRequireTeamPermission
 {
+    private Guid? _projectId;
+    private bool _projectAssigned;
+    private bool? _projectProvided;
     private Guid? _repositoryId;
     private bool _repositoryAssigned;
     private bool? _repositoryProvided;
@@ -201,6 +225,23 @@ public sealed record UpdateBoardCardCommand : ICommand<BoardCardDto>, IRequireTe
     public string? Title { get; init; }
     public string? DescriptionMd { get; init; }
     public IReadOnlyList<string>? Labels { get; init; }
+
+    public Guid? ProjectId
+    {
+        get => _projectId;
+        init
+        {
+            _projectId = value;
+            _projectAssigned = true;
+        }
+    }
+
+    [JsonIgnore]
+    public bool ProjectIdProvided
+    {
+        get => _projectProvided ?? _projectAssigned;
+        init => _projectProvided = value;
+    }
 
     public Guid? RepositoryId
     {
@@ -337,4 +378,24 @@ public sealed record CloseBoardCardDispatchCommand : ICommand<CloseBoardCardDisp
     public Guid? ExecutionRequestId { get; init; }
     public required string Reason { get; init; }
     public bool ReturnToPending { get; init; } = true;
+}
+
+public sealed record OpenBoardCardPullRequestResult
+{
+    public required string PrUrl { get; init; }
+    public required int Number { get; init; }
+    public required string TargetBranch { get; init; }
+    public required string SourceBranch { get; init; }
+    public required bool Reused { get; init; }
+}
+
+public sealed record OpenBoardCardPullRequestCommand : ICommand<OpenBoardCardPullRequestResult>, IRequireTeamPermission
+{
+    public string RequiredPermission => TeamPermissions.BoardsWrite;
+    public Guid CardId { get; init; }
+    public string? SourceBranch { get; init; }
+    public string? TargetBranch { get; init; }
+    public string? Title { get; init; }
+    public string? Body { get; init; }
+    public bool? Draft { get; init; }
 }
