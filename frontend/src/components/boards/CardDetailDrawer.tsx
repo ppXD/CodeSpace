@@ -285,7 +285,8 @@ export function CardDetailDrawer({
     && !card.archivedAt
     && Boolean(card.producedBranch)
     && !card.prUrl
-    && Boolean(card.repositoryId),
+    && Boolean(card.repositoryId)
+    && (card.changedFilesCount ?? 0) > 0,
   );
   const openingPr = openingPrCardIds.has(cardId);
   const showActionBar = Boolean(card && canWriteBoards && !card.archivedAt);

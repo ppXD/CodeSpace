@@ -121,17 +121,35 @@ public class BoardPullRequestServiceTests
 
     private sealed class FakePullRequestService : IPullRequestService
     {
+        public Func<Guid, Guid, string, string, CancellationToken, Task<RemoteBranchComparison>> OnCompare { get; set; } =
+            (_, _, _, _, _) => Task.FromResult(new RemoteBranchComparison
+            {
+                SourceBranchExists = true,
+                TargetBranchExists = true,
+                AheadBy = 1,
+                ChangedFilesCount = 1,
+            });
+
         public Func<Guid, Guid, PullRequestState?, int, int, CancellationToken, Task<IReadOnlyList<RemotePullRequest>>> OnList { get; set; } =
             (_, _, _, _, _, _) => Task.FromResult<IReadOnlyList<RemotePullRequest>>(Array.Empty<RemotePullRequest>());
 
         public Func<Guid, Guid, OpenPullRequestInput, Guid?, CancellationToken, Task<RemotePullRequest>> OnOpen { get; set; } =
             (_, _, input, _, _) => Task.FromResult(MakePr(42, input.SourceBranch, input.TargetBranch));
 
+        public int CompareCallCount { get; private set; }
+        public (Guid RepoId, Guid TeamId, string TargetBranch, string SourceBranch)? LastCompareArgs { get; private set; }
         public int ListCallCount { get; private set; }
         public int OpenCallCount { get; private set; }
         public OpenPullRequestInput? LastOpenInput { get; private set; }
         public Guid? LastOpenActorUserId { get; private set; }
         public List<(Guid RepoId, Guid TeamId, PullRequestState? State, int Page, int PerPage)> ListCalls { get; } = [];
+
+        public Task<RemoteBranchComparison> CompareBranchesAsync(Guid repositoryId, Guid teamId, string targetBranch, string sourceBranch, CancellationToken cancellationToken)
+        {
+            CompareCallCount++;
+            LastCompareArgs = (repositoryId, teamId, targetBranch, sourceBranch);
+            return OnCompare(repositoryId, teamId, targetBranch, sourceBranch, cancellationToken);
+        }
 
         public Task<IReadOnlyList<RemotePullRequest>> ListAsync(Guid repositoryId, Guid teamId, PullRequestState? state, int page, int perPage, CancellationToken cancellationToken)
         {
@@ -569,6 +587,219 @@ public class BoardPullRequestServiceTests
 
         var ev = await db.BoardCardEvent.AsNoTracking().SingleAsync(e => e.CardId == card.Id);
         ev.ActorNameSnapshot.ShouldBe(longLabel[..BoardInputRules.AgentNameMaxLength]);
+    }
+
+    [Fact]
+    public async Task Rejects_when_source_branch_missing_on_remote()
+    {
+        await using var db = CreateDb();
+        var teamId = Guid.NewGuid();
+        var (_, _, card, repo) = SeedBoardAndCard(db, teamId, bindRepo: true, defaultBranch: "master");
+        await db.SaveChangesAsync();
+
+        var prs = new FakePullRequestService
+        {
+            OnCompare = (_, _, _, _, _) => Task.FromResult(new RemoteBranchComparison
+            {
+                SourceBranchExists = false,
+                TargetBranchExists = true,
+                AheadBy = 0,
+            }),
+        };
+        var service = new BoardPullRequestService(db, prs);
+
+        var ex = await Should.ThrowAsync<BoardException>(() => service.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/blocked-no-push",
+            Title = "Blocked card",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+
+        ex.Kind.ShouldBe(FailureKind.Invalid);
+        ex.Message.ShouldContain("codespace/blocked-no-push");
+        prs.CompareCallCount.ShouldBe(1);
+        prs.LastCompareArgs.ShouldBe((repo.Id, teamId, "master", "codespace/blocked-no-push"));
+        prs.ListCallCount.ShouldBe(0);
+        prs.OpenCallCount.ShouldBe(0);
+        (await db.BoardCard.AsNoTracking().SingleAsync(c => c.Id == card.Id)).PrUrl.ShouldBeNull();
+        (await db.BoardCardEvent.CountAsync(e => e.CardId == card.Id)).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task Rejects_when_target_branch_missing_on_remote()
+    {
+        await using var db = CreateDb();
+        var teamId = Guid.NewGuid();
+        var (_, _, card, _) = SeedBoardAndCard(db, teamId, bindRepo: true, defaultBranch: "master");
+        await db.SaveChangesAsync();
+
+        var prs = new FakePullRequestService
+        {
+            OnCompare = (_, _, _, _, _) => Task.FromResult(new RemoteBranchComparison
+            {
+                SourceBranchExists = true,
+                TargetBranchExists = false,
+                AheadBy = 0,
+            }),
+        };
+        var service = new BoardPullRequestService(db, prs);
+
+        var ex = await Should.ThrowAsync<BoardException>(() => service.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/card-1",
+            TargetBranch = "missing-base",
+            Title = "Missing target",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+
+        ex.Kind.ShouldBe(FailureKind.Invalid);
+        ex.Message.ShouldContain("missing-base");
+        prs.ListCallCount.ShouldBe(0);
+        prs.OpenCallCount.ShouldBe(0);
+    }
+
+    [Theory]
+    [InlineData(0, 0, "没有任何新提交")]
+    [InlineData(0, null, "没有任何新提交")]
+    [InlineData(1, 0, "没有有效文件变更")]
+    public async Task Rejects_empty_pr_when_no_ahead_commits_or_no_changed_files(int aheadBy, int? changedFilesCount, string expectedMessage)
+    {
+        await using var db = CreateDb();
+        var teamId = Guid.NewGuid();
+        var (_, _, card, _) = SeedBoardAndCard(db, teamId, bindRepo: true, defaultBranch: "master");
+        await db.SaveChangesAsync();
+
+        var prs = new FakePullRequestService
+        {
+            OnCompare = (_, _, _, _, _) => Task.FromResult(new RemoteBranchComparison
+            {
+                SourceBranchExists = true,
+                TargetBranchExists = true,
+                AheadBy = aheadBy,
+                ChangedFilesCount = changedFilesCount,
+            }),
+        };
+        var service = new BoardPullRequestService(db, prs);
+
+        var ex = await Should.ThrowAsync<BoardException>(() => service.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/empty-diff",
+            Title = "Empty diff",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+
+        ex.Kind.ShouldBe(FailureKind.Invalid);
+        ex.Message.ShouldContain(expectedMessage);
+        prs.ListCallCount.ShouldBe(0);
+        prs.OpenCallCount.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task Allows_opening_pr_when_ahead_commit_exists_and_changed_files_count_is_unknown()
+    {
+        await using var db = CreateDb();
+        var teamId = Guid.NewGuid();
+        var (_, _, card, _) = SeedBoardAndCard(db, teamId, bindRepo: true, defaultBranch: "master");
+        await db.SaveChangesAsync();
+
+        var prs = new FakePullRequestService
+        {
+            OnCompare = (_, _, _, _, _) => Task.FromResult(new RemoteBranchComparison
+            {
+                SourceBranchExists = true,
+                TargetBranchExists = true,
+                AheadBy = 1,
+                ChangedFilesCount = null,
+            }),
+            OnOpen = (_, _, input, _, _) => Task.FromResult(MakePr(102, input.SourceBranch, input.TargetBranch)),
+        };
+        var service = new BoardPullRequestService(db, prs);
+
+        var result = await service.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/timeout-diff",
+            Title = "Large diff PR",
+            ActorLabel = "user",
+        }, CancellationToken.None);
+
+        result.Number.ShouldBe(102);
+        prs.OpenCallCount.ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task Maps_provider_errors_thrown_during_compare_branches()
+    {
+        await using var db = CreateDb();
+        var teamId = Guid.NewGuid();
+        var (_, _, card, _) = SeedBoardAndCard(db, teamId, bindRepo: true);
+        await db.SaveChangesAsync();
+
+        var scopePrs = new FakePullRequestService
+        {
+            OnCompare = (_, _, _, _, _) => throw new ProviderInsufficientScopeException(
+                ProviderKind.GitLab,
+                "CompareBranchesAsync",
+                ["read_api"],
+                ["read_repository"]),
+        };
+        var exScope = await Should.ThrowAsync<BoardException>(() => new BoardPullRequestService(db, scopePrs).OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/scope",
+            Title = "Scope error",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+        exScope.Kind.ShouldBe(FailureKind.Unprocessable);
+        exScope.Code.ShouldBe(FailureCodes.OAuthInsufficientScope);
+
+        var authPrs = new FakePullRequestService
+        {
+            OnCompare = (_, _, _, _, _) => throw new ProviderApiException(
+                ProviderKind.GitLab,
+                401,
+                "CompareBranchesAsync",
+                "Unauthorized",
+                new Exception("raw")),
+        };
+        var ex401 = await Should.ThrowAsync<BoardException>(() => new BoardPullRequestService(db, authPrs).OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/unauth",
+            Title = "401 error",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+        ex401.Kind.ShouldBe(FailureKind.Unprocessable);
+        ex401.Code.ShouldBe(FailureCodes.ProviderUnauthorized);
+
+        var forbiddenPrs = new FakePullRequestService
+        {
+            OnCompare = (_, _, _, _, _) => throw new ProviderApiException(
+                ProviderKind.GitLab,
+                403,
+                "CompareBranchesAsync",
+                "Forbidden",
+                new Exception("raw")),
+        };
+        var ex403 = await Should.ThrowAsync<BoardException>(() => new BoardPullRequestService(db, forbiddenPrs).OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/forbidden",
+            Title = "403 error",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+        ex403.Kind.ShouldBe(FailureKind.Forbidden);
+        ex403.Code.ShouldBe(FailureCodes.ProviderUnauthorized);
     }
 
     private sealed class StubCurrentTeam(Guid id) : ICurrentTeam

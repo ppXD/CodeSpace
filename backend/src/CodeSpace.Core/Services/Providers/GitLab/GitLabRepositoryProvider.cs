@@ -1,3 +1,4 @@
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using CodeSpace.Core.Services.Providers.Auth;
@@ -276,6 +277,79 @@ public sealed partial class GitLabRepositoryProvider : IRepositoryCatalogCapabil
         var labelColors = TryFetchProjectLabelColors(client, projectId);
         return ToRemotePullRequest(mr, labelColors);
     }
+
+    public async Task<RemoteBranchComparison> CompareBranchesAsync(ProviderContext context, RemoteRepository repository, string targetBranch, string sourceBranch, CancellationToken cancellationToken)
+    {
+        var (_, host, credential) = await BuildAuthedAsync(context, cancellationToken).ConfigureAwait(false);
+        var projectId = int.Parse(repository.ExternalId);
+        var encodedHost = host.TrimEnd('/');
+
+        return await _resilience.ExecuteAsync(context.Instance, nameof(CompareBranchesAsync), async ct =>
+        {
+            var branchUrl = $"{encodedHost}/api/v4/projects/{projectId}/repository/branches/{Uri.EscapeDataString(sourceBranch)}";
+            using (var branchRequest = new HttpRequestMessage(HttpMethod.Get, branchUrl))
+            using (var branchResponse = await GitLabHttp.SendAsync(branchRequest, credential, ct).ConfigureAwait(false))
+            {
+                if (branchResponse.StatusCode == HttpStatusCode.NotFound)
+                {
+                    return new RemoteBranchComparison
+                    {
+                        SourceBranchExists = false,
+                        TargetBranchExists = true,
+                        AheadBy = 0,
+                    };
+                }
+
+                if (!branchResponse.IsSuccessStatusCode)
+                    throw await BuildCompareFailureAsync(branchResponse, credential, ct).ConfigureAwait(false);
+            }
+
+            var compareUrl = $"{encodedHost}/api/v4/projects/{projectId}/repository/compare?from={Uri.EscapeDataString(targetBranch)}&to={Uri.EscapeDataString(sourceBranch)}&straight=false";
+            using var compareRequest = new HttpRequestMessage(HttpMethod.Get, compareUrl);
+            using var compareResponse = await GitLabHttp.SendAsync(compareRequest, credential, ct).ConfigureAwait(false);
+
+            if (compareResponse.StatusCode == HttpStatusCode.NotFound)
+            {
+                return new RemoteBranchComparison
+                {
+                    SourceBranchExists = true,
+                    TargetBranchExists = false,
+                    AheadBy = 0,
+                };
+            }
+
+            if (!compareResponse.IsSuccessStatusCode)
+                throw await BuildCompareFailureAsync(compareResponse, credential, ct).ConfigureAwait(false);
+
+            var json = await compareResponse.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var compare = JsonSerializer.Deserialize<GitLabCompareJson>(json, _snakeCaseJson);
+            var aheadBy = compare?.Commits?.Count ?? 0;
+            var changedFilesCount = compare?.CompareTimeout == true ? (int?)null : compare?.Diffs?.Count ?? 0;
+
+            return new RemoteBranchComparison
+            {
+                SourceBranchExists = true,
+                TargetBranchExists = true,
+                AheadBy = aheadBy,
+                ChangedFilesCount = changedFilesCount,
+            };
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<Exception> BuildCompareFailureAsync(HttpResponseMessage response, GitLabCredential credential, CancellationToken cancellationToken)
+    {
+        var statusCode = (int)response.StatusCode;
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        var scrubbed = CredentialNeedles.Strike(body, [credential.Token]);
+
+        var scopeGap = _unapproveScopeClassifier.ClassifyScope(statusCode, scrubbed, scrubbed, nameof(CompareBranchesAsync));
+        if (scopeGap != null) return scopeGap;
+
+        var detail = string.IsNullOrWhiteSpace(scrubbed) ? $"compare failed (HTTP {statusCode})" : scrubbed;
+        return new ProviderApiException(ProviderKind.GitLab, statusCode, nameof(CompareBranchesAsync), detail, new HttpRequestException($"GitLab compare returned HTTP {statusCode}"));
+    }
+
+    private sealed record GitLabCompareJson(List<JsonElement>? Commits, List<JsonElement>? Diffs, bool? CompareTimeout);
 
     public async Task<RemotePullRequest> GetPullRequestAsync(ProviderContext context, RemoteRepository repository, int number, CancellationToken cancellationToken)
     {

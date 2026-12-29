@@ -39,6 +39,12 @@ public sealed class PullRequestService : IPullRequestService, IScopedDependency
         return await catalog.GetPullRequestAsync(context, remote, number, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<RemoteBranchComparison> CompareBranchesAsync(Guid repositoryId, Guid teamId, string targetBranch, string sourceBranch, CancellationToken cancellationToken)
+    {
+        var (catalog, context, remote) = await ResolveAsync(repositoryId, teamId, cancellationToken).ConfigureAwait(false);
+        return await catalog.CompareBranchesAsync(context, remote, targetBranch, sourceBranch, cancellationToken).ConfigureAwait(false);
+    }
+
     public async Task<IReadOnlyList<RemotePullRequestCommit>> ListCommitsAsync(Guid repositoryId, Guid teamId, int number, CancellationToken cancellationToken)
     {
         var (catalog, context, remote) = await ResolveAsync(repositoryId, teamId, cancellationToken).ConfigureAwait(false);

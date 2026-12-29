@@ -76,6 +76,7 @@ public class ListPullRequestsQueryHandlerTests
         }
 
         public Task<RemotePullRequest> GetAsync(Guid r, Guid t, int n, CancellationToken c) => throw new NotImplementedException();
+        public Task<RemoteBranchComparison> CompareBranchesAsync(Guid r, Guid t, string tb, string sb, CancellationToken c) => throw new NotSupportedException();
         public Task<IReadOnlyList<RemotePullRequestCommit>> ListCommitsAsync(Guid r, Guid t, int n, CancellationToken c) => throw new NotImplementedException();
         public Task<IReadOnlyList<RemotePullRequestFile>> ListFilesAsync(Guid r, Guid t, int n, CancellationToken c) => throw new NotImplementedException();
         public Task<RemotePullRequestCounts> GetCountsAsync(Guid r, Guid t, CancellationToken c) => throw new NotImplementedException();

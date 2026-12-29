@@ -139,6 +139,49 @@ public sealed partial class GitHubRepositoryProvider : IRepositoryCatalogCapabil
         return await _resilience.ExecuteAsync(context.Instance, nameof(FindPullRequestByBranchAsync), _ => FindOpenPullRequestAsync(client, repository, sourceBranch, targetBranch), cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<RemoteBranchComparison> CompareBranchesAsync(ProviderContext context, RemoteRepository repository, string targetBranch, string sourceBranch, CancellationToken cancellationToken)
+    {
+        var client = await BuildClientAsync(context, cancellationToken).ConfigureAwait(false);
+
+        return await _resilience.ExecuteAsync(context.Instance, nameof(CompareBranchesAsync), async _ =>
+        {
+            try
+            {
+                await client.Repository.Branch.Get(repository.NamespacePath, repository.Name, sourceBranch).ConfigureAwait(false);
+            }
+            catch (Octokit.NotFoundException)
+            {
+                return new RemoteBranchComparison
+                {
+                    SourceBranchExists = false,
+                    TargetBranchExists = true,
+                    AheadBy = 0,
+                };
+            }
+
+            try
+            {
+                var compare = await client.Repository.Commit.Compare(repository.NamespacePath, repository.Name, targetBranch, sourceBranch).ConfigureAwait(false);
+                return new RemoteBranchComparison
+                {
+                    SourceBranchExists = true,
+                    TargetBranchExists = true,
+                    AheadBy = compare.AheadBy,
+                    ChangedFilesCount = compare.Files?.Count,
+                };
+            }
+            catch (Octokit.NotFoundException)
+            {
+                return new RemoteBranchComparison
+                {
+                    SourceBranchExists = true,
+                    TargetBranchExists = false,
+                    AheadBy = 0,
+                };
+            }
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
     private static async Task<RemotePullRequest?> FindOpenPullRequestAsync(GitHubClient client, RemoteRepository repository, string sourceBranch, string targetBranch)
     {
         // GitHub's own head filter (owner:branch). OPEN only — a bind-or-create check that found an

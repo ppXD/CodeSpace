@@ -83,6 +83,23 @@ public sealed class BoardPullRequestService : IBoardPullRequestService
         bool reused;
         try
         {
+            var comparison = await _pullRequests.CompareBranchesAsync(
+                    repository.Id,
+                    input.TeamId,
+                    targetBranch,
+                    sourceBranch,
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            if (!comparison.SourceBranchExists)
+                throw BoardException.Invalid($"远端仓库中尚不存在分支 {sourceBranch}，请先将代码提交并推送到远端后再创建 PR。");
+            if (!comparison.TargetBranchExists)
+                throw BoardException.Invalid($"远端仓库中不存在目标分支 {targetBranch}，请检查目标分支名称后重试。");
+            if (comparison.AheadBy <= 0)
+                throw BoardException.Invalid($"远端分支 {sourceBranch} 相对目标分支 {targetBranch} 没有任何新提交，无法创建空 PR。");
+            if (comparison.ChangedFilesCount == 0)
+                throw BoardException.Invalid($"远端分支 {sourceBranch} 相对目标分支 {targetBranch} 没有有效文件变更，无法创建空 PR。");
+
             var existing = await FindExistingOpenPrAsync(
                     repository.Id,
                     input.TeamId,

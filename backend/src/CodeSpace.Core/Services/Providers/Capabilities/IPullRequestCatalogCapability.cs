@@ -33,6 +33,12 @@ public interface IPullRequestCatalogCapability : IProviderCapability
     Task<RemotePullRequest?> FindPullRequestByBranchAsync(ProviderContext context, RemoteRepository repository, string sourceBranch, string targetBranch, CancellationToken cancellationToken);
 
     /// <summary>
+    /// Compares <paramref name="sourceBranch"/> against <paramref name="targetBranch"/> on the remote repository
+    /// to verify both branches exist and determine commit/file deltas before opening a pull/merge request.
+    /// </summary>
+    Task<RemoteBranchComparison> CompareBranchesAsync(ProviderContext context, RemoteRepository repository, string targetBranch, string sourceBranch, CancellationToken cancellationToken);
+
+    /// <summary>
     /// Fetch a single PR with its full body + diff stats. <paramref name="number"/> is the
     /// per-repo number shown to users (#42 on GitHub, !42 on GitLab) — NOT the global
     /// <see cref="RemotePullRequest.ExternalId"/>. Returns null when the PR doesn't exist

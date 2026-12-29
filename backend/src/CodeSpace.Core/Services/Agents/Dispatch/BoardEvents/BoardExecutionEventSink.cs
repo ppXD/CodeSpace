@@ -737,6 +737,10 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
         DateTimeOffset closedAt,
         CancellationToken cancellationToken)
     {
+        var deliverableBranch = !string.IsNullOrWhiteSpace(context.Projection.BranchName)
+            && context.Projection.ChangedFilesCount is null or > 0
+            ? context.Projection.BranchName.Trim()
+            : null;
         var updated = context.DetachedAfterClose
             ? await _db.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE board_card
@@ -749,8 +753,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
                     delivered_at = NULL,
                     delivery_summary = NULL,
                     pr_url = NULL,
-                    produced_branch = CASE WHEN NULLIF(BTRIM({context.Projection.BranchName}), '') IS NOT NULL THEN NULLIF(BTRIM({context.Projection.BranchName}), '') ELSE produced_branch END,
-                    changed_files_count = CASE WHEN NULLIF(BTRIM({context.Projection.BranchName}), '') IS NOT NULL THEN {context.Projection.ChangedFilesCount} ELSE changed_files_count END,
+                    produced_branch = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN NULLIF(BTRIM({deliverableBranch}), '') ELSE produced_branch END,
+                    changed_files_count = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN {context.Projection.ChangedFilesCount} ELSE changed_files_count END,
                     last_modified_date = {closedAt}
                 WHERE team_id = {context.Assignment.TeamId}
                   AND id = {context.Assignment.CardId}
@@ -770,8 +774,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
                     delivered_at = NULL,
                     delivery_summary = NULL,
                     pr_url = NULL,
-                    produced_branch = CASE WHEN NULLIF(BTRIM({context.Projection.BranchName}), '') IS NOT NULL THEN NULLIF(BTRIM({context.Projection.BranchName}), '') ELSE produced_branch END,
-                    changed_files_count = CASE WHEN NULLIF(BTRIM({context.Projection.BranchName}), '') IS NOT NULL THEN {context.Projection.ChangedFilesCount} ELSE changed_files_count END,
+                    produced_branch = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN NULLIF(BTRIM({deliverableBranch}), '') ELSE produced_branch END,
+                    changed_files_count = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN {context.Projection.ChangedFilesCount} ELSE changed_files_count END,
                     last_modified_date = {closedAt}
                 WHERE team_id = {context.Assignment.TeamId}
                   AND id = {context.Assignment.CardId}

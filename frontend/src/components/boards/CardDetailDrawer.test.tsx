@@ -727,9 +727,9 @@ describe("CardDetailDrawer", () => {
     expect(await screen.findByText(/PR #99/i)).toBeInTheDocument();
   });
 
-  it("hides Create PR button when prUrl already exists or repositoryId is missing, and displays server errors verbatim", async () => {
+  it("hides Create PR button when prUrl already exists, repositoryId is missing, or changedFilesCount is 0/null, and displays server errors verbatim", async () => {
     detailState.data = {
-      card: makeCard({ repositoryId: "repo-1", producedBranch: "codespace/card-7", prUrl: "https://github.com/acme/web/pull/1" }),
+      card: makeCard({ repositoryId: "repo-1", producedBranch: "codespace/card-7", changedFilesCount: 1, prUrl: "https://github.com/acme/web/pull/1" }),
       timeline: [],
     };
     const v1 = renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
@@ -737,16 +737,32 @@ describe("CardDetailDrawer", () => {
     v1.unmount();
 
     detailState.data = {
-      card: makeCard({ repositoryId: null, producedBranch: "codespace/card-7", prUrl: null }),
+      card: makeCard({ repositoryId: null, producedBranch: "codespace/card-7", changedFilesCount: 1, prUrl: null }),
       timeline: [],
     };
     const v2 = renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
     expect(screen.queryByRole("button", { name: /Create PR/i })).toBeNull();
     v2.unmount();
 
+    detailState.data = {
+      card: makeCard({ repositoryId: "repo-1", producedBranch: "codespace/card-blocked", changedFilesCount: 0, prUrl: null }),
+      timeline: [],
+    };
+    const v3 = renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /Create PR/i })).toBeNull();
+    v3.unmount();
+
+    detailState.data = {
+      card: makeCard({ repositoryId: "repo-1", producedBranch: "codespace/card-unknown", changedFilesCount: null, prUrl: null }),
+      timeline: [],
+    };
+    const v4 = renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: /Create PR/i })).toBeNull();
+    v4.unmount();
+
     openCardPullRequestMutate.mockRejectedValueOnce(new ApiError(403, "forbidden", "仓库凭据缺少 PR 写权限，请在设置中更新凭据。"));
     detailState.data = {
-      card: makeCard({ repositoryId: "repo-1", producedBranch: "codespace/card-7", prUrl: null }),
+      card: makeCard({ repositoryId: "repo-1", producedBranch: "codespace/card-7", changedFilesCount: 1, prUrl: null }),
       timeline: [],
     };
     renderDrawer(<CardDetailDrawer cardId="card-1" onClose={vi.fn()} />);
@@ -760,8 +776,8 @@ describe("CardDetailDrawer", () => {
       () => new Promise((resolve) => { resolveCardA = resolve; }),
     );
 
-    const cardA = makeCard({ id: "card-a", cardNumber: 1, repositoryId: "repo-1", producedBranch: "codespace/card-a", prUrl: null });
-    const cardB = makeCard({ id: "card-b", cardNumber: 2, repositoryId: "repo-1", producedBranch: "codespace/card-b", prUrl: null });
+    const cardA = makeCard({ id: "card-a", cardNumber: 1, repositoryId: "repo-1", producedBranch: "codespace/card-a", changedFilesCount: 2, prUrl: null });
+    const cardB = makeCard({ id: "card-b", cardNumber: 2, repositoryId: "repo-1", producedBranch: "codespace/card-b", changedFilesCount: 1, prUrl: null });
 
     detailState.data = { card: cardA, timeline: [] };
     const { rerender } = renderDrawer(<CardDetailDrawer cardId="card-a" onClose={vi.fn()} />);

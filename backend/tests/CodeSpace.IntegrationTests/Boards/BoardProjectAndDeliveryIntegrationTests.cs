@@ -240,6 +240,163 @@ public sealed class BoardProjectAndDeliveryIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task Blocked_zero_change_release_does_not_persist_produced_branch()
+    {
+        var (teamId, ownerId, projectId, _, repoId) = await SeedTeamProjectsAndRepoAsync();
+        Guid cardId;
+
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var boards = scope.Resolve<IBoardService>();
+            var group = await boards.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "BlockedZero" }, ownerId, CancellationToken.None);
+            var board = await boards.CreateBoardAsync(teamId, new CreateBoardInput
+            {
+                GroupId = group.Id,
+                Name = "Blocked Zero Board",
+                ProjectId = projectId,
+                DefaultCompletionPolicy = BoardCompletionPolicy.ExternalConfirm,
+            }, ownerId, CancellationToken.None);
+
+            var created = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+            {
+                BoardId = board.Id,
+                Title = "Blocked empty card",
+                RepositoryId = repoId,
+                SplitMode = "single",
+            }, BoardActor.User(ownerId, "Owner"), CancellationToken.None);
+            cardId = created.Card.Id;
+        }
+
+        var instance = await RegisterInstanceAsync(teamId, ownerId, repoId);
+
+        // Round 1: fresh card ends blocked with branchName + changedFilesCount = 0 -> must keep both fields null
+        Guid reqId1;
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var dispatched = await scope.Resolve<IMediator>().Send(new DispatchBoardCardCommand
+            {
+                CardId = cardId,
+                TargetMode = AgentDispatchTargetModes.Instance,
+                TargetAgentInstanceId = instance.AgentInstanceId,
+                DispatchTimeoutSeconds = 600,
+            });
+            reqId1 = dispatched.ExecutionRequestId;
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IAgentDispatchService>();
+            var claimed = await dispatch.ClaimAsync(instance, new ClaimDispatchCommand(reqId1, Guid.NewGuid(), AgentClaimModes.Auto));
+            var lease = claimed.Lease.ShouldNotBeNull();
+            (await dispatch.GrantStartAsync(instance, new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration))).Error.ShouldBeNull();
+            (await dispatch.MarkStartedAsync(instance, new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "ext-blocked-0"))).Error.ShouldBeNull();
+            (await dispatch.CompleteAsync(instance, new CompleteRunCommand(
+                lease.AgentRunId,
+                lease.LeaseId,
+                lease.LeaseGeneration,
+                AgentRunStatus.Failed,
+                JsonSerializer.SerializeToElement(new
+                {
+                    summary = "Blocked with zero changes",
+                    outcome = "blocked",
+                    branchName = "codespace/blocked-empty",
+                    changedFilesCount = 0,
+                })))).Error.ShouldBeNull();
+
+            await scope.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync(CancellationToken.None);
+
+            var afterFreshBlocked = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, cardId, CancellationToken.None)).ShouldNotBeNull();
+            afterFreshBlocked.Status.ShouldBe(BoardCardStatus.PendingDispatch);
+            afterFreshBlocked.ProducedBranch.ShouldBeNull();
+            afterFreshBlocked.ChangedFilesCount.ShouldBeNull();
+        }
+
+        // Round 2: card ends needs_input with real branch + changedFilesCount = 1 -> persists both
+        Guid reqId2;
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var dispatched = await scope.Resolve<IMediator>().Send(new DispatchBoardCardCommand
+            {
+                CardId = cardId,
+                TargetMode = AgentDispatchTargetModes.Instance,
+                TargetAgentInstanceId = instance.AgentInstanceId,
+                DispatchTimeoutSeconds = 600,
+            });
+            reqId2 = dispatched.ExecutionRequestId;
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IAgentDispatchService>();
+            var claimed = await dispatch.ClaimAsync(instance, new ClaimDispatchCommand(reqId2, Guid.NewGuid(), AgentClaimModes.Auto));
+            var lease = claimed.Lease.ShouldNotBeNull();
+            (await dispatch.GrantStartAsync(instance, new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration))).Error.ShouldBeNull();
+            (await dispatch.MarkStartedAsync(instance, new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "ext-needs-input-1"))).Error.ShouldBeNull();
+            (await dispatch.CompleteAsync(instance, new CompleteRunCommand(
+                lease.AgentRunId,
+                lease.LeaseId,
+                lease.LeaseGeneration,
+                AgentRunStatus.Failed,
+                JsonSerializer.SerializeToElement(new
+                {
+                    summary = "Needs input after pushing one file",
+                    outcome = "needs_input",
+                    branchName = "codespace/valid-wip",
+                    changedFilesCount = 1,
+                })))).Error.ShouldBeNull();
+
+            await scope.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync(CancellationToken.None);
+
+            var afterValid = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, cardId, CancellationToken.None)).ShouldNotBeNull();
+            afterValid.Status.ShouldBe(BoardCardStatus.PendingDispatch);
+            afterValid.ProducedBranch.ShouldBe("codespace/valid-wip");
+            afterValid.ChangedFilesCount.ShouldBe(1);
+        }
+
+        // Round 3: subsequent blocked run with changedFilesCount = 0 must NOT overwrite existing valid branch/count
+        Guid reqId3;
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var dispatched = await scope.Resolve<IMediator>().Send(new DispatchBoardCardCommand
+            {
+                CardId = cardId,
+                TargetMode = AgentDispatchTargetModes.Instance,
+                TargetAgentInstanceId = instance.AgentInstanceId,
+                DispatchTimeoutSeconds = 600,
+            });
+            reqId3 = dispatched.ExecutionRequestId;
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IAgentDispatchService>();
+            var claimed = await dispatch.ClaimAsync(instance, new ClaimDispatchCommand(reqId3, Guid.NewGuid(), AgentClaimModes.Auto));
+            var lease = claimed.Lease.ShouldNotBeNull();
+            (await dispatch.GrantStartAsync(instance, new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration))).Error.ShouldBeNull();
+            (await dispatch.MarkStartedAsync(instance, new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "ext-blocked-0-retry"))).Error.ShouldBeNull();
+            (await dispatch.CompleteAsync(instance, new CompleteRunCommand(
+                lease.AgentRunId,
+                lease.LeaseId,
+                lease.LeaseGeneration,
+                AgentRunStatus.Failed,
+                JsonSerializer.SerializeToElement(new
+                {
+                    summary = "Blocked retry with zero changes",
+                    outcome = "blocked",
+                    branchName = "codespace/blocked-empty",
+                    changedFilesCount = 0,
+                })))).Error.ShouldBeNull();
+
+            await scope.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync(CancellationToken.None);
+
+            var afterRetryBlocked = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, cardId, CancellationToken.None)).ShouldNotBeNull();
+            afterRetryBlocked.Status.ShouldBe(BoardCardStatus.PendingDispatch);
+            afterRetryBlocked.ProducedBranch.ShouldBe("codespace/valid-wip");
+            afterRetryBlocked.ChangedFilesCount.ShouldBe(1);
+        }
+    }
+
     private async Task<(Guid TeamId, Guid OwnerId, Guid ProjectId, Guid OtherProjectId, Guid RepoId)> SeedTeamProjectsAndRepoAsync()
     {
         var teamId = Guid.NewGuid();
