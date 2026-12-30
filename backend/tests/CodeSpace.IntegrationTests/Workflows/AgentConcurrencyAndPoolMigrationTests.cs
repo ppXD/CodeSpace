@@ -317,6 +317,27 @@ public sealed class AgentConcurrencyAndPoolMigrationTests(PostgresFixture fixtur
                 Param("@userId", userId)));
         nonPoolWithPoolEx.SqlState.ShouldBe(PostgresErrorCodes.CheckViolation);
 
+        // Card with dispatch_mode = NULL and target_agent_pool_id set (no execution request) -> 23514.
+        var nullModeWithPoolEx = await Should.ThrowAsync<PostgresException>(() =>
+            ExecuteAsync(conn, """
+                INSERT INTO board_card (
+                    id, team_id, board_id, card_number, title, status,
+                    dispatch_managed, current_execution_request_id,
+                    dispatch_mode, target_agent_pool_id,
+                    created_by, last_modified_by)
+                VALUES (
+                    @cardId, @teamId, @boardId, 6, 'Null Mode With Pool Card', 'PendingDispatch',
+                    FALSE, NULL,
+                    NULL, @poolId,
+                    @userId, @userId);
+                """,
+                Param("@cardId", Guid.NewGuid()),
+                Param("@teamId", teamId),
+                Param("@boardId", boardId),
+                Param("@poolId", poolId),
+                Param("@userId", userId)));
+        nullModeWithPoolEx.SqlState.ShouldBe(PostgresErrorCodes.CheckViolation);
+
         // Direct insert into agent_dispatch_board_assignment with invalid Pool row -> 23514.
         var directReqId = Guid.NewGuid();
         var directCardId = Guid.NewGuid();

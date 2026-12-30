@@ -165,20 +165,58 @@ CREATE INDEX IF NOT EXISTS ix_agent_dispatch_board_assignment_pool
       AND current_agent_run_id IS NULL
       AND target_agent_pool_id IS NOT NULL;
 
--- 5. Extend board_card and refresh WP5 dispatch triggers when the board schema is present.
-DO $migration$
+-- 5. Update wp5_install_board_dispatch() before checking board_card so late board
+-- deployment via ensure_board_dispatch.sql installs the identical Pool-aware schema
+-- and triggers, then invoke it immediately for databases where board_card exists.
+CREATE OR REPLACE FUNCTION wp5_install_board_dispatch()
+RETURNS void AS $wp5$
 BEGIN
     IF to_regclass('board_card') IS NULL THEN
         RETURN;
     END IF;
 
     ALTER TABLE board_card
+        ADD COLUMN IF NOT EXISTS dispatch_managed BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD COLUMN IF NOT EXISTS current_execution_request_id UUID,
+        ADD COLUMN IF NOT EXISTS assignment_revision BIGINT NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS dispatch_mode VARCHAR(32),
+        ADD COLUMN IF NOT EXISTS target_assignee_user_id UUID,
+        ADD COLUMN IF NOT EXISTS target_agent_instance_id UUID,
         ADD COLUMN IF NOT EXISTS target_agent_pool_id UUID NULL,
-        ADD COLUMN IF NOT EXISTS dispatch_selector_jsonb JSONB NULL;
+        ADD COLUMN IF NOT EXISTS dispatch_selector_jsonb JSONB NULL,
+        ADD COLUMN IF NOT EXISTS dispatch_deadline_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS dispatch_commit_sha VARCHAR(128),
+        ADD COLUMN IF NOT EXISTS dispatch_acceptance_criteria TEXT,
+        ADD COLUMN IF NOT EXISTS current_agent_run_id UUID,
+        ADD COLUMN IF NOT EXISTS dispatch_closed_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS dispatch_closed_reason VARCHAR(64);
+
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'board_card'::regclass
+                   AND conname = 'ck_board_card_dispatch_revision') THEN
+        ALTER TABLE board_card ADD CONSTRAINT ck_board_card_dispatch_revision
+            CHECK (assignment_revision >= 0);
+    END IF;
 
     ALTER TABLE board_card DROP CONSTRAINT IF EXISTS ck_board_card_dispatch_mode;
     ALTER TABLE board_card ADD CONSTRAINT ck_board_card_dispatch_mode
         CHECK (dispatch_mode IS NULL OR dispatch_mode IN ('Member', 'Instance', 'Builtin', 'Pool'));
+
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'board_card'::regclass
+                   AND conname = 'ck_board_card_dispatch_lease_exclusive') THEN
+        ALTER TABLE board_card ADD CONSTRAINT ck_board_card_dispatch_lease_exclusive
+            CHECK (
+                active_lease_id IS NULL
+                OR (
+                    NOT dispatch_managed
+                    AND current_execution_request_id IS NULL
+                    AND current_agent_run_id IS NULL
+                )
+            );
+    END IF;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_board_card_current_dispatch_request
+        ON board_card (current_execution_request_id)
+        WHERE current_execution_request_id IS NOT NULL;
 
     CREATE OR REPLACE FUNCTION board_card_dispatch_guard()
     RETURNS trigger AS $$
@@ -190,8 +228,7 @@ BEGIN
             RAISE EXCEPTION '看板卡片不能同时持有旧租约与 WP5 派工' USING ERRCODE = '23514';
         END IF;
 
-        IF NEW.dispatch_mode IS NOT NULL
-           AND NEW.dispatch_mode <> 'Pool'
+        IF NEW.dispatch_mode IS DISTINCT FROM 'Pool'
            AND NEW.target_agent_pool_id IS NOT NULL THEN
             RAISE EXCEPTION '非 Pool 模式禁止设置 target_agent_pool_id' USING ERRCODE = '23514';
         END IF;
@@ -280,5 +317,18 @@ BEGIN
         RETURN NEW;
     END;
     $$ LANGUAGE plpgsql;
-END
-$migration$;
+
+    DROP TRIGGER IF EXISTS trg_board_card_dispatch_guard ON board_card;
+    CREATE TRIGGER trg_board_card_dispatch_guard
+        BEFORE INSERT OR UPDATE ON board_card
+        FOR EACH ROW EXECUTE FUNCTION board_card_dispatch_guard();
+
+    DROP TRIGGER IF EXISTS trg_board_card_dispatch_sync ON board_card;
+    CREATE TRIGGER trg_board_card_dispatch_sync
+        AFTER INSERT OR UPDATE ON board_card
+        FOR EACH ROW EXECUTE FUNCTION board_card_dispatch_sync();
+    RETURN;
+END;
+$wp5$ LANGUAGE plpgsql;
+
+SELECT wp5_install_board_dispatch();
