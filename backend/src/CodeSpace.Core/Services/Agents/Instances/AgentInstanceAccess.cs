@@ -85,7 +85,8 @@ public sealed class AgentInstanceAccess(CodeSpaceDbContext db, ICurrentTeam team
     internal static Task<AgentInstance?> LockAsync(CodeSpaceDbContext db, Guid teamId, Guid id, CancellationToken ct)
     {
         if (db.Database.CurrentTransaction == null) throw new InvalidOperationException("执行端写入需要事务。");
-        return db.AgentInstance.FromSql($"SELECT * FROM agent_instance WHERE team_id = {teamId} AND id = {id} FOR UPDATE")
+        // 使用 FOR NO KEY UPDATE 保持并发认领与变更互斥，同时不阻塞看板派工插入时的外键 FOR KEY SHARE 检查。
+        return db.AgentInstance.FromSql($"SELECT * FROM agent_instance WHERE team_id = {teamId} AND id = {id} FOR NO KEY UPDATE")
             .SingleOrDefaultAsync(ct);
     }
 

@@ -1061,13 +1061,36 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         return grants.ToHashSet();
     }
 
-    private Task<bool> IsInstanceBusyAsync(AgentInstance instance, CancellationToken cancellationToken) =>
-        db.AgentRunDispatch.AsNoTracking().AnyAsync(row => row.TeamId == instance.TeamId
-            && row.AgentInstanceId == instance.Id && row.LeaseGeneration > 0
+    public Task<int> CountActiveDispatchesAsync(Guid teamId, Guid instanceId, CancellationToken cancellationToken) =>
+        db.AgentRunDispatch.AsNoTracking().CountAsync(row => row.TeamId == teamId
+            && row.AgentInstanceId == instanceId && row.LeaseGeneration > 0
             && (row.DispatchState == AgentDispatchStates.Leased
                 || row.DispatchState == AgentDispatchStates.StartGranted
                 || row.DispatchState == AgentDispatchStates.Started
                 || row.DispatchState == AgentDispatchStates.Uncertain), cancellationToken);
+
+    public async Task<IReadOnlyDictionary<Guid, int>> CountActiveDispatchesBatchAsync(Guid teamId,
+        IReadOnlyCollection<Guid> instanceIds, CancellationToken cancellationToken)
+    {
+        if (instanceIds.Count == 0) return new Dictionary<Guid, int>();
+        var ids = instanceIds.Distinct().ToArray();
+        var rows = await db.AgentRunDispatch.AsNoTracking()
+            .Where(row => row.TeamId == teamId
+                && row.AgentInstanceId != null
+                && ids.Contains(row.AgentInstanceId.Value)
+                && row.LeaseGeneration > 0
+                && (row.DispatchState == AgentDispatchStates.Leased
+                    || row.DispatchState == AgentDispatchStates.StartGranted
+                    || row.DispatchState == AgentDispatchStates.Started
+                    || row.DispatchState == AgentDispatchStates.Uncertain))
+            .GroupBy(row => row.AgentInstanceId!.Value)
+            .Select(group => new { InstanceId = group.Key, Count = group.Count() })
+            .ToListAsync(cancellationToken);
+        return rows.ToDictionary(row => row.InstanceId, row => row.Count);
+    }
+
+    private async Task<bool> IsInstanceBusyAsync(AgentInstance instance, CancellationToken cancellationToken) =>
+        await CountActiveDispatchesAsync(instance.TeamId, instance.Id, cancellationToken) >= instance.MaxConcurrentRuns;
 
     private async Task<bool> IsWriterMemberAsync(Guid teamId, Guid? userId, CancellationToken cancellationToken) =>
         userId is { } owner && await db.TeamMembership.AsNoTracking().AnyAsync(row => row.TeamId == teamId

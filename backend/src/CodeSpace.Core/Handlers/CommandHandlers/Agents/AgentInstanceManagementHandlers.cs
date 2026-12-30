@@ -14,7 +14,7 @@ namespace CodeSpace.Core.Handlers.CommandHandlers.Agents;
 public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, AgentInstanceAccess access,
     AgentInstanceCredentials credentials, AgentInstanceGrants grants, AgentInstanceProjection projection,
     AgentInstanceTrialStore trials, IAgentInstanceConnectionRegistry connections, TransactionCompletionCallbacks completion,
-    IAgentDispatchService dispatches) :
+    IAgentDispatchService dispatches, BoardDispatchLifecycleService boardDispatches) :
     IRequestHandler<ReplaceAgentInstanceLabelsCommand, AgentInstanceDto>,
     IRequestHandler<ReplaceAgentInstanceGrantsCommand, AgentInstanceDto>,
     IRequestHandler<ChangeAgentInstanceStateCommand, AgentInstanceDto>,
@@ -65,15 +65,19 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
         var hasHostDeviceKey = r.HostDeviceKey is not null;
         var hasRequireLabelMatch = r.RequireLabelMatch.HasValue;
         var hasCapabilitiesSummary = r.CapabilitiesSummary is not null;
+        var hasMaxConcurrentRuns = r.MaxConcurrentRuns.HasValue;
+        var hasDispatchScope = r.DispatchScope is not null;
         string? normalizedModel = null;
         string? normalizedDisplayName = null;
         string? normalizedDescription = null;
         string? normalizedHostDeviceKey = null;
         string? normalizedProfileSummaryJson = null;
+        string? normalizedDispatchScope = null;
         if (r.Action == "settings")
         {
             if (!hasAutoAccept && !hasModel && !hasDisplayName && !hasDescription
-                && !hasHostDeviceKey && !hasRequireLabelMatch && !hasCapabilitiesSummary)
+                && !hasHostDeviceKey && !hasRequireLabelMatch && !hasCapabilitiesSummary
+                && !hasMaxConcurrentRuns && !hasDispatchScope)
                 throw AgentInstanceException.Invalid();
             if (hasModel)
             {
@@ -89,6 +93,15 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
                 normalizedHostDeviceKey = AgentInstanceProfileMetadata.NormalizeHostDeviceKey(r.HostDeviceKey);
             if (hasCapabilitiesSummary)
                 normalizedProfileSummaryJson = AgentInstanceProfileMetadata.SerializeSummary(r.CapabilitiesSummary);
+            if (hasMaxConcurrentRuns && r.MaxConcurrentRuns!.Value is < AgentInstanceProfileMetadata.MinMaxConcurrentRuns
+                or > AgentInstanceProfileMetadata.MaxMaxConcurrentRuns)
+                throw AgentInstanceException.Invalid();
+            if (hasDispatchScope)
+            {
+                var trimmed = r.DispatchScope!.Trim();
+                if (!AgentInstanceDispatchScopes.IsDefined(trimmed)) throw AgentInstanceException.Invalid();
+                normalizedDispatchScope = trimmed;
+            }
         }
         var unchanged = r.Action switch
         {
@@ -102,7 +115,9 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
                 && (!hasDescription || string.Equals(item.Description, normalizedDescription, StringComparison.Ordinal))
                 && (!hasHostDeviceKey || string.Equals(item.HostDeviceKey, normalizedHostDeviceKey, StringComparison.Ordinal))
                 && (!hasRequireLabelMatch || item.RequireLabelMatch == r.RequireLabelMatch!.Value)
-                && (!hasCapabilitiesSummary || AgentInstanceProfileMetadata.SummaryEquals(item.ProfileSummaryJson, normalizedProfileSummaryJson)),
+                && (!hasCapabilitiesSummary || AgentInstanceProfileMetadata.SummaryEquals(item.ProfileSummaryJson, normalizedProfileSummaryJson))
+                && (!hasMaxConcurrentRuns || item.MaxConcurrentRuns == r.MaxConcurrentRuns!.Value)
+                && (!hasDispatchScope || string.Equals(item.DispatchScope, normalizedDispatchScope, StringComparison.Ordinal)),
             _ => false
         };
         if (unchanged && r.Version > 0 && r.Version <= item.Version) return await projection.GetAsync(item.Id, ct);
@@ -130,6 +145,8 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
                 if (hasHostDeviceKey) item.HostDeviceKey = normalizedHostDeviceKey;
                 if (hasRequireLabelMatch) item.RequireLabelMatch = r.RequireLabelMatch!.Value;
                 if (hasCapabilitiesSummary) item.ProfileSummaryJson = normalizedProfileSummaryJson!;
+                if (hasMaxConcurrentRuns) item.MaxConcurrentRuns = r.MaxConcurrentRuns!.Value;
+                if (hasDispatchScope) item.DispatchScope = normalizedDispatchScope!;
                 break;
             default: throw AgentInstanceException.Invalid();
         }
@@ -151,17 +168,9 @@ public sealed class AgentInstanceManagementHandlers(CodeSpaceDbContext db, Agent
         if (!item.AutoAcceptEnabled)
             throw AgentInstanceException.Conflict("请先开启执行端的自动接单后再发起试运行。");
 
-        var busy = await db.AgentRunDispatch.AsNoTracking().AnyAsync(
-            d => d.TeamId == item.TeamId
-                && d.AgentInstanceId == item.Id
-                && d.LeaseGeneration > 0
-                && (d.DispatchState == AgentDispatchStates.Leased
-                    || d.DispatchState == AgentDispatchStates.StartGranted
-                    || d.DispatchState == AgentDispatchStates.Started
-                    || d.DispatchState == AgentDispatchStates.Uncertain),
-            ct);
-        if (busy)
-            throw AgentInstanceException.Conflict("执行端当前正在运行任务，请等待完成后再发起试运行。");
+        var activeCount = await boardDispatches.CountActiveDispatchesAsync(item.TeamId, item.Id, ct);
+        if (activeCount >= item.MaxConcurrentRuns)
+            throw AgentInstanceException.Conflict("执行端并发槽位已满，请等待在途任务完成后再发起试运行。");
 
         completion.RegisterAfterCommit(_ => trials.PushAsync(trial, async (notice, token) =>
         {

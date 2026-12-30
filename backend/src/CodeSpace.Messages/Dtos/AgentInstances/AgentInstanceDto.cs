@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using CodeSpace.Messages.Agents;
 
 namespace CodeSpace.Messages.Dtos.AgentInstances;
 
@@ -28,6 +29,10 @@ public sealed record AgentInstanceDto
     public string? PauseReason { get; init; }
     public required bool AutoAcceptEnabled { get; init; }
     public bool RequireLabelMatch { get; init; }
+    public int MaxConcurrentRuns { get; init; } = 1;
+    public string DispatchScope { get; init; } = AgentInstanceDispatchScopes.OwnerAssignedOnly;
+    public string SourceOrigin { get; init; } = AgentInstanceSourceOrigins.Manual;
+    public int ActiveRunCount { get; init; }
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public AgentInstanceCapabilitiesSummary? CapabilitiesSummary { get; init; }
@@ -42,6 +47,9 @@ public sealed record AgentInstanceDto
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<Guid>? RepositoryIds { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<Guid>? MappedRepositoryIds { get; init; }
 
     public IReadOnlyList<string> AllowedActions { get; init; } = [];
     public required long Version { get; init; }

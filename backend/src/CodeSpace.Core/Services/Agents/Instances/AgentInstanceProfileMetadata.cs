@@ -13,6 +13,8 @@ public static class AgentInstanceProfileMetadata
     public const int MaxCapabilityItems = 50;
     public const int MaxCapabilityInputItems = MaxCapabilityItems * 4;
     public const int MaxCapabilityNameLength = 128;
+    public const int MinMaxConcurrentRuns = 1;
+    public const int MaxMaxConcurrentRuns = 8;
 
     public static bool TryNormalizeDeviceLabel(string? value, out string? normalized)
     {
@@ -119,6 +121,36 @@ public static class AgentInstanceProfileMetadata
                 SkillNames = skills,
                 McpServerNames = mcps,
             };
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public static IReadOnlySet<Guid>? ParseMappedRepositoryIds(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        var trimmed = json.Trim();
+        if (trimmed == "{}") return null;
+
+        try
+        {
+            using var document = JsonDocument.Parse(trimmed);
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("mappedRepositoryIds", out var property)
+                || property.ValueKind != JsonValueKind.Array)
+                return null;
+
+            var ids = new HashSet<Guid>();
+            foreach (var item in property.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String
+                    && Guid.TryParse(item.GetString(), out var id)
+                    && id != Guid.Empty)
+                    ids.Add(id);
+            }
+            return ids;
         }
         catch (JsonException)
         {

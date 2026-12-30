@@ -39,7 +39,8 @@ public sealed class AgentInstanceContractTests
         page.GetProperty("nextCursor").GetString().ShouldBe("cursor");
         var item = page.GetProperty("items")[0];
         OnlyFields(item, "id", "displayName", "deviceLabel", "agentHostType", "os", "harness", "model",
-            "lifecycleStatus", "pauseReason", "autoAcceptEnabled", "requireLabelMatch", "lastSeenAt",
+            "lifecycleStatus", "pauseReason", "autoAcceptEnabled", "requireLabelMatch",
+            "maxConcurrentRuns", "dispatchScope", "sourceOrigin", "activeRunCount", "lastSeenAt",
             "connectionStatus", "acceptanceStatus", "labels", "repositoryIds", "allowedActions", "version");
         item.GetRawText().ShouldBe(JsonSerializer.Serialize(device, Web));
         item.GetProperty("lastSeenAt").ValueKind.ShouldBe(JsonValueKind.Null);
@@ -54,10 +55,12 @@ public sealed class AgentInstanceContractTests
         var hidden = JsonSerializer.SerializeToElement(Device(), Web);
         hidden.TryGetProperty("repositoryIds", out _).ShouldBeFalse();
         hidden.TryGetProperty("labels", out _).ShouldBeFalse();
+        hidden.TryGetProperty("mappedRepositoryIds", out _).ShouldBeFalse();
         hidden.GetProperty("allowedActions").GetArrayLength().ShouldBe(0);
-        var empty = JsonSerializer.SerializeToElement(Device() with { RepositoryIds = [], Labels = [] }, Web);
+        var empty = JsonSerializer.SerializeToElement(Device() with { RepositoryIds = [], Labels = [], MappedRepositoryIds = [] }, Web);
         empty.GetProperty("repositoryIds").GetArrayLength().ShouldBe(0);
         empty.GetProperty("labels").GetArrayLength().ShouldBe(0);
+        empty.GetProperty("mappedRepositoryIds").GetArrayLength().ShouldBe(0);
     }
 
     [Fact]
@@ -211,7 +214,8 @@ public sealed class AgentInstanceContractTests
         var json = JsonSerializer.SerializeToElement(dto, Web);
         OnlyFields(json, "id", "displayName", "description", "hostDeviceKey", "deviceLabel",
             "agentHostType", "os", "harness", "model", "lifecycleStatus", "pauseReason",
-            "autoAcceptEnabled", "requireLabelMatch", "capabilitiesSummary", "lastSeenAt",
+            "autoAcceptEnabled", "requireLabelMatch", "maxConcurrentRuns", "dispatchScope",
+            "sourceOrigin", "activeRunCount", "capabilitiesSummary", "lastSeenAt",
             "connectionStatus", "acceptanceStatus", "allowedActions", "version");
         json.GetProperty("requireLabelMatch").GetBoolean().ShouldBeTrue();
         json.GetProperty("description").GetString().ShouldBe("Frontend specialist");
@@ -340,5 +344,19 @@ public sealed class AgentInstanceContractTests
         withLease.LeaseId.ShouldBe(leaseId);
         withLease.LeaseGeneration.ShouldBe(7);
         withLease.DeviceLabel.ShouldBe("MacBook (deadbeef)");
+    }
+
+    [Fact]
+    public void Parse_mapped_repository_ids_distinguishes_missing_empty_and_valid_values()
+    {
+        AgentInstanceProfileMetadata.ParseMappedRepositoryIds(null).ShouldBeNull();
+        AgentInstanceProfileMetadata.ParseMappedRepositoryIds("").ShouldBeNull();
+        AgentInstanceProfileMetadata.ParseMappedRepositoryIds("{}").ShouldBeNull();
+        AgentInstanceProfileMetadata.ParseMappedRepositoryIds("{invalid").ShouldBeNull();
+        AgentInstanceProfileMetadata.ParseMappedRepositoryIds("""{"other":[]}""").ShouldBeNull();
+        AgentInstanceProfileMetadata.ParseMappedRepositoryIds("""{"mappedRepositoryIds":[]}""").ShouldNotBeNull().ShouldBeEmpty();
+        var mappedId = Guid.NewGuid();
+        AgentInstanceProfileMetadata.ParseMappedRepositoryIds($$$"""{"mappedRepositoryIds":["{{{mappedId}}}","{{{mappedId}}}","{{{Guid.Empty}}}","bad"]}""")
+            .ShouldNotBeNull().ShouldBe([mappedId]);
     }
 }

@@ -37,6 +37,28 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         if (!instance.CanClaim || command.Mode == AgentClaimModes.Auto && !instance.AutoAcceptEnabled)
             return new("Ineligible");
 
+        // 固定锁序第一把锁：先锁 agent_instance，再重验幂等与并发上限，避免多并发认领越过 max_concurrent_runs。
+        var storedInstance = await AgentInstanceAccess.LockAsync(db, instance.TeamId, instance.AgentInstanceId, cancellationToken);
+        replay = await ReplayAsync(db, instance, command, cancellationToken);
+        if (replay != null) return replay;
+
+        if (storedInstance == null
+            || storedInstance.OwnerUserId != instance.OwnerUserId
+            || storedInstance.LifecycleStatus != "Active"
+            || (command.Mode == AgentClaimModes.Auto && !storedInstance.AutoAcceptEnabled))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return new("Ineligible");
+        }
+
+        var activeCount = await scope.Resolve<BoardDispatchLifecycleService>()
+            .CountActiveDispatchesAsync(storedInstance.TeamId, storedInstance.Id, cancellationToken);
+        if (activeCount >= storedInstance.MaxConcurrentRuns)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return new("InstanceBusy");
+        }
+
         var eligibility = await scope.Resolve<IAgentInstanceEligibilityReader>().CheckAsync(
             new(instance, command.ExecutionRequestId, command.Mode), cancellationToken);
         if (eligibility.Error != null || eligibility.Assignment is not { } assignment)
@@ -351,7 +373,7 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
     private static string ConflictError(Exception error) =>
         FindUniqueConstraint(error) switch
         {
-            "ux_agent_run_dispatch_active_instance_slot" => "InstanceBusy",
+            // 单实例并发上限已由 agent_instance FOR NO KEY UPDATE 行锁与 activeCount 门禁接管。
             "ux_agent_run_dispatch_active_board_card"
                 or "ux_agent_run_dispatch_source_request"
                 or "ux_agent_run_dispatch_claim_request"

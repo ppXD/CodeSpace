@@ -46,6 +46,12 @@ public sealed partial class RegisterAgentInstanceCommandHandler(CodeSpaceDbConte
             || r.HostAppName.Length > 128 || string.IsNullOrWhiteSpace(r.BindingKey) || r.BindingKey.Length > 512
             || r.Model?.Length > 128 || r.Os is not ("linux" or "macos" or "windows")) throw AgentInstanceException.Invalid();
         var (harness, driver) = ResolveHarnessAndDriver(r.Harness, r.DriverKey);
+        var maxConcurrentRuns = r.MaxConcurrentRuns ?? 1;
+        if (maxConcurrentRuns is < AgentInstanceProfileMetadata.MinMaxConcurrentRuns or > AgentInstanceProfileMetadata.MaxMaxConcurrentRuns)
+            throw AgentInstanceException.Invalid();
+        var sourceOrigin = r.SourceOrigin is null ? AgentInstanceSourceOrigins.Manual : r.SourceOrigin.Trim();
+        if (!AgentInstanceSourceOrigins.IsDefined(sourceOrigin))
+            throw AgentInstanceException.Invalid();
         var displayName = AgentInstanceProfileMetadata.NormalizeDisplayName(r.DisplayName);
         var description = AgentInstanceProfileMetadata.NormalizeDescription(r.Description);
         var hostDeviceKey = AgentInstanceProfileMetadata.NormalizeHostDeviceKey(r.HostDeviceKey);
@@ -64,7 +70,9 @@ public sealed partial class RegisterAgentInstanceCommandHandler(CodeSpaceDbConte
             DisplayName = displayName, Description = description, HostDeviceKey = hostDeviceKey,
             AgentHostType = AgentHostTypes.Client, BindingKey = key, Os = r.Os, Harness = harness, DriverKey = driver,
             Model = r.Model, AutoAcceptEnabled = r.AutoAcceptEnabled,
-            RequireLabelMatch = r.RequireLabelMatch, ProfileSummaryJson = profileSummaryJson
+            RequireLabelMatch = r.RequireLabelMatch, MaxConcurrentRuns = maxConcurrentRuns,
+            DispatchScope = AgentInstanceDispatchScopes.OwnerAssignedOnly, SourceOrigin = sourceOrigin,
+            ProfileSummaryJson = profileSummaryJson
         };
         db.AgentInstance.Add(item);
         try
