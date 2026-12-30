@@ -1996,7 +1996,13 @@ public sealed class AgentRunReattachFlowTests : IDisposable
         await File.WriteAllBytesAsync(payloadPath, spoolBytes);
 
         var teamId = await SeedTeamAsync();
-        var harness = new ScriptedCodexHarness($"cat '{payloadPath}'; exit 0");
+        var releaseGate = Path.Combine(payloadDir, "release.gate");
+        // For the exact 8 MiB no-newline case, hold exit until live AttachAsync has consumed the opening 8 MiB frame
+        // so fast process exit cannot bypass the live tail poll and emit a single complete drain frame instead.
+        var script = trailingNewline.Length == 0
+            ? $"cat '{payloadPath}'; i=0; while [ ! -f '{releaseGate}' ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done; exit 0"
+            : $"cat '{payloadPath}'; exit 0";
+        var harness = new ScriptedCodexHarness(script);
 
         // 1. Live execution through ExecuteAsync.
         Guid liveRunId;
@@ -2007,8 +2013,23 @@ public sealed class AgentRunReattachFlowTests : IDisposable
                 teamId, null, null, iterationKey: "", cancellationToken: CancellationToken.None)).Id;
         }
         using (var scope = _fixture.BeginScope())
-            await BuildExecutor(scope, harness, nativeRecords: scope.Resolve<INativeRecordPlane>(), sealer: GatedSealer(scope, everyLiveWorkerReadsSealedPayloads: true))
+        {
+            ISandboxRunnerRegistry? runners = null;
+            if (trailingNewline.Length == 0)
+            {
+                var innerRunner = scope.Resolve<ISandboxRunnerRegistry>().Resolve(LocalProcessRunner.LocalKind);
+                var notifyingRunner = new AttachNotifyingRunner(innerRunner, frame =>
+                {
+                    if (frame.SourceEndOffsetBytes >= readChunk && !File.Exists(releaseGate))
+                        File.WriteAllText(releaseGate, "go");
+                    return Task.CompletedTask;
+                });
+                runners = new SingleRunnerRegistry(notifyingRunner);
+            }
+
+            await BuildExecutor(scope, harness, nativeRecords: scope.Resolve<INativeRecordPlane>(), runners: runners, sealer: GatedSealer(scope, everyLiveWorkerReadsSealedPayloads: true))
                 .ExecuteAsync(liveRunId, CancellationToken.None);
+        }
 
         // 2. Re-attach execution after the exact same spool was checkpointed at EOF.
         Guid reattachRunId;
@@ -2294,7 +2315,7 @@ public sealed class AgentRunReattachFlowTests : IDisposable
         public ISandboxRunner Resolve(string kind) => string.Equals(kind, runner.Kind, StringComparison.Ordinal) ? runner : throw new InvalidOperationException($"Runner '{kind}' is unavailable.");
     }
 
-    private sealed class AttachNotifyingRunner(ISandboxRunner inner) : ISandboxRunner, ISandboxDurableRunner
+    private sealed class AttachNotifyingRunner(ISandboxRunner inner, Func<SandboxOutputFrame, Task>? onFrameObserved = null) : ISandboxRunner, ISandboxDurableRunner
     {
         private readonly ISandboxDurableRunner _durable = (ISandboxDurableRunner)inner;
         private readonly TaskCompletionSource<long> _attachEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2309,7 +2330,14 @@ public sealed class AgentRunReattachFlowTests : IDisposable
         public Task<SandboxResult> AttachAsync(SandboxHandle handle, Func<SandboxOutputFrame, CancellationToken, Task> onStdoutFrame, CancellationToken cancellationToken, Func<long, CancellationToken, Task>? onCheckpoint = null)
         {
             _attachEntered.TrySetResult(handle.StdoutOffset);
-            return _durable.AttachAsync(handle, onStdoutFrame, cancellationToken, onCheckpoint);
+            var wrapped = onFrameObserved is null
+                ? onStdoutFrame
+                : async (SandboxOutputFrame frame, CancellationToken ct) =>
+                {
+                    await onStdoutFrame(frame, ct).ConfigureAwait(false);
+                    await onFrameObserved(frame).ConfigureAwait(false);
+                };
+            return _durable.AttachAsync(handle, wrapped, cancellationToken, onCheckpoint);
         }
     }
 
