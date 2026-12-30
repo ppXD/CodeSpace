@@ -43,6 +43,8 @@ public class BoardCard : IEntity<Guid>, IAuditable
     public string? DispatchMode { get; set; }
     public Guid? TargetAssigneeUserId { get; set; }
     public Guid? TargetAgentInstanceId { get; set; }
+    public Guid? TargetAgentPoolId { get; set; }
+    public string? DispatchSelectorJson { get; set; }
     public DateTimeOffset? DispatchDeadlineAt { get; set; }
     public string? DispatchCommitSha { get; set; }
     public string? DispatchAcceptanceCriteria { get; set; }

@@ -10,6 +10,8 @@ public sealed class AgentDispatchBoardAssignment
     public required string DispatchMode { get; set; }
     public Guid? TargetAssigneeUserId { get; set; }
     public Guid? TargetAgentInstanceId { get; set; }
+    public Guid? TargetAgentPoolId { get; set; }
+    public string? DispatchSelectorJson { get; set; }
     public DateTimeOffset DispatchDeadlineAt { get; set; }
     public string? CommitSha { get; set; }
     public string? AcceptanceCriteria { get; set; }

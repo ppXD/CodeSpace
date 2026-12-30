@@ -1,3 +1,5 @@
+using CodeSpace.Messages.Agents;
+
 namespace CodeSpace.Core.Persistence.Entities;
 
 public sealed class AgentInstance : IEntity<Guid>, IAuditable
@@ -20,6 +22,9 @@ public sealed class AgentInstance : IEntity<Guid>, IAuditable
     public string? PauseReason { get; set; }
     public bool AutoAcceptEnabled { get; set; }
     public bool RequireLabelMatch { get; set; }
+    public int MaxConcurrentRuns { get; set; } = 1;
+    public string DispatchScope { get; set; } = AgentInstanceDispatchScopes.OwnerAssignedOnly;
+    public string SourceOrigin { get; set; } = AgentInstanceSourceOrigins.Manual;
     public string ProfileSummaryJson { get; set; } = "{}";
     public string DriverConfigJson { get; set; } = "{}";
     public long Version { get; set; } = 1;
