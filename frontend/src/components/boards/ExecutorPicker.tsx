@@ -3,6 +3,13 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 
 import { agentInstancesApi, type AgentInstanceDto } from "@/api/agentInstances";
+import {
+  SELECTOR_MAX_HARNESS_LENGTH,
+  agentPoolsApi,
+  parseSelectorTokens,
+  validateSelectorTokens,
+  type BoardDispatchSelector,
+} from "@/api/agentPools";
 import type { BoardCardDto, DispatchBoardCardInput } from "@/api/boards";
 import { ApiError } from "@/api/request";
 import { formatInstanceStatus } from "@/components/agents/instances/instanceStatus";
@@ -15,12 +22,15 @@ import { isEligibleBoardDispatchMember } from "./boardDispatchUtils";
 
 const MAX_INSTANCE_PAGES = 5;
 
-export type ExecutorKind = "None" | "Member" | "Instance" | "Agent" | "Custom";
+export type ExecutorKind = "None" | "Member" | "Instance" | "Pool" | "Agent" | "Custom";
 
 export interface ExecutorValue {
   kind: ExecutorKind;
   targetUserId: string;
   targetAgentInstanceId: string;
+  targetAgentPoolId: string;
+  poolRequiredLabels?: string;
+  poolPreferredHarness?: string;
   agentDefinitionId: string;
   harness: string;
   model: string;
@@ -28,13 +38,23 @@ export interface ExecutorValue {
 
 export type DispatchTargetFields = Pick<
   DispatchBoardCardInput,
-  "targetMode" | "targetUserId" | "targetAgentInstanceId" | "agentDefinitionId" | "harness" | "model"
+  | "targetMode"
+  | "targetUserId"
+  | "targetAgentInstanceId"
+  | "targetAgentPoolId"
+  | "dispatchSelector"
+  | "agentDefinitionId"
+  | "harness"
+  | "model"
 >;
 
 export const EMPTY_EXECUTOR_VALUE: ExecutorValue = {
   kind: "Member",
   targetUserId: "",
   targetAgentInstanceId: "",
+  targetAgentPoolId: "",
+  poolRequiredLabels: "",
+  poolPreferredHarness: "",
   agentDefinitionId: "",
   harness: "",
   model: "",
@@ -43,6 +63,7 @@ export const EMPTY_EXECUTOR_VALUE: ExecutorValue = {
 export function executorKindFromCard(card: BoardCardDto): Exclude<ExecutorKind, "None"> {
   if (card.dispatchMode === "Member") return "Member";
   if (card.dispatchMode === "Instance") return "Instance";
+  if (card.dispatchMode === "Pool") return "Pool";
   if (card.dispatchMode === "Builtin") return card.agentDefinitionId ? "Agent" : "Custom";
   return "Member";
 }
@@ -53,6 +74,9 @@ export function executorValueFromCard(card: BoardCardDto): ExecutorValue {
     kind,
     targetUserId: card.targetAssigneeUserId ?? card.assigneeUserId ?? "",
     targetAgentInstanceId: card.targetAgentInstanceId ?? "",
+    targetAgentPoolId: card.targetAgentPoolId ?? "",
+    poolRequiredLabels: kind === "Pool" ? (card.dispatchSelector?.requiredLabels ?? []).join(", ") : "",
+    poolPreferredHarness: kind === "Pool" ? card.dispatchSelector?.preferredHarness ?? "" : "",
     agentDefinitionId: card.agentDefinitionId ?? "",
     // Only a Custom executor (Builtin with no Agent definition) carries operator-typed harness/model.
     // Prefill the last dispatched values so re-dispatch never silently falls back to the default harness.
@@ -92,6 +116,9 @@ export function useExecutorPicker(args: {
   const [kind, setKindState] = useState<ExecutorKind>(initialKind);
   const [targetUserId, setTargetUserId] = useState(() => args.initialValue?.targetUserId ?? "");
   const [targetAgentInstanceId, setTargetAgentInstanceId] = useState(() => args.initialValue?.targetAgentInstanceId ?? "");
+  const [targetAgentPoolId, setTargetAgentPoolId] = useState(() => args.initialValue?.targetAgentPoolId ?? "");
+  const [poolRequiredLabels, setPoolRequiredLabels] = useState(() => args.initialValue?.poolRequiredLabels ?? "");
+  const [poolPreferredHarness, setPoolPreferredHarness] = useState(() => args.initialValue?.poolPreferredHarness ?? "");
   const [agentDefinitionId, setAgentDefinitionId] = useState(() => args.initialValue?.agentDefinitionId ?? "");
   const [harness, setHarness] = useState(() => args.initialValue?.harness ?? "");
   const [model, setModel] = useState(() => args.initialValue?.model ?? "");
@@ -254,15 +281,77 @@ export function useExecutorPicker(args: {
     && agents.some((agent) => agent.id === agentDefinitionId);
   const staleAgentTarget = Boolean(agentsLoaded && agentDefinitionId && !verifiedAgent);
 
+  const poolsQuery = useQuery({
+    queryKey: ["agent-pools", args.teamId, "dispatch-picker"],
+    queryFn: ({ signal }) => agentPoolsApi.list(signal),
+    enabled: kind === "Pool",
+    staleTime: 15_000,
+    refetchOnMount: "always",
+    retry: false,
+  });
+  const pools = useMemo(() => poolsQuery.data ?? [], [poolsQuery.data]);
+  const poolsLoaded = !poolsQuery.isFetching && !poolsQuery.isError && poolsQuery.data != null;
+  const stalePoolTarget = Boolean(
+    poolsLoaded && targetAgentPoolId && !pools.some((pool) => pool.id === targetAgentPoolId),
+  );
+  const effectiveTargetPoolId = stalePoolTarget ? "" : targetAgentPoolId;
+  const selectedPool = useMemo(
+    () => pools.find((pool) => pool.id === effectiveTargetPoolId) ?? null,
+    [pools, effectiveTargetPoolId],
+  );
+  const canLookupPoolDetail = typeof agentPoolsApi.get === "function";
+  const selectedPoolDetailQuery = useQuery({
+    queryKey: ["agent-pools", args.teamId, "dispatch-picker-detail", effectiveTargetPoolId],
+    queryFn: ({ signal }) => agentPoolsApi.get(effectiveTargetPoolId, signal),
+    enabled: kind === "Pool" && Boolean(effectiveTargetPoolId) && canLookupPoolDetail,
+    staleTime: 15_000,
+    refetchOnMount: "always",
+    retry: false,
+  });
+  const selectedPoolSlots = useMemo(() => {
+    const detail = selectedPoolDetailQuery.data;
+    if (!detail) return null;
+    const eligible = detail.members.filter((m) => m.autoDispatchEligible);
+    const available = eligible.reduce((sum, m) => sum + Math.max(0, m.maxConcurrentRuns - m.activeRunCount), 0);
+    const capacity = eligible.reduce((sum, m) => sum + m.maxConcurrentRuns, 0);
+    return { available, capacity, eligibleCount: eligible.length };
+  }, [selectedPoolDetailQuery.data]);
+  const poolOptions: Option[] = useMemo(
+    () =>
+      pools.map((pool) => ({
+        value: pool.id,
+        label: pool.name,
+        desc: [
+          `${pool.onlineAutoMemberCount} online auto`,
+          `${pool.effectiveMemberCount}/${pool.memberCount} effective`,
+          pool.slug,
+          pool.description || null,
+        ].filter(Boolean).join(" · "),
+      })),
+    [pools],
+  );
+  const parsedPoolLabels = useMemo(() => parseSelectorTokens(poolRequiredLabels), [poolRequiredLabels]);
+  const poolLabelsError = useMemo(
+    () => validateSelectorTokens(parsedPoolLabels, "Required labels"),
+    [parsedPoolLabels],
+  );
+  const trimmedPoolHarness = poolPreferredHarness.trim();
+  const poolHarnessError = trimmedPoolHarness.length > SELECTOR_MAX_HARNESS_LENGTH
+    ? `Preferred harness must be ${SELECTOR_MAX_HARNESS_LENGTH} characters or fewer.`
+    : null;
+  const poolSelectorValid = !poolLabelsError && !poolHarnessError;
+
   const ready = kind === "None"
     ? true
     : kind === "Member"
       ? membersLoaded && Boolean(effectiveTargetUserId)
       : kind === "Instance"
         ? instancesLoaded && !verifyingPrefilledInstance && Boolean(effectiveTargetInstanceId)
-        : kind === "Agent"
-          ? agentsLoaded && verifiedAgent
-          : true;
+        : kind === "Pool"
+          ? poolsLoaded && Boolean(effectiveTargetPoolId) && poolSelectorValid
+          : kind === "Agent"
+            ? agentsLoaded && verifiedAgent
+            : true;
 
   function buildDispatchTarget(): DispatchTargetFields | null {
     if (kind === "None") return null;
@@ -271,6 +360,17 @@ export function useExecutorPicker(args: {
     }
     if (kind === "Instance") {
       return effectiveTargetInstanceId ? { targetMode: "Instance", targetAgentInstanceId: effectiveTargetInstanceId } : null;
+    }
+    if (kind === "Pool") {
+      if (!effectiveTargetPoolId || !poolSelectorValid) return null;
+      const selector: BoardDispatchSelector = {};
+      if (parsedPoolLabels.length > 0) selector.requiredLabels = parsedPoolLabels;
+      if (trimmedPoolHarness) selector.preferredHarness = trimmedPoolHarness;
+      return {
+        targetMode: "Pool",
+        targetAgentPoolId: effectiveTargetPoolId,
+        ...(Object.keys(selector).length > 0 ? { dispatchSelector: selector } : {}),
+      };
     }
     if (kind === "Agent") {
       return verifiedAgent ? { targetMode: "Builtin", agentDefinitionId } : null;
@@ -285,6 +385,9 @@ export function useExecutorPicker(args: {
     kind, setKind,
     targetUserId, setTargetUserId,
     targetAgentInstanceId, setTargetAgentInstanceId,
+    targetAgentPoolId, setTargetAgentPoolId,
+    poolRequiredLabels, setPoolRequiredLabels,
+    poolPreferredHarness, setPoolPreferredHarness,
     agentDefinitionId, setAgentDefinitionId,
     harness, setHarness,
     model, setModel,
@@ -296,6 +399,9 @@ export function useExecutorPicker(args: {
     prefilledInstanceConfirmedStale, prefilledLookupTransientError,
     prefilledInstanceQuery, staleInstanceTarget, effectiveTargetInstanceId,
     selectedInstance,
+    poolsQuery, pools, poolOptions, poolsLoaded, stalePoolTarget,
+    effectiveTargetPoolId, selectedPool, selectedPoolSlots,
+    poolLabelsError, poolHarnessError,
     agentsQuery, agents, agentsLoading, agentsLoaded, verifiedAgent, staleAgentTarget,
     ready, buildDispatchTarget,
   };
@@ -308,6 +414,15 @@ function agentsHrefFor(teamSlug?: string): string | null {
   if (typeof window !== "undefined") {
     const match = window.location.pathname.match(/^\/teams\/([^/]+)/);
     if (match?.[1]) return `/teams/${match[1]}/agents`;
+  }
+  return null;
+}
+
+function poolsHrefFor(teamSlug?: string): string | null {
+  if (teamSlug) return `/teams/${encodeURIComponent(teamSlug)}/agents/pools`;
+  if (typeof window !== "undefined") {
+    const match = window.location.pathname.match(/^\/teams\/([^/]+)/);
+    if (match?.[1]) return `/teams/${match[1]}/agents/pools`;
   }
   return null;
 }
@@ -333,6 +448,7 @@ export function ExecutorFields({
     ...(includeNone ? [{ value: "None" as const, label: "No dispatch", desc: "Create the card without starting execution." }] : []),
     { value: "Member", label: "Team member", desc: "Any eligible agent owned by this team member" },
     { value: "Instance", label: "Agent instance", desc: "A specific connected agent instance" },
+    { value: "Pool", label: "Agent pool", desc: "Route to the least busy eligible instance in a team pool" },
     { value: "Agent", label: "Agent", desc: "Run a saved team Agent with its prompt, model, skills and tools" },
     { value: "Custom", label: "Custom execution", desc: "CodeSpace managed built-in executor with a custom harness or model" },
   ];
@@ -345,6 +461,9 @@ export function ExecutorFields({
     verifyingPrefilledInstance, prefilledLookupTransientError,
     prefilledInstanceQuery, staleInstanceTarget, effectiveTargetInstanceId,
     selectedInstance,
+    poolsQuery, poolOptions, poolsLoaded, stalePoolTarget,
+    effectiveTargetPoolId, selectedPool, selectedPoolSlots,
+    poolLabelsError, poolHarnessError,
     agentsQuery, agents, agentsLoading, agentsLoaded, staleAgentTarget,
   } = picker;
 
@@ -360,6 +479,7 @@ export function ExecutorFields({
     return labels.filter((l) => !labelSet.has(l.trim().toLowerCase()));
   }, [selectedInstance, labels]);
   const agentsHref = agentsHrefFor(teamSlug);
+  const poolsHref = poolsHrefFor(teamSlug);
 
   return (
     <>
@@ -547,6 +667,110 @@ export function ExecutorFields({
               </span>
             </div>
           )}
+        </div>
+      )}
+
+      {kind === "Pool" && (
+        <div className="wf-form-row">
+          <span className="wf-form-label">
+            Target agent pool<span className="wf-form-required">*</span>
+          </span>
+          <Combo
+            searchable
+            ariaLabel="Target agent pool"
+            listboxLabel="Target agent pool"
+            value={effectiveTargetPoolId}
+            options={poolOptions}
+            placeholder={poolsQuery.isLoading ? "Loading agent pools…" : "Select an agent pool"}
+            buttonClassName="lt3-combo-btn brd-modal-combo"
+            disabled={disabled || poolsQuery.isLoading}
+            onChange={(v) => {
+              picker.setTargetAgentPoolId(v);
+              clearError?.();
+            }}
+          />
+          {stalePoolTarget && (
+            <div className="brd-inline-notice" data-tone="warn">
+              <span>The previous agent pool is no longer available. Select an active pool.</span>
+            </div>
+          )}
+          {poolsQuery.isError && (
+            <div className="brd-inline-notice" data-tone="err" role="alert">
+              <span>
+                {poolsQuery.error instanceof ApiError
+                  ? poolsQuery.error.message
+                  : "Couldn't load agent pools."}
+              </span>
+              <button type="button" className="brd-inline-link" onClick={() => void poolsQuery.refetch()}>
+                Retry
+              </button>
+            </div>
+          )}
+          {poolsLoaded && poolOptions.length === 0 && (
+            <div className="brd-inline-notice" data-tone="warn">
+              <span>No agent pools configured for this team yet.</span>
+              {poolsHref && (
+                <a className="brd-inline-link" href={poolsHref}>
+                  Manage pools
+                </a>
+              )}
+            </div>
+          )}
+          {selectedPool && (
+            <span className="wf-form-help">
+              {selectedPool.onlineAutoMemberCount} online auto · {selectedPool.effectiveMemberCount}/{selectedPool.memberCount} effective
+              {selectedPoolSlots
+                ? ` · ${selectedPoolSlots.available}/${selectedPoolSlots.capacity} available slots`
+                : ""}
+            </span>
+          )}
+          {selectedPool && selectedPool.onlineAutoMemberCount === 0 && (
+            <div className="brd-inline-notice" data-tone="warn">
+              <span>
+                No online auto-accept instances in {selectedPool.name} right now; this card will stay queued until an eligible instance comes online.
+              </span>
+            </div>
+          )}
+          <details className="brd-pool-advanced">
+            <summary>Advanced routing overrides</summary>
+            <div className="brd-pool-advanced-body">
+              <div className="wf-form-row">
+                <label className="wf-form-label" htmlFor="dispatch-pool-labels">Required labels override</label>
+                <input
+                  id="dispatch-pool-labels"
+                  className="wf-form-input brd-modal-input"
+                  value={picker.poolRequiredLabels}
+                  placeholder="Optional comma-separated labels (overrides pool default)"
+                  disabled={disabled}
+                  onChange={(event) => {
+                    picker.setPoolRequiredLabels(event.target.value);
+                    clearError?.();
+                  }}
+                />
+                {poolLabelsError && (
+                  <span className="wf-form-help wf-form-help-err">{poolLabelsError}</span>
+                )}
+              </div>
+              <div className="wf-form-row">
+                <label className="wf-form-label" htmlFor="dispatch-pool-harness">Preferred harness override</label>
+                <input
+                  id="dispatch-pool-harness"
+                  className="wf-form-input brd-modal-input"
+                  maxLength={SELECTOR_MAX_HARNESS_LENGTH}
+                  value={picker.poolPreferredHarness}
+                  placeholder="Optional harness (overrides pool default)"
+                  disabled={disabled}
+                  onChange={(event) => {
+                    picker.setPoolPreferredHarness(event.target.value);
+                    clearError?.();
+                  }}
+                />
+                {poolHarnessError && (
+                  <span className="wf-form-help wf-form-help-err">{poolHarnessError}</span>
+                )}
+              </div>
+            </div>
+          </details>
         </div>
       )}
 

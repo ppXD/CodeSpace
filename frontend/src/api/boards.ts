@@ -1,10 +1,13 @@
+import type { BoardDispatchSelector } from "./agentPools";
 import { fetchJson } from "./request";
+
+export type { BoardDispatchSelector };
 
 export type BoardCardStatus = "PendingDispatch" | "InProgress" | "PendingReview" | "Done";
 export type BoardCompletionPolicy = "OnDelivery" | "ExternalConfirm";
 export type BoardLeaseStatus = "Active" | "Delivered" | "Released" | "Revoked" | "Expired";
 export type BoardEventActorType = "User" | "Agent" | "Workflow" | "System";
-export type BoardDispatchTargetMode = "Member" | "Instance" | "Builtin";
+export type BoardDispatchTargetMode = "Member" | "Instance" | "Builtin" | "Pool";
 
 export interface BoardGroupSummary {
   id: string;
@@ -96,6 +99,9 @@ export interface BoardCardDto {
   agentDefinitionName?: string | null;
   targetAgentInstanceId?: string | null;
   targetAgentInstanceName?: string | null;
+  targetAgentPoolId?: string | null;
+  targetAgentPoolName?: string | null;
+  dispatchSelector?: BoardDispatchSelector | null;
   targetAssigneeUserId?: string | null;
   targetAssigneeUserName?: string | null;
   dispatchDeadlineAt?: string | null;
@@ -248,6 +254,8 @@ export interface DispatchBoardCardInput {
   agentDefinitionId?: string | null;
   targetUserId?: string | null;
   targetAgentInstanceId?: string | null;
+  targetAgentPoolId?: string | null;
+  dispatchSelector?: BoardDispatchSelector | null;
   executionRequestId?: string | null;
   dispatchDeadlineAt?: string | null;
   dispatchTimeoutSeconds?: number | null;
@@ -264,6 +272,8 @@ export interface DispatchBoardCardResult {
   dispatchMode: string;
   targetAssigneeUserId: string | null;
   targetAgentInstanceId: string | null;
+  targetAgentPoolId?: string | null;
+  dispatchSelector?: BoardDispatchSelector | null;
   dispatchDeadlineAt: string;
   commitSha: string | null;
   acceptanceCriteria: string | null;

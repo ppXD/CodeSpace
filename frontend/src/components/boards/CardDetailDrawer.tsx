@@ -331,6 +331,9 @@ export function CardDetailDrawer({
   const instanceHref = card?.targetAgentInstanceId && teamSlug
     ? `/teams/${encodeURIComponent(teamSlug)}/agents/instances/${encodeURIComponent(card.targetAgentInstanceId)}`
     : null;
+  const poolsHref = teamSlug
+    ? `/teams/${encodeURIComponent(teamSlug)}/agents/pools`
+    : null;
   const instancesHref = teamSlug
     ? `/teams/${encodeURIComponent(teamSlug)}/agents/instances`
     : null;
@@ -767,11 +770,43 @@ export function CardDetailDrawer({
                           ) : (
                             card.targetAgentInstanceName ?? card.targetAgentInstanceId ?? "Agent instance"
                           )
+                        ) : card.dispatchMode === "Pool" ? (
+                          poolsHref ? (
+                            <a href={poolsHref} className="brd-dispatch-link">
+                              {card.targetAgentPoolName ?? card.targetAgentPoolId ?? "Agent pool"}
+                              <Ic.ArrowOut size={11} />
+                            </a>
+                          ) : (
+                            card.targetAgentPoolName ?? card.targetAgentPoolId ?? "Agent pool"
+                          )
                         ) : (
                           targetLabel ?? "—"
                         )}
                       </span>
                     </div>
+
+                    {card.dispatchMode === "Pool" && card.dispatchSelector && (
+                      ((card.dispatchSelector.requiredLabels?.length ?? 0) > 0
+                        || Boolean(card.dispatchSelector.preferredHarness)
+                        || (card.dispatchSelector.requiredCapabilities?.length ?? 0) > 0) && (
+                        <div className="brd-dispatch-fact brd-dispatch-fact-full">
+                          <span className="brd-dispatch-fact-k">Selector</span>
+                          <span className="brd-dispatch-fact-v">
+                            {[
+                              card.dispatchSelector.preferredHarness
+                                ? `harness: ${card.dispatchSelector.preferredHarness}`
+                                : null,
+                              card.dispatchSelector.requiredLabels?.length
+                                ? `labels: ${card.dispatchSelector.requiredLabels.join(", ")}`
+                                : null,
+                              card.dispatchSelector.requiredCapabilities?.length
+                                ? `capabilities: ${card.dispatchSelector.requiredCapabilities.join(", ")}`
+                                : null,
+                            ].filter(Boolean).join(" · ")}
+                          </span>
+                        </div>
+                      )
+                    )}
 
                     {card.dispatchDeadlineAt && hasOpenDispatch && (
                       <div className="brd-dispatch-fact">

@@ -1,20 +1,38 @@
-import { useQuery } from "@tanstack/react-query";
-import { Activity, Cloud, Cpu, FolderGit2, Info, Laptop, Lock, Monitor, PauseCircle, Plug, Server, Sparkles, Tag, Terminal, Zap } from "lucide-react";
-import type { AgentInstanceDto } from "@/api/agentInstances";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Activity, AlertCircle, Cloud, Cpu, FolderGit2, Gauge, Info, Laptop, Lock, Monitor, PauseCircle, Plug, Server, Sparkles, Tag, Terminal, Users, Zap } from "lucide-react";
+import { agentInstancesApi, type AgentInstanceDto, type UpdateAgentInstanceSettingsInput } from "@/api/agentInstances";
 import { repositoriesApi } from "@/api/repositories";
+import { ApiError } from "@/api/request";
 import { InstanceGrants } from "./InstanceGrants";
 import { InstanceHistory } from "./InstanceHistory";
 import { InstanceLoadState } from "./InstanceLoadState";
 import { InstanceTrial } from "./InstanceTrial";
-import { formatInstanceStatus, hosts, loadFailure, systems, timeText } from "./instanceStatus";
+import { formatConcurrency, formatDispatchScope, formatInstanceStatus, formatSourceOrigin, hosts, loadFailure, systems, timeText } from "./instanceStatus";
 import { useInstanceHistory } from "./useInstanceHistory";
+
+const CONCURRENCY_OPTIONS = [1, 2, 3, 4, 5, 6, 7, 8] as const;
 
 export function InstanceDetail({ instance, teamId, teamSlug }: { instance: AgentInstanceDto; teamId: string; teamSlug: string }) {
   const history = useInstanceHistory(teamSlug, instance.id);
+  const queryClient = useQueryClient();
   const prefix = ["agent-instances", teamSlug];
   const repos = useQuery({
     queryKey: [...prefix, "repositories", teamId], queryFn: () => repositoriesApi.list(),
     enabled: instance.repositoryIds !== undefined, retry: false,
+  });
+  const settingsMutation = useMutation({
+    mutationFn: (input: UpdateAgentInstanceSettingsInput) =>
+      agentInstancesApi.updateSettings(instance.id, input),
+    onSuccess: (updated) => {
+      queryClient.setQueryData([...prefix, "detail", instance.id], updated);
+      void queryClient.invalidateQueries({ queryKey: [...prefix, "list"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent-pools"] });
+    },
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) {
+        void queryClient.invalidateQueries({ queryKey: [...prefix, "detail", instance.id], exact: true });
+      }
+    },
   });
   const repositories = repos.isError ? [] : (repos.data ?? []).filter(repo => repo.teamId === teamId && repo.status === "Active");
   const HostIcon = instance.agentHostType === "cloud" ? Cloud : Laptop;
@@ -22,6 +40,28 @@ export function InstanceDetail({ instance, teamId, teamSlug }: { instance: Agent
   const skillNames = instance.capabilitiesSummary?.skillNames ?? [];
   const mcpServerNames = instance.capabilitiesSummary?.mcpServerNames ?? [];
   const hasCapabilities = skillNames.length > 0 || mcpServerNames.length > 0;
+  const canEditSettings = instance.allowedActions.includes("settings");
+  const isClientHost = instance.agentHostType === "client";
+  const dispatchScope = instance.dispatchScope ?? "OwnerAssignedOnly";
+  const isTeamPool = dispatchScope === "TeamPool";
+  const maxConcurrentRuns = instance.maxConcurrentRuns ?? 1;
+  const mappedRepoCount = instance.mappedRepositoryIds?.length;
+
+  const handleToggleDispatchScope = () => {
+    if (!canEditSettings || settingsMutation.isPending) return;
+    settingsMutation.mutate({
+      version: instance.version,
+      dispatchScope: isTeamPool ? "OwnerAssignedOnly" : "TeamPool",
+    });
+  };
+
+  const handleChangeMaxConcurrent = (nextValue: number) => {
+    if (!canEditSettings || isClientHost || settingsMutation.isPending || nextValue === maxConcurrentRuns) return;
+    settingsMutation.mutate({
+      version: instance.version,
+      maxConcurrentRuns: nextValue,
+    });
+  };
 
   return <div className="ai-detail">
     <section className="ai-card ai-hero">
@@ -79,6 +119,62 @@ export function InstanceDetail({ instance, teamId, teamSlug }: { instance: Agent
           </dd>
         </div>
         <div className="ai-fact">
+          <dt><Gauge size={12} aria-hidden="true" />Concurrency</dt>
+          <dd className="ai-concurrency-dd">
+            <span className="ai-tnum" data-testid="instance-concurrency-watermark">
+              {formatConcurrency(instance.activeRunCount, maxConcurrentRuns)}
+            </span>
+            {canEditSettings && !isClientHost ? (
+              <select
+                className="ai-concurrency-select"
+                aria-label="Max concurrent runs"
+                value={String(maxConcurrentRuns)}
+                disabled={settingsMutation.isPending}
+                onChange={(e) => handleChangeMaxConcurrent(Number(e.target.value))}
+              >
+                {CONCURRENCY_OPTIONS.map((value) => (
+                  <option key={value} value={value}>{value}</option>
+                ))}
+              </select>
+            ) : isClientHost ? (
+              <small className="ai-field-hint">Edit this setting in the MetisWork plugin settings.</small>
+            ) : null}
+          </dd>
+        </div>
+        <div className="ai-fact">
+          <dt><Users size={12} aria-hidden="true" />Dispatch scope</dt>
+          <dd className="ai-scope-control">
+            <span className="ai-pill-scope" data-scope={dispatchScope}>
+              {formatDispatchScope(dispatchScope)}
+            </span>
+            {canEditSettings && (
+              <button
+                type="button"
+                role="switch"
+                aria-checked={isTeamPool}
+                aria-label="Allow team pool dispatch"
+                className="ai-switch"
+                disabled={settingsMutation.isPending}
+                onClick={handleToggleDispatchScope}
+              >
+                <span className="ai-switch-thumb" aria-hidden="true" />
+              </button>
+            )}
+          </dd>
+        </div>
+        {instance.sourceOrigin && (
+          <div className="ai-fact">
+            <dt><Plug size={12} aria-hidden="true" />Source</dt>
+            <dd>{formatSourceOrigin(instance.sourceOrigin)}</dd>
+          </div>
+        )}
+        {mappedRepoCount !== undefined && (
+          <div className="ai-fact">
+            <dt><FolderGit2 size={12} aria-hidden="true" />Mapped repos</dt>
+            <dd className="ai-tnum">{mappedRepoCount}</dd>
+          </div>
+        )}
+        <div className="ai-fact">
           <dt><Activity size={12} aria-hidden="true" />Last heartbeat</dt>
           <dd className={!instance.lastSeenAt ? "ai-val-muted" : "ai-tnum"}>
             {instance.lastSeenAt ? timeText(instance.lastSeenAt) : "Never connected"}
@@ -93,6 +189,12 @@ export function InstanceDetail({ instance, teamId, teamSlug }: { instance: Agent
           <dd>{instance.pauseReason === "Logout" ? "Signed out" : "Paused manually"}</dd>
         </div>}
       </dl>
+      {settingsMutation.isError && (
+        <div className="ai-banner ai-banner-err" role="alert">
+          <AlertCircle size={14} aria-hidden="true" />
+          <span>{settingsMutation.error instanceof ApiError ? settingsMutation.error.message : "Failed to update instance settings."}</span>
+        </div>
+      )}
     </section>
 
     {hasCapabilities && (
@@ -153,7 +255,11 @@ export function InstanceDetail({ instance, teamId, teamSlug }: { instance: Agent
 
     <div className="ai-callout">
       <Info size={14} aria-hidden="true" />
-      <span>Only the device owner can change these settings in the local plugin.</span>
+      <span>
+        {isClientHost
+          ? "Concurrency and device settings are managed in the MetisWork plugin. The instance owner can toggle Team pool dispatch scope on this page."
+          : "Only the instance owner can change dispatch scope and concurrency settings."}
+      </span>
     </div>
 
     {instance.lifecycleStatus === "Active" && instance.allowedActions.includes("settings") && (

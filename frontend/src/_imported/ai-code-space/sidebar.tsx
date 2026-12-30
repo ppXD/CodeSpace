@@ -1,4 +1,5 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
+import { Layers } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
@@ -35,7 +36,8 @@ export function Sidebar() {
     || pathname.startsWith("/repositories")
     || /^\/teams\/[^/]+\/(repositories|projects)/.test(pathname);
   const isAgentInstancesActive = /^\/teams\/[^/]+\/agents\/instances(\/|$)/.test(pathname);
-  const isAgentsActive = /^\/teams\/[^/]+\/agents(\/|$)/.test(pathname) && !isAgentInstancesActive;
+  const isAgentPoolsActive = /^\/teams\/[^/]+\/agents\/pools(\/|$)/.test(pathname);
+  const isAgentsActive = /^\/teams\/[^/]+\/agents(\/|$)/.test(pathname) && !isAgentInstancesActive && !isAgentPoolsActive;
   const isLibraryActive = /^\/teams\/[^/]+\/library/.test(pathname);
   const isWorkflowsActive = /^\/teams\/[^/]+\/workflows/.test(pathname);
   const isRunsActive = /^\/teams\/[^/]+\/runs/.test(pathname);
@@ -343,6 +345,29 @@ export function Sidebar() {
         >
           <span className="sb-nav-ic"><Ic.Server size={15} /></span>
           <span className="sb-nav-lbl">Agent instances</span>
+        </div>
+        <div
+          className="sb-nav-item"
+          role="button"
+          tabIndex={0}
+          data-active={isAgentPoolsActive}
+          onClick={() => {
+            if (active) {
+              navigate({ to: "/teams/$teamSlug/agents/pools", params: { teamSlug: teamToUrlSlug(active) } });
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              if (active) {
+                navigate({ to: "/teams/$teamSlug/agents/pools", params: { teamSlug: teamToUrlSlug(active) } });
+              }
+            }
+          }}
+          title="Agent pools"
+        >
+          <span className="sb-nav-ic"><Layers size={15} strokeWidth={1.4} /></span>
+          <span className="sb-nav-lbl">Agent pools</span>
         </div>
         <div
           className="sb-nav-item"

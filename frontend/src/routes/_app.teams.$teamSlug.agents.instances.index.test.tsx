@@ -67,13 +67,15 @@ it("late_previous_team_response_is_ignored", async () => {
   expect(screen.queryByText("工作机")).toBeNull();
 });
 
-it("即使服务返回完整操作权限，网页也只展示配置", async () => {
+it("除 Owner 可切换 dispatchScope 外，client 实例其余配置在网页保持只读", async () => {
   setup();
   await renderRoute(`${root}/device-one`);
   expect(await screen.findByText("acme/site")).toBeVisible();
   expect(screen.getByText("web")).toBeVisible();
   expect(screen.getByText("Disabled")).toBeVisible();
-  expect(screen.queryByRole("switch")).toBeNull();
+  expect(screen.getByRole("switch", { name: "Allow team pool dispatch" })).toBeVisible();
+  expect(screen.getByText("Edit this setting in the MetisWork plugin settings.")).toBeVisible();
+  expect(screen.queryByLabelText("Max concurrent runs")).toBeNull();
   expect(screen.queryByRole("checkbox")).toBeNull();
   expect(screen.queryByRole("button", { name: /Pause|Resume|Revoke|Remove label|Add label|Save|Clear/ })).toBeNull();
 });

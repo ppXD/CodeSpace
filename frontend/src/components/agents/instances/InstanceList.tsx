@@ -3,7 +3,7 @@ import { Link } from "@tanstack/react-router";
 import { ChevronRight, Cloud, Laptop, Monitor, Server } from "lucide-react";
 import type { AgentInstanceDto } from "@/api/agentInstances";
 import type { InstanceSearch } from "./InstanceFilters";
-import { formatInstanceStatus, hosts, systems, timeText } from "./instanceStatus";
+import { formatConcurrency, formatDispatchScope, formatInstanceStatus, hosts, systems, timeText } from "./instanceStatus";
 
 interface InstanceEntry {
   kind: "flat" | "group";
@@ -73,6 +73,8 @@ function renderCard(
   const showShortId = !item.deviceLabel || duplicates.has(JSON.stringify([item.displayName, item.deviceLabel]));
   const skillCount = item.capabilitiesSummary?.skillNames?.length ?? 0;
   const mcpCount = item.capabilitiesSummary?.mcpServerNames?.length ?? 0;
+  const dispatchScope = item.dispatchScope ?? "OwnerAssignedOnly";
+  const mappedRepoCount = item.mappedRepositoryIds?.length;
   return <li key={item.id}>
     <Link className="ai-instance-card" to="/teams/$teamSlug/agents/instances/$instanceId" params={{ teamSlug, instanceId: item.id }} search={search}>
       <div className="ai-instance-top">
@@ -103,6 +105,17 @@ function renderCard(
           {item.model && <span className="ai-pill-meta">{item.model}</span>}
           {skillCount > 0 && <span className="ai-pill-meta">{skillCount} {skillCount === 1 ? "skill" : "skills"}</span>}
           {mcpCount > 0 && <span className="ai-pill-meta">{mcpCount} MCP</span>}
+          <span className="ai-pill-meta ai-tnum" title="Active runs / max concurrent runs">
+            {formatConcurrency(item.activeRunCount, item.maxConcurrentRuns)} runs
+          </span>
+          <span className="ai-pill-scope" data-scope={dispatchScope}>
+            {formatDispatchScope(dispatchScope, true)}
+          </span>
+          {mappedRepoCount !== undefined && (
+            <span className="ai-pill-meta ai-tnum">
+              {mappedRepoCount} mapped {mappedRepoCount === 1 ? "repo" : "repos"}
+            </span>
+          )}
         </div>
       </div>
       <div className="ai-instance-foot">
