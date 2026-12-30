@@ -27,6 +27,9 @@ export interface BoardSummary {
   groupId: string;
   groupSlug: string;
   groupName: string;
+  projectId?: string | null;
+  projectSlug?: string | null;
+  projectName?: string | null;
   slug: string;
   name: string;
   description: string | null;
@@ -71,8 +74,14 @@ export interface BoardCardDto {
   sourceId: string | null;
   sourceUrl: string | null;
   splitBatchId: string | null;
+  projectId?: string | null;
+  projectSlug?: string | null;
+  projectName?: string | null;
   repositoryId: string | null;
   repositoryFullPath: string | null;
+  repositoryDefaultBranch?: string | null;
+  producedBranch?: string | null;
+  changedFilesCount?: number | null;
   prUrl: string | null;
   deliverySummary: string | null;
   assigneeUserId: string | null;
@@ -156,6 +165,7 @@ export interface UpdateBoardGroupInput {
 export interface CreateBoardInput {
   name: string;
   description?: string | null;
+  projectId?: string | null;
   defaultCompletionPolicy?: BoardCompletionPolicy;
   defaultLeaseTtlSeconds?: number;
   sortOrder?: number;
@@ -164,6 +174,7 @@ export interface CreateBoardInput {
 export interface UpdateBoardInput {
   name?: string;
   description?: string | null;
+  projectId?: string | null;
   defaultCompletionPolicy?: BoardCompletionPolicy;
   defaultLeaseTtlSeconds?: number;
   sortOrder?: number;
@@ -174,6 +185,7 @@ export interface CreateBoardCardInput {
   descriptionMd?: string | null;
   labels?: string[];
   completionPolicyOverride?: BoardCompletionPolicy | null;
+  projectId?: string | null;
   repositoryId?: string | null;
   assigneeUserId?: string | null;
 }
@@ -182,8 +194,25 @@ export interface UpdateBoardCardInput {
   title?: string;
   descriptionMd?: string | null;
   labels?: string[];
+  projectId?: string | null;
   repositoryId?: string | null;
   prUrl?: string | null;
+}
+
+export interface OpenBoardCardPullRequestInput {
+  sourceBranch?: string | null;
+  targetBranch?: string | null;
+  title?: string | null;
+  body?: string | null;
+  draft?: boolean | null;
+}
+
+export interface OpenBoardCardPullRequestResult {
+  prUrl: string;
+  number: number;
+  targetBranch: string;
+  sourceBranch: string;
+  reused: boolean;
 }
 
 export interface ArchiveBoardCardInput {
@@ -369,6 +398,12 @@ export const boardsApi = {
     fetchJson<CloseBoardCardDispatchResult>(`/api/board-cards/${encodeURIComponent(cardId)}/dispatch/close`, {
       method: "POST",
       body: JSON.stringify(input),
+    }),
+
+  openCardPullRequest: (cardId: string, input?: OpenBoardCardPullRequestInput) =>
+    fetchJson<OpenBoardCardPullRequestResult>(`/api/board-cards/${encodeURIComponent(cardId)}/open-pull-request`, {
+      method: "POST",
+      body: JSON.stringify(input ?? {}),
     }),
 };
 

@@ -306,6 +306,7 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
         var summary = context.Projection.Summary
             ?? "系统摘要：执行端未提供交付摘要，已按成功完成处理。";
 
+        var deliverableBranch = ResolveDeliverableBranch(context.Projection);
         var updated = context.DetachedAfterClose
             ? await _db.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE board_card
@@ -313,6 +314,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
                     delivered_at = {eventTime},
                     delivery_summary = {summary},
                     pr_url = COALESCE({context.Projection.PrUrl}, pr_url),
+                    produced_branch = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN NULLIF(BTRIM({deliverableBranch}), '') ELSE produced_branch END,
+                    changed_files_count = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN {context.Projection.ChangedFilesCount} ELSE changed_files_count END,
                     completed_at = CASE WHEN {completedImmediately}
                         THEN COALESCE(completed_at, {eventTime})
                         ELSE completed_at END,
@@ -335,6 +338,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
                     delivered_at = {eventTime},
                     delivery_summary = {summary},
                     pr_url = COALESCE({context.Projection.PrUrl}, pr_url),
+                    produced_branch = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN NULLIF(BTRIM({deliverableBranch}), '') ELSE produced_branch END,
+                    changed_files_count = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN {context.Projection.ChangedFilesCount} ELSE changed_files_count END,
                     completed_at = CASE WHEN {completedImmediately}
                         THEN COALESCE(completed_at, {eventTime})
                         ELSE completed_at END,
@@ -727,12 +732,18 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
         return payload;
     }
 
+    private static string? ResolveDeliverableBranch(BoardExecutionEventProjection projection) =>
+        !string.IsNullOrWhiteSpace(projection.BranchName) && projection.ChangedFilesCount is null or > 0
+            ? projection.BranchName.Trim()
+            : null;
+
     private async Task<bool> ReleaseCardAsync(
         ApplicationContext context,
         string reason,
         DateTimeOffset closedAt,
         CancellationToken cancellationToken)
     {
+        var deliverableBranch = ResolveDeliverableBranch(context.Projection);
         var updated = context.DetachedAfterClose
             ? await _db.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE board_card
@@ -745,6 +756,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
                     delivered_at = NULL,
                     delivery_summary = NULL,
                     pr_url = NULL,
+                    produced_branch = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN NULLIF(BTRIM({deliverableBranch}), '') ELSE produced_branch END,
+                    changed_files_count = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN {context.Projection.ChangedFilesCount} ELSE changed_files_count END,
                     last_modified_date = {closedAt}
                 WHERE team_id = {context.Assignment.TeamId}
                   AND id = {context.Assignment.CardId}
@@ -764,6 +777,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
                     delivered_at = NULL,
                     delivery_summary = NULL,
                     pr_url = NULL,
+                    produced_branch = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN NULLIF(BTRIM({deliverableBranch}), '') ELSE produced_branch END,
+                    changed_files_count = CASE WHEN NULLIF(BTRIM({deliverableBranch}), '') IS NOT NULL THEN {context.Projection.ChangedFilesCount} ELSE changed_files_count END,
                     last_modified_date = {closedAt}
                 WHERE team_id = {context.Assignment.TeamId}
                   AND id = {context.Assignment.CardId}

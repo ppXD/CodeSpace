@@ -183,6 +183,39 @@ export interface CreateWorkflowInput {
   enabled: boolean;
 }
 
+export interface WorkflowTemplateDto {
+  id: string;
+  name: string;
+  description: string;
+  requiresSetup: boolean;
+  sourceModes: string[];
+  defaultEnabled: boolean;
+  configSchema: Record<string, unknown>;
+}
+
+export interface CreateWorkflowFromTemplateInput {
+  templateId: string;
+  name?: string;
+  sourceMode?: "manual" | "external";
+  boardId?: string;
+  projectId?: string;
+  repositoryId?: string;
+  dispatchMode?: "Member" | "Instance" | "Builtin";
+  assigneeUserId?: string;
+  targetAgentInstanceId?: string;
+  agentDefinitionId?: string;
+  bindSourceUrl?: boolean;
+  enableOnCreate?: boolean;
+}
+
+export interface CreateWorkflowFromTemplateResult {
+  id: string;
+  slug: string;
+  name: string;
+  enabled: boolean;
+  externalTriggerSamplePayload?: unknown;
+}
+
 export interface UpdateWorkflowInput {
   name: string;
   description?: string | null;
@@ -1453,6 +1486,14 @@ function decodeRunDataCompleteness(value: unknown, expectedRunId: string): Workf
 
 export const workflowsApi = {
   list: () => fetchJson<WorkflowSummary[]>("/api/workflows"),
+
+  listTemplates: () => fetchJson<WorkflowTemplateDto[]>("/api/workflows/templates"),
+
+  createFromTemplate: (input: CreateWorkflowFromTemplateInput) =>
+    fetchJson<CreateWorkflowFromTemplateResult>("/api/workflows/from-template", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
 
   listExternalTriggers: (workflowId: string) => fetchJson<WorkflowExternalTriggersResult>(
     `/api/workflows/external-triggers?${new URLSearchParams({ workflowId })}`,

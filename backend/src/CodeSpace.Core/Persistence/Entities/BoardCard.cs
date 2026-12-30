@@ -27,7 +27,10 @@ public class BoardCard : IEntity<Guid>, IAuditable
     public string? SourceUrl { get; set; }
     public Guid? SplitBatchId { get; set; }
 
+    public Guid? ProjectId { get; set; }
     public Guid? RepositoryId { get; set; }
+    public string? ProducedBranch { get; set; }
+    public int? ChangedFilesCount { get; set; }
     public string? PrUrl { get; set; }
     public string? DeliverySummary { get; set; }
 

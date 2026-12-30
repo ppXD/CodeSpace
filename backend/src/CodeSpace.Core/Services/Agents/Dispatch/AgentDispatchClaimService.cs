@@ -50,8 +50,8 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         var effectiveAssignment = ApplyBoardAssignment(assignment, boardAssignment);
         if (effectiveAssignment.DispatchDeadlineAt <= await NowAsync(db, cancellationToken)) return new("Stale");
 
-        var task = BuildTaskSnapshot(effectiveAssignment, boardAssignment, command.ExecutionRequestId,
-            instance.AgentHostType, instance.Harness);
+        var task = await BuildTaskSnapshotAsync(db, instance.TeamId, effectiveAssignment, boardAssignment,
+            command.ExecutionRequestId, instance.AgentHostType, instance.Harness, cancellationToken);
         var target = new AgentRunInstanceTarget(instance.AgentInstanceId, instance.OwnerUserId);
         var (run, rejection) = await CreateRunAsync(scope, task, instance.TeamId, cancellationToken, target);
         if (run == null) return new(rejection);
@@ -198,6 +198,67 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
         return null;
     }
 
+    private static async Task<AgentTask> BuildTaskSnapshotAsync(
+        CodeSpaceDbContext db,
+        Guid teamId,
+        DispatchAssignment assignment,
+        AgentDispatchBoardAssignment? boardAssignment,
+        Guid executionRequestId,
+        string hostType,
+        string? fallbackHarness,
+        CancellationToken cancellationToken)
+    {
+        var task = BuildTaskSnapshot(assignment, boardAssignment, executionRequestId, hostType, fallbackHarness);
+        if (assignment.SourceKind != AgentDispatchSourceKinds.BoardCard || boardAssignment == null)
+            return task;
+
+        var projectContext = await BuildBoardCardProjectContextAsync(
+            db, teamId, assignment.SourceId, task.RepositoryId, cancellationToken);
+        return task with { ProjectContext = projectContext };
+    }
+
+    private static async Task<AgentTaskProjectContext?> BuildBoardCardProjectContextAsync(
+        CodeSpaceDbContext db,
+        Guid teamId,
+        Guid cardId,
+        Guid? repositoryId,
+        CancellationToken cancellationToken)
+    {
+        var card = await db.BoardCard.AsNoTracking()
+            .Where(c => c.TeamId == teamId && c.Id == cardId && c.DeletedDate == null)
+            .Select(c => new { c.ProjectId, c.SourceType, c.SourceId, c.SourceUrl })
+            .SingleOrDefaultAsync(cancellationToken);
+        if (card == null) return null;
+
+        var project = card.ProjectId is { } projectId && projectId != Guid.Empty
+            ? await db.Project.AsNoTracking()
+                .Where(p => p.TeamId == teamId && p.Id == projectId && p.DeletedDate == null)
+                .Select(p => new { p.Id, p.Slug, p.Name, p.Description })
+                .SingleOrDefaultAsync(cancellationToken)
+            : null;
+
+        var repository = repositoryId is { } repoId && repoId != Guid.Empty
+            ? await db.Repository.AsNoTracking()
+                .Where(r => r.TeamId == teamId && r.Id == repoId && r.DeletedDate == null)
+                .Select(r => new { r.Name, r.FullPath, r.WebUrl, r.DefaultBranch })
+                .SingleOrDefaultAsync(cancellationToken)
+            : null;
+
+        return AgentTaskProjectContext.Build(
+            projectId: project?.Id,
+            projectSlug: project?.Slug,
+            projectName: project?.Name,
+            projectDescription: project?.Description,
+            repositoryId: repositoryId,
+            repositoryName: repository?.Name,
+            repositoryFullPath: repository?.FullPath,
+            repositoryWebUrl: repository?.WebUrl,
+            defaultBranch: repository?.DefaultBranch,
+            sourceType: card.SourceType,
+            sourceId: card.SourceId,
+            sourceUrl: card.SourceUrl);
+    }
+
     private static AgentTask BuildTaskSnapshot(DispatchAssignment assignment,
         AgentDispatchBoardAssignment? boardAssignment, Guid executionRequestId, string hostType,
         string? fallbackHarness)
@@ -242,7 +303,8 @@ public sealed partial class AgentDispatchService(ILifetimeScope owner) : IScoped
                 BoardId = null,
                 AssignmentRevision = null,
                 CommitSha = null,
-                AcceptanceCriteria = null
+                AcceptanceCriteria = null,
+                ProjectContext = null
             };
         }
         return task;

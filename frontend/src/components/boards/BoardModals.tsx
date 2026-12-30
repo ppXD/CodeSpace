@@ -18,6 +18,7 @@ import type { TeamMemberSummary } from "@/api/teams";
 import { Combo, type Option } from "@/components/common/Combo";
 import { useConfirm } from "@/components/dialog";
 import { useBoardMutations } from "@/hooks/use-boards";
+import { useProjects } from "@/hooks/use-projects";
 import { useRepositories } from "@/hooks/use-repositories";
 import { TeamPermissions } from "@/hooks/use-team-management";
 import { useTeamMembers } from "@/hooks/use-team-members";
@@ -333,6 +334,7 @@ export function BoardModal({
   onDeleted?: () => void;
 }) {
   const { createBoard, updateBoard, deleteBoard } = useBoardMutations();
+  const projectsQuery = useProjects();
   const confirm = useConfirm();
   const modalGuard = useModalInstanceGuard(mode === "edit" ? board?.id : `create:${groupId}`);
   const initialTtlSeconds = board?.defaultLeaseTtlSeconds ?? 1800;
@@ -341,15 +343,25 @@ export function BoardModal({
   const [syncedBoard, setSyncedBoard] = useState(board);
   const [name, setName] = useState(board?.name ?? "");
   const [description, setDescription] = useState(board?.description ?? "");
+  const [projectId, setProjectId] = useState(board?.projectId ?? "");
   const [policy, setPolicy] = useState<BoardCompletionPolicy>(board?.defaultCompletionPolicy ?? "ExternalConfirm");
   const [ttlUnit, setTtlUnit] = useState<LeaseTtlUnit>(initialTtl.unit);
   const [leaseValue, setLeaseValue] = useState(initialTtl.value);
   const [nameDirty, setNameDirty] = useState(false);
   const [descriptionDirty, setDescriptionDirty] = useState(false);
+  const [projectDirty, setProjectDirty] = useState(false);
   const [policyDirty, setPolicyDirty] = useState(false);
   const [ttlDirty, setTtlDirty] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
+
+  const projectOptions = useMemo<Option[]>(() => {
+    const projects = [...(projectsQuery.data ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+    return [
+      { value: "", label: "No default project" },
+      ...projects.map((p) => ({ value: p.id, label: p.name, desc: p.slug })),
+    ];
+  }, [projectsQuery.data]);
 
   // Sync live updates for untouched fields (preventing stale form snapshots from overwriting concurrent
   // teammate edits) and reset the entire draft if the edited board ID swaps without remounting.
@@ -359,17 +371,20 @@ export function BoardModal({
       const nextTtl = initialTtlDraft(board?.defaultLeaseTtlSeconds ?? 1800);
       setName(board?.name ?? "");
       setDescription(board?.description ?? "");
+      setProjectId(board?.projectId ?? "");
       setPolicy(board?.defaultCompletionPolicy ?? "ExternalConfirm");
       setTtlUnit(nextTtl.unit);
       setLeaseValue(nextTtl.value);
       setNameDirty(false);
       setDescriptionDirty(false);
+      setProjectDirty(false);
       setPolicyDirty(false);
       setTtlDirty(false);
       setError(null);
     } else if (board) {
       if (!nameDirty) setName(board.name);
       if (!descriptionDirty) setDescription(board.description ?? "");
+      if (!projectDirty) setProjectId(board.projectId ?? "");
       if (!policyDirty) setPolicy(board.defaultCompletionPolicy);
       if (!ttlDirty) {
         const nextTtl = initialTtlDraft(board.defaultLeaseTtlSeconds);
@@ -430,6 +445,7 @@ export function BoardModal({
           input: {
             name: name.trim(),
             description: description.trim() || null,
+            ...(projectId ? { projectId } : {}),
             defaultCompletionPolicy: policy,
             defaultLeaseTtlSeconds: ttlSeconds,
           },
@@ -446,6 +462,8 @@ export function BoardModal({
       if (nameDirty && name.trim() !== board!.name) patch.name = name.trim();
       const nextDesc = description.trim() || null;
       if (descriptionDirty && nextDesc !== (board!.description ?? null)) patch.description = nextDesc;
+      const nextProjectId = projectId || null;
+      if (projectDirty && nextProjectId !== (board!.projectId ?? null)) patch.projectId = nextProjectId;
       if (policyDirty && policy !== board!.defaultCompletionPolicy) patch.defaultCompletionPolicy = policy;
       if (ttlDirty && ttlSeconds !== initialTtlSeconds) patch.defaultLeaseTtlSeconds = ttlSeconds;
 
@@ -540,6 +558,19 @@ export function BoardModal({
           <textarea id="b-desc" rows={2} className="wf-form-textarea brd-modal-textarea" value={description} onChange={(e) => { setDescription(e.target.value); setDescriptionDirty(true); }} placeholder="Optional board description" disabled={blocked} />
         </div>
         <div className="wf-form-row">
+          <span className="wf-form-label">Default project</span>
+          <Combo
+            listboxLabel="Default project"
+            value={projectId}
+            options={projectOptions}
+            searchable={projectOptions.length > 6}
+            buttonClassName="lt3-combo-btn brd-modal-combo"
+            disabled={blocked}
+            onChange={(v) => { setProjectId(v); setProjectDirty(true); }}
+          />
+          <span className="wf-form-help">Optional project inherited by new cards when they do not specify one.</span>
+        </div>
+        <div className="wf-form-row">
           <span className="wf-form-label">Default completion policy</span>
           <Combo
             listboxLabel="Default completion policy"
@@ -605,6 +636,7 @@ export function CreateBoardCardModal({
 }) {
   const queryClient = useQueryClient();
   const { createCard, createAndDispatchCard } = useBoardMutations();
+  const projectsQuery = useProjects();
   const reposQuery = useRepositories();
   const membersQuery = useTeamMembers();
   const modalGuard = useModalInstanceGuard(board.id);
@@ -613,6 +645,7 @@ export function CreateBoardCardModal({
   const [descriptionMd, setDescriptionMd] = useState("");
   const [labels, setLabels] = useState<string[]>([]);
   const [labelDraft, setLabelDraft] = useState("");
+  const [projectId, setProjectId] = useState(board.projectId ?? "");
   const [repositoryId, setRepositoryId] = useState("");
   const [assigneeUserId, setAssigneeUserId] = useState("");
   const [policyOverride, setPolicyOverride] = useState<"" | BoardCompletionPolicy>("");
@@ -635,13 +668,35 @@ export function CreateBoardCardModal({
     ];
   }, [board.defaultCompletionPolicy]);
 
+  const projectOptions = useMemo<Option[]>(() => {
+    const projects = [...(projectsQuery.data ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+    const emptyOption: Option = board.projectId
+      ? {
+          value: "",
+          label: "Inherit board default",
+          desc: board.projectName
+            ? `Uses board default: ${board.projectName}.`
+            : "Uses the board's default project.",
+        }
+      : { value: "", label: "No project" };
+    return [
+      emptyOption,
+      ...projects.map((p) => ({ value: p.id, label: p.name, desc: p.slug })),
+    ];
+  }, [projectsQuery.data, board.projectId, board.projectName]);
+
   const repoOptions = useMemo<Option[]>(() => {
-    const repos = [...(reposQuery.data ?? [])].sort((a, b) => a.fullPath.localeCompare(b.fullPath));
+    const allRepos = reposQuery.data ?? [];
+    const effectiveProjectId = projectId || board.projectId || "";
+    const filtered = effectiveProjectId
+      ? allRepos.filter((r) => (r.projects ?? []).some((p) => p.id === effectiveProjectId))
+      : allRepos;
+    const repos = [...filtered].sort((a, b) => a.fullPath.localeCompare(b.fullPath));
     return [
       { value: "", label: "No repository" },
       ...repos.map((r) => ({ value: r.id, label: r.fullPath, desc: r.defaultBranch })),
     ];
-  }, [reposQuery.data]);
+  }, [reposQuery.data, projectId, board.projectId]);
 
   const { memberOptions, hasIneligibleMembers } = useMemo(() => {
     const allMembers = membersQuery.data ?? [];
@@ -746,6 +801,7 @@ export function CreateBoardCardModal({
           descriptionMd: descriptionMd.trim() ? descriptionMd : null,
           labels: validated.finalLabels.length > 0 ? validated.finalLabels : undefined,
           completionPolicyOverride: policyOverride || null,
+          ...(projectId ? { projectId } : {}),
           repositoryId: repositoryId || null,
           assigneeUserId: assigneeUserId || null,
         },
@@ -796,6 +852,7 @@ export function CreateBoardCardModal({
       descriptionMd: descriptionMd.trim() ? descriptionMd : null,
       labels: validated.finalLabels.length > 0 ? validated.finalLabels : undefined,
       completionPolicyOverride: policyOverride || null,
+      ...(projectId ? { projectId } : {}),
       repositoryId: repositoryId || null,
       assigneeUserId: assigneeUserId || null,
     };
@@ -1038,6 +1095,28 @@ export function CreateBoardCardModal({
 
         <div className="brd-card-modal-grid">
           <div className="wf-form-row">
+            <span className="wf-form-label">Project</span>
+            <Combo
+              listboxLabel="Project"
+              value={projectId}
+              options={projectOptions}
+              searchable={projectOptions.length > 6}
+              buttonClassName="lt3-combo-btn brd-modal-combo"
+              disabled={blocked}
+              onChange={(nextProjectId) => {
+                setProjectId(nextProjectId);
+                const nextEffectiveProjectId = nextProjectId || board.projectId || "";
+                if (nextEffectiveProjectId && repositoryId) {
+                  const match = (reposQuery.data ?? []).find((r) => r.id === repositoryId);
+                  if (match && !(match.projects ?? []).some((p) => p.id === nextEffectiveProjectId)) {
+                    setRepositoryId("");
+                  }
+                }
+              }}
+            />
+          </div>
+
+          <div className="wf-form-row">
             <span className="wf-form-label">Repository</span>
             <Combo
               listboxLabel="Repository"
@@ -1148,6 +1227,7 @@ export function EditBoardCardModal({
   onSaved?: (card: BoardCardDto) => void;
 }) {
   const { updateCard } = useBoardMutations();
+  const projectsQuery = useProjects();
   const reposQuery = useRepositories();
   const modalGuard = useModalInstanceGuard(card.teamId + ":" + card.id);
 
@@ -1155,18 +1235,31 @@ export function EditBoardCardModal({
   const [descriptionMd, setDescriptionMd] = useState(card.descriptionMd);
   const [labels, setLabels] = useState<string[]>(card.labels);
   const [labelDraft, setLabelDraft] = useState("");
+  const [projectId, setProjectId] = useState(card.projectId ?? "");
   const [repositoryId, setRepositoryId] = useState(card.repositoryId ?? "");
   const [prUrl, setPrUrl] = useState(card.prUrl ?? "");
   const [error, setError] = useState<string | null>(null);
   const submittingRef = useRef(false);
 
+  const projectOptions = useMemo<Option[]>(() => {
+    const projects = [...(projectsQuery.data ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+    return [
+      { value: "", label: "No project" },
+      ...projects.map((p) => ({ value: p.id, label: p.name, desc: p.slug })),
+    ];
+  }, [projectsQuery.data]);
+
   const repoOptions = useMemo<Option[]>(() => {
-    const repos = [...(reposQuery.data ?? [])].sort((a, b) => a.fullPath.localeCompare(b.fullPath));
+    const allRepos = reposQuery.data ?? [];
+    const filtered = projectId
+      ? allRepos.filter((r) => (r.projects ?? []).some((p) => p.id === projectId))
+      : allRepos;
+    const repos = [...filtered].sort((a, b) => a.fullPath.localeCompare(b.fullPath));
     return [
       { value: "", label: "No repository" },
       ...repos.map((r) => ({ value: r.id, label: r.fullPath, desc: r.defaultBranch })),
     ];
-  }, [reposQuery.data]);
+  }, [reposQuery.data, projectId]);
 
   const blocked = Boolean(
     card.archivedAt || card.activeLeaseId || card.currentAgentRunId || card.currentExecutionRequestId,
@@ -1232,6 +1325,7 @@ export function EditBoardCardModal({
       title: trimmedTitle,
       descriptionMd,
       labels: finalLabels,
+      ...((projectId || null) !== (card.projectId ?? null) ? { projectId: projectId || null } : {}),
       repositoryId: repositoryId || null,
       prUrl: trimmedPrUrl || null,
     };
@@ -1354,6 +1448,26 @@ export function EditBoardCardModal({
               disabled={blocked || saving || labels.length >= MAX_LABELS_PER_CARD}
             />
           </div>
+        </div>
+        <div className="wf-form-row">
+          <span className="wf-form-label">Project</span>
+          <Combo
+            listboxLabel="Project"
+            value={projectId}
+            options={projectOptions}
+            searchable={projectOptions.length > 6}
+            buttonClassName="lt3-combo-btn brd-modal-combo"
+            disabled={blocked || saving}
+            onChange={(nextProjectId) => {
+              setProjectId(nextProjectId);
+              if (nextProjectId && repositoryId) {
+                const match = (reposQuery.data ?? []).find((r) => r.id === repositoryId);
+                if (match && !(match.projects ?? []).some((p) => p.id === nextProjectId)) {
+                  setRepositoryId("");
+                }
+              }
+            }}
+          />
         </div>
         <div className="brd-card-modal-grid">
           <div className="wf-form-row">

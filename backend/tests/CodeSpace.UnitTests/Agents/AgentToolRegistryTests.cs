@@ -307,6 +307,7 @@ public class AgentToolRegistryTests
 
         public Task<IReadOnlyList<RemotePullRequest>> ListAsync(Guid repositoryId, Guid teamId, PullRequestState? state, int page, int perPage, CancellationToken ct) => throw new NotSupportedException();
         public Task<RemotePullRequest> GetAsync(Guid repositoryId, Guid teamId, int number, CancellationToken ct) => throw new NotSupportedException();
+        public Task<RemoteBranchComparison> CompareBranchesAsync(Guid repositoryId, Guid teamId, string targetBranch, string sourceBranch, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<RemotePullRequestCommit>> ListCommitsAsync(Guid repositoryId, Guid teamId, int number, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<RemotePullRequestFile>> ListFilesAsync(Guid repositoryId, Guid teamId, int number, CancellationToken ct) => throw new NotSupportedException();
         public Task<RemotePullRequestCounts> GetCountsAsync(Guid repositoryId, Guid teamId, CancellationToken ct) => throw new NotSupportedException();

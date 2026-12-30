@@ -11,6 +11,7 @@ public class Board : IEntity<Guid>, IAuditable
     public Guid Id { get; set; }
     public Guid TeamId { get; set; }
     public Guid GroupId { get; set; }
+    public Guid? ProjectId { get; set; }
     public string Slug { get; set; } = default!;
     public string Name { get; set; } = default!;
     public string? Description { get; set; }

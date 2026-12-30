@@ -52,6 +52,7 @@ public class ResourceAccessMarkerInventoryTests
         ["CreateBoardCardCommand.RepositoryId"] = "optional; BoardService.ValidateOptionalRefsAsync checks r.Id == repositoryId && r.TeamId == teamId && r.DeletedDate == null before creating a card.",
         ["CreateAndDispatchBoardCardCommand.RepositoryId"] = "optional; BoardCardDispatchService.CreateAndDispatchCardsAsync calls BoardService.CreateCardAsync, which validates the repository by (id, header team) before creating a card.",
         ["UpdateBoardCardCommand.RepositoryId"] = "optional; BoardService.UpdateCardAsync validates the repository by (id, header team) through ValidateOptionalRefsAsync before applying the edit.",
+        ["CreateWorkflowFromTemplateCommand.RepositoryId"] = "optional; CreateWorkflowFromTemplateCommandHandler.ValidateResourceOwnershipAsync checks repository (and board/project/project-repository link) live in header team before creating the workflow.",
 
         // Storage credentials share the property name but are a different table the marker does not read.
         ["AppendStorageCredentialRevisionCommand.CredentialId"] = "a storage credential; StorageCredentialService loads it by (header team, id).",

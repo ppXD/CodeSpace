@@ -1,46 +1,102 @@
-import { describe, expect, it } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { createElement, type ReactNode } from "react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { WORKFLOW_TEMPLATES } from "./use-workflow-templates";
-import type { NodeDefinition } from "@/api/workflows";
+const { listTemplatesMock, createFromTemplateMock } = vi.hoisted(() => ({
+  listTemplatesMock: vi.fn(),
+  createFromTemplateMock: vi.fn(),
+}));
 
-// The templates ship a whole pre-wired workflow. These pin the wiring that makes the AI PR Review
-// gate a real closed loop — because a typo in a {{ref}} string fails silently at run time, not at
-// compile time.
+vi.mock("@/api/workflows", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/api/workflows")>();
+  return {
+    ...actual,
+    workflowsApi: {
+      ...actual.workflowsApi,
+      listTemplates: listTemplatesMock,
+      createFromTemplate: createFromTemplateMock,
+    },
+  };
+});
 
-const gate = WORKFLOW_TEMPLATES.find((t) => t.id === "ai-pr-review")!;
-const node = (typeKey: string) => gate.definition.nodes.find((n: NodeDefinition) => n.typeKey === typeKey)!;
+import type { CreateWorkflowFromTemplateInput, WorkflowTemplateDto } from "@/api/workflows";
+import { useCreateWorkflowFromTemplate, useWorkflowTemplates } from "./use-workflow-templates";
 
-describe("WORKFLOW_TEMPLATES — AI PR Review", () => {
-  it("is the single template and ships disabled (a channel must be picked first)", () => {
-    expect(WORKFLOW_TEMPLATES.map((t) => t.id)).toEqual(["ai-pr-review"]);
-    expect(gate.enabled).toBe(false);
+const SAMPLE_TEMPLATES: WorkflowTemplateDto[] = [
+  {
+    id: "ai-pr-review",
+    name: "AI PR Review",
+    description: "Review PRs with AI.",
+    requiresSetup: true,
+    sourceModes: [],
+    defaultEnabled: false,
+    configSchema: { type: "object", properties: {} },
+  },
+  {
+    id: "requirement-to-pr-single",
+    name: "需求交付到 PR（单项目）",
+    description: "从需求到 PR 的单项目闭环。",
+    requiresSetup: true,
+    sourceModes: ["manual", "external"],
+    defaultEnabled: false,
+    configSchema: { type: "object", required: ["boardId"], properties: { boardId: { type: "string" } } },
+  },
+];
+
+function createWrapper(qc: QueryClient) {
+  return ({ children }: { children: ReactNode }) =>
+    createElement(QueryClientProvider, { client: qc }, children);
+}
+
+describe("use-workflow-templates", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
   });
 
-  it("posts a bounded quorum approval card (2 approvals, any block, 24h auto-resolve)", () => {
-    const config = node("chat.post_message").config as { waitForResponse: boolean; resolve: Record<string, unknown> };
-    expect(config.waitForResponse).toBe(true);
-    expect(config.resolve).toMatchObject({ mode: "quorum", count: 2, deadlineSeconds: 86400, onTimeout: "request_changes" });
+  it("fetches workflow templates from GET /api/workflows/templates", async () => {
+    listTemplatesMock.mockResolvedValueOnce(SAMPLE_TEMPLATES);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
-    const actions = (node("chat.post_message").inputs as { actions: Array<{ key: string; vetoes?: boolean }> }).actions;
-    expect(actions.map((a) => a.key)).toEqual(["approve", "request_changes"]);
-    expect(actions.find((a) => a.key === "request_changes")!.vetoes).toBe(true);
+    const { result } = renderHook(() => useWorkflowTemplates(), { wrapper: createWrapper(qc) });
+
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(listTemplatesMock).toHaveBeenCalledTimes(1);
+    expect(result.current.data).toEqual(SAMPLE_TEMPLATES);
   });
 
-  it("submits the card's decision back to the PR as the person who clicked", () => {
-    const inputs = node("git.pr_review").inputs as Record<string, string>;
-    expect(inputs.verdict).toBe("{{nodes.review_gate.outputs.action}}");
-    expect(inputs.actAsUserId).toBe("{{nodes.review_gate.outputs.by}}");
-    expect(inputs.body).toBe("{{nodes.review_gate.outputs.comment}}");
-  });
+  it("calls POST /api/workflows/from-template and invalidates ['workflows'] cache on success", async () => {
+    createFromTemplateMock.mockResolvedValueOnce({
+      id: "wf-123",
+      slug: "req-to-pr",
+      name: "Req to PR",
+      enabled: false,
+      externalTriggerSamplePayload: { title: "Demo", description: "Body", sourceId: "req-1" },
+    });
 
-  it("is a connected pipeline trigger → … → review → submit → end", () => {
-    const froms = gate.definition.edges.map((e) => `${e.from}->${e.to}`);
-    expect(froms).toEqual([
-      "trigger->fetch_diff",
-      "fetch_diff->review_llm",
-      "review_llm->review_gate",
-      "review_gate->submit_review",
-      "submit_review->end",
-    ]);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const { result } = renderHook(() => useCreateWorkflowFromTemplate(), { wrapper: createWrapper(qc) });
+
+    const input: CreateWorkflowFromTemplateInput = {
+      templateId: "requirement-to-pr-single",
+      sourceMode: "external",
+      boardId: "board-1",
+      projectId: "proj-1",
+      repositoryId: "repo-1",
+      dispatchMode: "Builtin",
+      agentDefinitionId: "agent-1",
+      bindSourceUrl: true,
+      enableOnCreate: false,
+    };
+
+    let created: unknown;
+    await act(async () => {
+      created = await result.current.mutateAsync(input);
+    });
+
+    expect(createFromTemplateMock).toHaveBeenCalledWith(input);
+    expect(created).toMatchObject({ id: "wf-123", slug: "req-to-pr" });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["workflows"] });
   });
 });

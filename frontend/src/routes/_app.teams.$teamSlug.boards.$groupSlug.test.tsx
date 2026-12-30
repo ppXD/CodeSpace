@@ -103,10 +103,15 @@ vi.mock("@/hooks/use-boards", () => ({
     createAndDispatchCard: { mutateAsync: vi.fn(), isPending: false },
     updateCard: { mutateAsync: vi.fn(), isPending: false },
     archiveCard: { mutateAsync: vi.fn(), isPending: false },
+    openCardPullRequest: { mutateAsync: vi.fn(), isPending: false },
     confirmCardReview: { mutateAsync: vi.fn(), isPending: false },
     returnCardReview: { mutateAsync: vi.fn(), isPending: false },
     reorderBoards: { mutate: reorderBoardsMutate, isPending: false },
   }),
+}));
+
+vi.mock("@/hooks/use-projects", () => ({
+  useProjects: () => ({ data: [] }),
 }));
 
 vi.mock("@/hooks/use-repositories", () => ({

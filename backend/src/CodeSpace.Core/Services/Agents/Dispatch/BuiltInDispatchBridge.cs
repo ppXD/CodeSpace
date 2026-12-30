@@ -109,8 +109,8 @@ public sealed partial class AgentDispatchService
             await AbortAsync();
             return new("Stale");
         }
-        var task = BuildTaskSnapshot(effectiveAssignment, boardAssignment, command.ExecutionRequestId,
-            AgentHostTypes.BuiltIn, fallbackHarness: null);
+        var task = await BuildTaskSnapshotAsync(db, command.TeamId, effectiveAssignment, boardAssignment,
+            command.ExecutionRequestId, AgentHostTypes.BuiltIn, fallbackHarness: null, cancellationToken);
         if (command.WorkflowRunId is { } sourceId && (boardAssignment == null
             || await BoardWorkflowSource.FindAsync(db, command.TeamId, assignment.SourceId,
                 command.ExecutionRequestId, null, cancellationToken) != sourceId))

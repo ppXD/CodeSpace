@@ -16,9 +16,11 @@ const {
   createAndDispatchMutate,
   updateCardMutate,
   archiveCardMutate,
+  openCardPullRequestMutate,
   confirmCardReviewMutate,
   returnCardReviewMutate,
   confirmMock,
+  projectsData,
   reposData,
   membersData,
 } = vi.hoisted(() => ({
@@ -31,12 +33,17 @@ const {
   createAndDispatchMutate: vi.fn(),
   updateCardMutate: vi.fn(),
   archiveCardMutate: vi.fn(),
+  openCardPullRequestMutate: vi.fn(),
   confirmCardReviewMutate: vi.fn(),
   returnCardReviewMutate: vi.fn(),
   confirmMock: vi.fn(),
+  projectsData: [
+    { id: "proj-1", slug: "solar", name: "Solar" },
+    { id: "proj-2", slug: "core", name: "Core" },
+  ],
   reposData: [
-    { id: "repo-1", fullPath: "acme/web", defaultBranch: "main" },
-    { id: "repo-2", fullPath: "acme/api", defaultBranch: "develop" },
+    { id: "repo-1", fullPath: "acme/web", defaultBranch: "main", projects: [{ id: "proj-1", name: "Solar" }] },
+    { id: "repo-2", fullPath: "acme/api", defaultBranch: "develop", projects: [{ id: "proj-2", name: "Core" }] },
   ],
   membersData: [
     { userId: "user-1", name: "Alice", email: "alice@example.com", avatarUrl: null, isBot: false, role: "Owner", joinedAt: null, effectivePermissions: ["boards.write"] },
@@ -59,9 +66,14 @@ vi.mock("@/hooks/use-boards", () => ({
     createAndDispatchCard: { mutateAsync: createAndDispatchMutate, isPending: false },
     updateCard: { mutateAsync: updateCardMutate, isPending: false },
     archiveCard: { mutateAsync: archiveCardMutate, isPending: false },
+    openCardPullRequest: { mutateAsync: openCardPullRequestMutate, isPending: false },
     confirmCardReview: { mutateAsync: confirmCardReviewMutate, isPending: false },
     returnCardReview: { mutateAsync: returnCardReviewMutate, isPending: false },
   }),
+}));
+
+vi.mock("@/hooks/use-projects", () => ({
+  useProjects: () => ({ data: projectsData }),
 }));
 
 vi.mock("@/hooks/use-repositories", () => ({
@@ -830,5 +842,101 @@ describe("BoardModals — validation and accurate copy", () => {
     renderModal(<ArchiveBoardCardModal card={activeRunCard} onClose={vi.fn()} />);
     expect(screen.getByText(/Card has an active agent run/i)).toBeInTheDocument();
     expect((screen.getByRole("button", { name: "Archive card" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("supports optional default project when creating and editing a board", async () => {
+    createBoardMutate.mockResolvedValueOnce({ ...sampleBoard, projectId: "proj-1", projectName: "Solar", projectSlug: "solar" });
+    const createView = render(<BoardModal mode="create" groupId="group-1" onClose={vi.fn()} />);
+
+    fireEvent.change(screen.getByLabelText(/Board name/i), { target: { value: "Solar Delivery" } });
+    fireEvent.click(screen.getByRole("button", { name: /No default project/i }));
+    fireEvent.click(screen.getByRole("option", { name: /Solar/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Create board" }));
+
+    await waitFor(() => {
+      expect(createBoardMutate).toHaveBeenCalledWith({
+        groupId: "group-1",
+        input: {
+          name: "Solar Delivery",
+          description: null,
+          projectId: "proj-1",
+          defaultCompletionPolicy: "ExternalConfirm",
+          defaultLeaseTtlSeconds: 1800,
+        },
+      });
+    });
+    createView.unmount();
+
+    updateBoardMutate.mockResolvedValueOnce({ ...sampleBoard, projectId: null, projectName: null, projectSlug: null });
+    render(
+      <BoardModal
+        mode="edit"
+        groupId="group-1"
+        board={{ ...sampleBoard, projectId: "proj-1", projectName: "Solar", projectSlug: "solar" }}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /Solar/i }));
+    fireEvent.click(screen.getByRole("option", { name: /No default project/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(updateBoardMutate).toHaveBeenCalledWith({
+        boardId: "board-1",
+        input: { projectId: null },
+      });
+    });
+  });
+
+  it("labels empty project option as 'Inherit board default' in CreateBoardCardModal when board has a default project", () => {
+    const boardWithProject: BoardSummary = {
+      ...sampleBoard,
+      projectId: "proj-1",
+      projectName: "Solar",
+      projectSlug: "solar",
+    };
+    const v1 = renderModal(<CreateBoardCardModal board={boardWithProject} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /Solar/i }));
+    expect(screen.getByRole("option", { name: /Inherit board default/i })).toBeInTheDocument();
+    expect(screen.getByText(/Uses board default: Solar\./i)).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /^No project$/i })).toBeNull();
+    v1.unmount();
+
+    renderModal(<CreateBoardCardModal board={{ ...sampleBoard, projectId: null, projectName: null, projectSlug: null }} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: /No project/i }));
+    expect(screen.getByRole("option", { name: /^No project$/i })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Inherit board default/i })).toBeNull();
+  });
+
+  it("filters repositories by board default project when 'Inherit board default' is selected and clears incompatible repo", () => {
+    const boardWithProject: BoardSummary = {
+      ...sampleBoard,
+      projectId: "proj-1",
+      projectName: "Solar",
+      projectSlug: "solar",
+    };
+    renderModal(<CreateBoardCardModal board={boardWithProject} onClose={vi.fn()} />);
+
+    // Initially inherits board default (proj-1 -> Solar), so only acme/web should be visible.
+    fireEvent.click(screen.getByRole("button", { name: /No repository/i }));
+    expect(screen.getByRole("option", { name: /acme\/web/i })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /acme\/api/i })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /acme\/web/i }));
+
+    // Switch to proj-2 (Core): acme/web cleared, only acme/api shown.
+    fireEvent.click(screen.getByRole("button", { name: /Solar/i }));
+    fireEvent.click(screen.getByRole("option", { name: /Core/i }));
+    fireEvent.click(screen.getByRole("button", { name: /No repository/i }));
+    expect(screen.getByRole("option", { name: /acme\/api/i })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /acme\/web/i })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /acme\/api/i }));
+
+    // Switch back to Inherit board default (proj-1): incompatible acme/api cleared, only acme/web shown.
+    fireEvent.click(screen.getByRole("button", { name: /Core/i }));
+    fireEvent.click(screen.getByRole("option", { name: /Inherit board default/i }));
+    fireEvent.click(screen.getByRole("button", { name: /No repository/i }));
+    expect(screen.getByRole("option", { name: /acme\/web/i })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /acme\/api/i })).toBeNull();
   });
 });

@@ -280,6 +280,12 @@ public sealed record AgentTask
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? AcceptanceCriteria { get; init; }
 
+    /// <summary>
+    /// 轻量项目与仓库上下文包，随派工载荷一次性下发；未设置时为 null 并从 JSON 省略以保持存量 task_json 字节兼容。
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AgentTaskProjectContext? ProjectContext { get; init; }
+
     /// <summary>Isolated working directory the agent runs in (the executor prepares it from <see cref="RepositoryId"/>). Null → the runner's default.</summary>
     public string? WorkspaceDirectory { get; init; }
 

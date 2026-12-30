@@ -58,6 +58,11 @@ public sealed class BoardWaitCardNode : INodeRuntime
                 "status": { "type": ["string", "null"] },
                 "prUrl": { "type": ["string", "null"] },
                 "deliverySummary": { "type": ["string", "null"] },
+                "branchName": { "type": ["string", "null"] },
+                "repositoryId": { "type": ["string", "null"], "format": "uuid" },
+                "projectId": { "type": ["string", "null"], "format": "uuid" },
+                "changedFilesCount": { "type": ["integer", "null"] },
+                "defaultBranch": { "type": ["string", "null"] },
                 "timedOut": { "type": "boolean" }
               }
             }
@@ -132,6 +137,11 @@ public sealed class BoardWaitCardNode : INodeRuntime
                 ["status"] = payload.TryGetProperty("status", out var statusEl) ? statusEl : JsonSerializer.SerializeToElement<object?>(null),
                 ["prUrl"] = payload.TryGetProperty("prUrl", out var prEl) ? prEl : JsonSerializer.SerializeToElement<object?>(null),
                 ["deliverySummary"] = payload.TryGetProperty("deliverySummary", out var summaryEl) ? summaryEl : JsonSerializer.SerializeToElement<object?>(null),
+                ["branchName"] = payload.TryGetProperty("branchName", out var branchEl) ? branchEl : JsonSerializer.SerializeToElement<object?>(null),
+                ["repositoryId"] = payload.TryGetProperty("repositoryId", out var repoEl) ? repoEl : JsonSerializer.SerializeToElement<object?>(null),
+                ["projectId"] = payload.TryGetProperty("projectId", out var projectEl) ? projectEl : JsonSerializer.SerializeToElement<object?>(null),
+                ["changedFilesCount"] = payload.TryGetProperty("changedFilesCount", out var changedEl) ? changedEl : JsonSerializer.SerializeToElement<object?>(null),
+                ["defaultBranch"] = payload.TryGetProperty("defaultBranch", out var defaultBranchEl) ? defaultBranchEl : JsonSerializer.SerializeToElement<object?>(null),
                 ["timedOut"] = JsonSerializer.SerializeToElement(timedOut),
             };
             return NodeResult.Ok(outputs);

@@ -32,6 +32,12 @@ public sealed record CompleteRunResult(string? Error = null) : RunCompletedAck(E
 public sealed record ReconcileReconnectCommand(Guid AgentRunId, string? ExternalSessionRef)
     : ReconcileRequest(AgentRunId, ExternalSessionRef);
 public sealed record ReconcileReconnectResult(string? Error, DispatchLease? Lease = null) : ReconcileAck(Error, Lease);
+public sealed record OpenPullRequestCommand(Guid AgentRunId, Guid LeaseId, long LeaseGeneration,
+    string SourceBranch, string Title, string? TargetBranch = null, string? Body = null, bool Draft = false)
+    : OpenPullRequestRequest(AgentRunId, LeaseId, LeaseGeneration, SourceBranch, Title, TargetBranch, Body, Draft);
+public sealed record OpenPullRequestResult(string? Error, string? PrUrl = null, int? Number = null,
+    bool Reused = false, string? TargetBranch = null)
+    : OpenPullRequestAck(Error, PrUrl, Number, Reused, TargetBranch);
 public sealed record CancelDispatchResult(string? Error = null, Guid? NotifyInstanceId = null);
 public sealed record ForceReleaseResult(string? Error = null);
 public sealed record SubmitBuiltInDispatchCommand(Guid TeamId, Guid ExecutionRequestId, DispatchAssignment Assignment)
@@ -51,6 +57,7 @@ public interface IAgentDispatchService
     Task<GrantStartResult> GrantStartAsync(AuthenticatedAgentInstance instance, GrantStartCommand command, CancellationToken cancellationToken = default);
     Task<ReleaseBeforeStartResult> ReleaseBeforeStartAsync(AuthenticatedAgentInstance instance, ReleaseBeforeStartCommand command, CancellationToken cancellationToken = default);
     Task<ReconcileReconnectResult> ReconcileReconnectAsync(AuthenticatedAgentInstance instance, ReconcileReconnectCommand command, CancellationToken cancellationToken = default);
+    Task<OpenPullRequestResult> OpenPullRequestAsync(AuthenticatedAgentInstance instance, OpenPullRequestCommand command, CancellationToken cancellationToken = default);
     Task<CancelDispatchResult> RequestCancelAsync(Guid teamId, Guid agentRunId, CancellationToken cancellationToken = default);
     Task<ForceReleaseResult> ForceReleaseAsync(Guid teamId, Guid agentRunId, string reason, CancellationToken cancellationToken = default);
     Task<SubmitBuiltInDispatchResult> SubmitBuiltInDispatchAsync(SubmitBuiltInDispatchCommand command, CancellationToken cancellationToken = default);
