@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Authorization;
 using CodeSpace.Messages.Constants;
 using CodeSpace.Messages.Dtos.Boards;
@@ -184,6 +185,8 @@ public sealed record CreateAndDispatchBoardCardDispatchInput
     public required string TargetMode { get; init; }
     public Guid? TargetUserId { get; init; }
     public Guid? TargetAgentInstanceId { get; init; }
+    public Guid? TargetAgentPoolId { get; init; }
+    public BoardDispatchSelector? DispatchSelector { get; init; }
     public Guid? AgentDefinitionId { get; init; }
     public Guid? ExecutionRequestId { get; init; }
     public DateTimeOffset? DispatchDeadlineAt { get; init; }
@@ -361,6 +364,8 @@ public sealed record DispatchBoardCardCommand : ICommand<DispatchBoardCardResult
     public required string TargetMode { get; init; }
     public Guid? TargetUserId { get; init; }
     public Guid? TargetAgentInstanceId { get; init; }
+    public Guid? TargetAgentPoolId { get; init; }
+    public BoardDispatchSelector? DispatchSelector { get; init; }
     public Guid? AgentDefinitionId { get; init; }
     public Guid? ExecutionRequestId { get; init; }
     public DateTimeOffset? DispatchDeadlineAt { get; init; }

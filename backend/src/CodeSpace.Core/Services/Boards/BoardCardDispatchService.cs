@@ -16,6 +16,8 @@ public sealed record DispatchBoardCardInput
     public required string TargetMode { get; init; }
     public Guid? TargetUserId { get; init; }
     public Guid? TargetAgentInstanceId { get; init; }
+    public Guid? TargetAgentPoolId { get; init; }
+    public BoardDispatchSelector? DispatchSelector { get; init; }
     public Guid? AgentDefinitionId { get; init; }
     public Guid? ExecutionRequestId { get; init; }
     public DateTimeOffset? DispatchDeadlineAt { get; init; }
@@ -329,7 +331,9 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
             auditUserId,
             actorType,
             actorId,
-            actorName), cancellationToken).ConfigureAwait(false);
+            actorName,
+            input.TargetAgentPoolId,
+            input.DispatchSelector), cancellationToken).ConfigureAwait(false);
         if (created.Error != null || created.Dispatch == null)
             throw MapLifecycleError(created.Error);
 
@@ -404,6 +408,8 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
             DispatchMode = view.DispatchMode,
             TargetAssigneeUserId = view.TargetAssigneeUserId,
             TargetAgentInstanceId = view.TargetAgentInstanceId,
+            TargetAgentPoolId = view.TargetAgentPoolId,
+            DispatchSelector = BoardDispatchSelector.Parse(view.DispatchSelectorJson),
             DispatchDeadlineAt = view.DispatchDeadlineAt,
             CommitSha = view.CommitSha,
             AcceptanceCriteria = view.AcceptanceCriteria,
@@ -445,7 +451,9 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
                     latest.AcceptanceCriteria,
                     latest.CurrentAgentRunId,
                     latest.ClosedAt,
-                    latest.CloseReason);
+                    latest.CloseReason,
+                    latest.TargetAgentPoolId,
+                    latest.DispatchSelectorJson);
             }
         }
 
@@ -457,6 +465,10 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
             DispatchMode = existing?.DispatchMode ?? card.DispatchMode ?? fallbackMode,
             TargetAssigneeUserId = existing?.TargetAssigneeUserId ?? card.AssigneeUserId,
             TargetAgentInstanceId = existing?.TargetAgentInstanceId ?? card.TargetAgentInstanceId,
+            TargetAgentPoolId = existing?.TargetAgentPoolId ?? card.TargetAgentPoolId,
+            DispatchSelector = existing != null
+                ? BoardDispatchSelector.Parse(existing.DispatchSelectorJson)
+                : card.DispatchSelector,
             DispatchDeadlineAt = existing?.DispatchDeadlineAt ?? card.DispatchDeadlineAt ?? DateTimeOffset.UtcNow,
             CommitSha = existing?.CommitSha,
             AcceptanceCriteria = existing?.AcceptanceCriteria,
@@ -509,7 +521,7 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
     private static string NormalizeTargetMode(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
-            throw BoardException.Invalid("targetMode is required and must be Member, Instance, or Builtin.");
+            throw BoardException.Invalid("targetMode is required and must be Member, Instance, Builtin, or Pool.");
         var trimmed = raw.Trim();
         if (string.Equals(trimmed, AgentDispatchTargetModes.Member, StringComparison.OrdinalIgnoreCase))
             return AgentDispatchTargetModes.Member;
@@ -517,7 +529,9 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
             return AgentDispatchTargetModes.Instance;
         if (string.Equals(trimmed, AgentDispatchTargetModes.Builtin, StringComparison.OrdinalIgnoreCase))
             return AgentDispatchTargetModes.Builtin;
-        throw BoardException.Invalid($"Invalid targetMode '{raw}'. Expected Member, Instance, or Builtin.");
+        if (string.Equals(trimmed, AgentDispatchTargetModes.Pool, StringComparison.OrdinalIgnoreCase))
+            return AgentDispatchTargetModes.Pool;
+        throw BoardException.Invalid($"Invalid targetMode '{raw}'. Expected Member, Instance, Builtin, or Pool.");
     }
 
     private static string ValidateDispatch(DispatchBoardCardInput input)
@@ -525,6 +539,20 @@ public sealed class BoardCardDispatchService : IBoardCardDispatchService, IScope
         var mode = NormalizeTargetMode(input.TargetMode);
         if (input.DispatchTimeoutSeconds is < MinDispatchTimeoutSeconds or > MaxDispatchTimeoutSeconds)
             throw BoardException.Invalid($"dispatchTimeoutSeconds must be between {MinDispatchTimeoutSeconds} and {MaxDispatchTimeoutSeconds}.");
+        if (mode == AgentDispatchTargetModes.Pool)
+        {
+            if (input.TargetAgentPoolId is not { } poolId || poolId == Guid.Empty)
+                throw BoardException.Invalid("targetAgentPoolId must be a non-empty UUID when targetMode is 'Pool'.");
+            if (input.TargetUserId.HasValue || input.TargetAgentInstanceId.HasValue)
+                throw BoardException.Invalid("targetAgentPoolId cannot be combined with targetUserId or targetAgentInstanceId.");
+            BoardDispatchSelector.NormalizeAndValidate(null, input.DispatchSelector, out var selectorError);
+            if (selectorError != null)
+                throw BoardException.Invalid(selectorError);
+        }
+        else if (input.TargetAgentPoolId.HasValue || input.DispatchSelector != null)
+        {
+            throw BoardException.Invalid("targetAgentPoolId and dispatchSelector require targetMode 'Pool'.");
+        }
         if (!input.AgentDefinitionId.HasValue) return mode;
         if (input.AgentDefinitionId == Guid.Empty || mode != AgentDispatchTargetModes.Builtin)
             throw BoardException.Invalid("agentDefinitionId must be a non-empty ID and requires Builtin dispatch.");
