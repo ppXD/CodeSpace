@@ -15,7 +15,7 @@ public sealed record DispatchAssignment(string SourceKind, Guid SourceId, Guid? 
     AgentTask Task, DateTimeOffset DispatchDeadlineAt, Guid? RetryOfAgentRunId = null);
 public sealed record AgentInstanceEligibilityResult(DispatchAssignment? Assignment, string? Error = null);
 public sealed record AgentInstanceHeartbeatRecord(Guid TeamId, Guid AgentInstanceId, DateTimeOffset ReceivedAt,
-    string? DeviceLabel = null);
+    string? DeviceLabel = null, IReadOnlyList<Guid>? MappedRepositoryIds = null);
 
 public interface IAgentInstanceAuthVerifier
 {

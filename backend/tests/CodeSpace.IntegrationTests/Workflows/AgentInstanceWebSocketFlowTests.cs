@@ -109,10 +109,12 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         return result.Payload;
     }
 
-    private async Task<WebApplication> StartBindingHostAsync(ILifetimeScope root)
+    private async Task<WebApplication> StartBindingHostAsync(ILifetimeScope root, bool enableBoardDispatchScan = false)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
+        if (enableBoardDispatchScan)
+            builder.Configuration["AgentInstances:BoardTaskHeartbeatScanSeconds"] = "0";
         builder.Services.AddSingleton(root.Resolve<IAgentInstanceConnectionRegistry>());
         builder.Services.AddScoped(_ => fixture.BeginScope());
         builder.Services.AddScoped(p => p.GetRequiredService<ILifetimeScope>().Resolve<IAgentInstanceAuthVerifier>());
@@ -120,6 +122,8 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
         builder.Services.AddScoped(p => p.GetRequiredService<ILifetimeScope>().Resolve<IAgentDispatchService>());
         builder.Services.AddScoped(p => p.GetRequiredService<ILifetimeScope>().Resolve<CodeSpaceDbContext>());
         builder.Services.AddScoped(provider => provider.GetRequiredService<ILifetimeScope>().Resolve<AgentInstanceTrialStore>());
+        if (enableBoardDispatchScan)
+            builder.Services.AddScoped(provider => provider.GetRequiredService<ILifetimeScope>().Resolve<BoardDispatchLifecycleService>());
         var host = builder.Build();
         host.UseAgentInstanceWebSockets();
         await host.StartAsync(_timeout.Token);
@@ -643,6 +647,180 @@ public sealed class AgentInstanceWebSocketFlowTests(PostgresFixture fixture) : I
 
         await ExchangeAsync(client, "Heartbeat", new { deviceLabel = "bad\0label" }, expectedError: "Invalid");
         (await t.Send(new GetAgentInstanceQuery(first.InstanceId))).DeviceLabel.ShouldBe("MacBook-Studio (a1b2c3d4)");
+    }
+
+    [Fact]
+    public async Task Heartbeat_persists_three_state_mapped_repository_ids_and_rejects_invalid_payloads()
+    {
+        var t = await DeviceTeam.Create(fixture);
+        var binding = await t.Send(t.Binding("mapped-repos"));
+        using var root = fixture.BeginScope();
+        await using var host = await StartBindingHostAsync(root);
+        var uri = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = "/ws/agent-instances" }.Uri;
+
+        var repoA = Guid.Parse("00000000-0000-0000-0000-00000000000a");
+        var repoB = Guid.Parse("00000000-0000-0000-0000-00000000000b");
+        var repoC = Guid.Parse("00000000-0000-0000-0000-00000000000c");
+
+        async Task<string> ReadCapabilitiesJsonAsync()
+        {
+            using var scope = fixture.BeginScope();
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            return await db.AgentInstancePresence.AsNoTracking()
+                .Where(row => row.TeamId == t.Id && row.AgentInstanceId == binding.InstanceId)
+                .Select(row => row.ReportedCapabilitiesJson)
+                .SingleAsync(_timeout.Token);
+        }
+
+        using var client = Client();
+        await AuthenticateAsync(client, uri, binding.RawToken);
+        (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldBeNull();
+
+        await ExchangeAsync(client, "Heartbeat", new { });
+        (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldBeNull();
+        (await ReadCapabilitiesJsonAsync()).ShouldBe("{}");
+
+        await ExchangeAsync(client, "Heartbeat", new { mappedRepositoryIds = new[] { repoB, repoA, repoA } });
+        (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldBe([repoA, repoB]);
+
+        await ExchangeAsync(client, "Heartbeat", new { });
+        (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldBe([repoA, repoB]);
+
+        var overLimit = Enumerable.Range(0, 501).Select(_ => Guid.NewGuid()).ToArray();
+        await ExchangeAsync(client, "Heartbeat", new { mappedRepositoryIds = overLimit }, expectedError: "Invalid");
+        (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldBe([repoA, repoB]);
+
+        await ExchangeAsync(client, "Heartbeat", new { mappedRepositoryIds = new[] { Guid.Empty } }, expectedError: "Invalid");
+        (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldBe([repoA, repoB]);
+
+        await ExchangeAsync(client, "Heartbeat", new { mappedRepositoryIds = Array.Empty<Guid>() });
+        var cleared = (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds;
+        cleared.ShouldNotBeNull();
+        cleared.ShouldBeEmpty();
+        using (var doc = JsonDocument.Parse(await ReadCapabilitiesJsonAsync()))
+        {
+            doc.RootElement.GetProperty("mappedRepositoryIds").GetArrayLength().ShouldBe(0);
+            doc.RootElement.TryGetProperty("reportedAt", out _).ShouldBeTrue();
+        }
+
+        await ExchangeAsync(client, "Heartbeat", new { });
+        var preservedEmpty = (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds;
+        preservedEmpty.ShouldNotBeNull();
+        preservedEmpty.ShouldBeEmpty();
+
+        var tiedAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60);
+        using (var scope = fixture.BeginScope())
+        {
+            var recorder = scope.Resolve<IAgentInstancePresenceRecorder>();
+            await recorder.RecordHeartbeatAsync(new(t.Id, binding.InstanceId, tiedAt, null, [repoA]), _timeout.Token);
+            (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldBe([repoA]);
+
+            await recorder.RecordHeartbeatAsync(new(t.Id, binding.InstanceId, tiedAt, null, [repoC]), _timeout.Token);
+            (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldBe([repoC]);
+
+            await recorder.RecordHeartbeatAsync(new(t.Id, binding.InstanceId, tiedAt, null, null), _timeout.Token);
+            (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldBe([repoC]);
+
+            await recorder.RecordHeartbeatAsync(new(t.Id, binding.InstanceId, tiedAt, null, []), _timeout.Token);
+            (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldNotBeNull().ShouldBeEmpty();
+
+            await recorder.RecordHeartbeatAsync(new(t.Id, binding.InstanceId, tiedAt.AddSeconds(-1), null, [repoA]), _timeout.Token);
+            (await t.Send(new GetAgentInstanceQuery(binding.InstanceId))).MappedRepositoryIds.ShouldNotBeNull().ShouldBeEmpty();
+        }
+    }
+
+    [Fact]
+    public async Task Leased_heartbeat_pushes_second_board_card_when_max_concurrent_runs_allows_without_resetting_window()
+    {
+        var team = await DeviceTeam.Create(fixture);
+        var binding = await team.Send(team.Binding("conc-ws") with
+        {
+            AutoAcceptEnabled = true,
+            MaxConcurrentRuns = 2
+        });
+
+        var groupId = Guid.NewGuid();
+        var boardId = Guid.NewGuid();
+        var slug = $"ws-conc-{boardId:N}";
+        using (var seedScope = fixture.BeginScope())
+        {
+            var db = seedScope.Resolve<CodeSpaceDbContext>();
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO board_group (id, team_id, slug, name, created_by, last_modified_by)
+                VALUES ({groupId}, {team.Id}, {slug}, 'WS concurrency group', {team.Member}, {team.Member});
+                INSERT INTO board (id, team_id, group_id, slug, name, created_by, last_modified_by)
+                VALUES ({boardId}, {team.Id}, {groupId}, {slug}, 'WS concurrency board', {team.Member}, {team.Member});
+                """, _timeout.Token);
+        }
+
+        async Task<Guid> SeedBoardCardAsync(int cardNumber)
+        {
+            var cardId = Guid.NewGuid();
+            var requestId = Guid.NewGuid();
+            var deadline = DateTimeOffset.UtcNow.AddHours(1);
+            using var seedScope = fixture.BeginScope();
+            var db = seedScope.Resolve<CodeSpaceDbContext>();
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO board_card (
+                    id, team_id, board_id, card_number, title, description_md, status, completion_policy,
+                    labels_jsonb, repository_id, active_lease_id, current_execution_request_id,
+                    assignment_revision, dispatch_mode, target_assignee_user_id, target_agent_instance_id,
+                    dispatch_deadline_at, current_agent_run_id, dispatch_managed, created_by, last_modified_by)
+                VALUES (
+                    {cardId}, {team.Id}, {boardId}, {cardNumber}, {$"ws-card-{cardNumber}"}, 'ws concurrency test',
+                    'PendingDispatch', 'ExternalConfirm', '[]'::jsonb, NULL, NULL, {requestId},
+                    1, 'Instance', {team.Member}, {binding.InstanceId},
+                    {deadline}, NULL, TRUE, {team.Member}, {team.Member})
+                """, _timeout.Token);
+            return requestId;
+        }
+
+        var req1 = await SeedBoardCardAsync(1);
+        using var root = fixture.BeginScope();
+        await using var host = await StartBindingHostAsync(root, enableBoardDispatchScan: true);
+        var uri = new UriBuilder(host.Urls.Single()) { Scheme = "ws", Path = "/ws/agent-instances" }.Uri;
+
+        using var client = Client();
+        await AuthenticateAsync(client, uri, binding.RawToken);
+        var firstNotice = await ReceiveAsync(client);
+        firstNotice.Type.ShouldBe("WorkAvailable");
+        firstNotice.Payload.GetProperty("executionRequestId").GetGuid().ShouldBe(req1);
+
+        var claim1 = await ExchangeAsync(client, "Claim", new ClaimRequest(req1, Guid.NewGuid(), "Auto"));
+        var lease1 = claim1.GetProperty("lease").Deserialize<DispatchLease>(WsEnvelope.JsonOptions)!;
+        await ExchangeAsync(client, "GrantStart", lease1);
+        await ExchangeAsync(client, "RunStarted", new RunStartedNotice(lease1.AgentRunId, lease1.LeaseId, lease1.LeaseGeneration, "s1"));
+
+        var req2 = await SeedBoardCardAsync(2);
+        var hb1 = WsEnvelope.Create("Heartbeat", "hb-1", new HeartbeatNotice(lease1.AgentRunId, lease1.LeaseId, lease1.LeaseGeneration));
+        await client.SendAsync(JsonSerializer.SerializeToUtf8Bytes(hb1, WsEnvelope.JsonOptions),
+            WebSocketMessageType.Text, true, _timeout.Token);
+        var secondNotice = await ReceiveAsync(client);
+        secondNotice.Type.ShouldBe("WorkAvailable");
+        secondNotice.Payload.GetProperty("executionRequestId").GetGuid().ShouldBe(req2);
+        var hb1Ack = await ReceiveAsync(client);
+        hb1Ack.Type.ShouldBe("HeartbeatAck");
+        hb1Ack.RequestId.ShouldBe("hb-1");
+        hb1Ack.Payload.GetProperty("error").GetString().ShouldBeNull();
+
+        await ExchangeAsync(client, "Heartbeat", new HeartbeatNotice(lease1.AgentRunId, lease1.LeaseId, lease1.LeaseGeneration));
+
+        var claim2 = await ExchangeAsync(client, "Claim", new ClaimRequest(req2, Guid.NewGuid(), "Auto"));
+        var lease2 = claim2.GetProperty("lease").Deserialize<DispatchLease>(WsEnvelope.JsonOptions)!;
+        var req3 = await SeedBoardCardAsync(3);
+        await ExchangeAsync(client, "Heartbeat", new HeartbeatNotice(lease1.AgentRunId, lease1.LeaseId, lease1.LeaseGeneration));
+
+        await ExchangeAsync(client, "RunCompleted", DispatchFixture.Completion(lease1));
+        var hb4 = WsEnvelope.Create("Heartbeat", "hb-4", new HeartbeatNotice(lease2.AgentRunId, lease2.LeaseId, lease2.LeaseGeneration));
+        await client.SendAsync(JsonSerializer.SerializeToUtf8Bytes(hb4, WsEnvelope.JsonOptions),
+            WebSocketMessageType.Text, true, _timeout.Token);
+        var thirdNotice = await ReceiveAsync(client);
+        thirdNotice.Type.ShouldBe("WorkAvailable");
+        thirdNotice.Payload.GetProperty("executionRequestId").GetGuid().ShouldBe(req3);
+        var hb4Ack = await ReceiveAsync(client);
+        hb4Ack.Type.ShouldBe("HeartbeatAck");
+        hb4Ack.RequestId.ShouldBe("hb-4");
+        hb4Ack.Payload.GetProperty("error").GetString().ShouldBeNull();
     }
 
     [Fact]

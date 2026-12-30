@@ -121,6 +121,7 @@ public sealed class AgentInstanceWsMiddleware
         var pushedLock = new object();
         var lastHeartbeatScanAt = DateTimeOffset.MinValue;
         string? boardCursor = null;
+        IReadOnlyList<Guid>? lastMappedRepositoryIds = null;
 
         bool TryBeginPush(Guid workRequestId)
         {
@@ -150,6 +151,9 @@ public sealed class AgentInstanceWsMiddleware
             && frame.Payload.TryGetProperty("error", out var error)
             && error.ValueKind == JsonValueKind.String
             && error.GetString() is "InstanceBusy" or "CapacityExceeded";
+
+        static bool MappedRepositoryIdsEqual(IReadOnlyList<Guid>? left, IReadOnlyList<Guid>? right) =>
+            left is null ? right is null : right is not null && left.SequenceEqual(right);
 
         static bool TryReadClaimRequestId(WsEnvelope frame, out Guid executionRequestId)
         {
@@ -308,6 +312,13 @@ public sealed class AgentInstanceWsMiddleware
                     await presenceRecorder.RecordHeartbeatAsync(new(instance.TeamId, instance.AgentInstanceId, DateTimeOffset.UtcNow, authDeviceLabel), stopped);
 
                 var db = scope.ServiceProvider.GetRequiredService<CodeSpaceDbContext>();
+                var existingCapabilities = await db.AgentInstancePresence.AsNoTracking()
+                    .Where(row => row.TeamId == instance.TeamId && row.AgentInstanceId == instance.AgentInstanceId)
+                    .Select(row => row.ReportedCapabilitiesJson)
+                    .SingleOrDefaultAsync(stopped);
+                lastMappedRepositoryIds = AgentInstanceProfileMetadata.ParseMappedRepositoryIds(existingCapabilities) is { } existingSet
+                    ? existingSet.Order().ToArray()
+                    : null;
                 var pending = await db.AgentRunDispatch.Where(row => row.TeamId == instance.TeamId
                         && row.AgentInstanceId == instance.AgentInstanceId && row.CancelRequestedAt != null
                         && row.LeaseGeneration > 0 && (row.DispatchState == AgentDispatchStates.Leased
@@ -376,26 +387,23 @@ public sealed class AgentInstanceWsMiddleware
                 if (frame.Type == "Heartbeat")
                 {
                     var notice = frame.Payload.Deserialize<HeartbeatNotice>(WsEnvelope.JsonOptions) ?? throw new JsonException();
-                    var (heartbeatAck, cancelRunId) = await HeartbeatAsync(services, verified, notice, stopped);
-                    if (heartbeatAck.Error == null)
+                    var (heartbeatAck, cancelRunId, normalizedMappedRepositoryIds) =
+                        await HeartbeatAsync(services, verified, notice, stopped);
+                    if (normalizedMappedRepositoryIds is not null
+                        && !MappedRepositoryIdsEqual(lastMappedRepositoryIds, normalizedMappedRepositoryIds))
                     {
-                        if (notice is { AgentRunId: null, LeaseId: null, LeaseGeneration: null })
-                            await ScanPendingBoardTasksAsync(services, verified, stopped);
-                        else if (notice is { AgentRunId: Guid, LeaseId: Guid, LeaseGeneration: long })
-                            ResetPushWindow();
+                        lastMappedRepositoryIds = normalizedMappedRepositoryIds;
+                        ResetPushWindow();
                     }
+                    if (heartbeatAck.Error == null)
+                        await ScanPendingBoardTasksAsync(services, verified, stopped);
                     await SendAsync(WsEnvelope.Create("HeartbeatAck", frame.RequestId, heartbeatAck), stopped);
                     if (cancelRunId is { } runId)
                         await SendAsync(WsEnvelope.Create("CancelRequested", Guid.NewGuid().ToString(), new CancelRequestedNotice(runId)), stopped);
                     continue;
                 }
                 var response = await DispatchAsync(services, verified, frame, stopped);
-                if (frame.Type == "Claim" && response.Payload.ValueKind == JsonValueKind.Object
-                    && response.Payload.TryGetProperty("lease", out var lease) && lease.ValueKind == JsonValueKind.Object)
-                {
-                    ResetPushWindow();
-                }
-                else if (TryReadClaimRequestId(frame, out var rejectedRequestId)
+                if (TryReadClaimRequestId(frame, out var rejectedRequestId)
                     && RetryableClaimRejection(response))
                 {
                     CancelPush(rejectedRequestId);
@@ -441,18 +449,26 @@ public sealed class AgentInstanceWsMiddleware
         return WsEnvelope.Create(responseType, frame.RequestId, result);
     }
 
-    private static async Task<(HeartbeatAck Ack, Guid? CancelRunId)> HeartbeatAsync(IServiceProvider services,
-        AuthenticatedAgentInstance instance, HeartbeatNotice heartbeat, CancellationToken cancellationToken)
+    private static async Task<(HeartbeatAck Ack, Guid? CancelRunId, IReadOnlyList<Guid>? MappedRepositoryIds)> HeartbeatAsync(
+        IServiceProvider services, AuthenticatedAgentInstance instance, HeartbeatNotice heartbeat, CancellationToken cancellationToken)
     {
         var now = DateTimeOffset.UtcNow;
         if (!AgentInstanceProfileMetadata.TryNormalizeDeviceLabel(heartbeat.DeviceLabel, out var deviceLabel))
-            return (new("Invalid", now, null), null);
+            return (new("Invalid", now, null), null, null);
+        if (!AgentInstanceProfileMetadata.TryNormalizeMappedRepositoryIds(heartbeat.MappedRepositoryIds, out var mappedRepositoryIds))
+            return (new("Invalid", now, null), null, null);
+        if (heartbeat is not { AgentRunId: null, LeaseId: null, LeaseGeneration: null }
+            and not { AgentRunId: Guid, LeaseId: Guid, LeaseGeneration: long })
+            return (new("Invalid", now, null), null, null);
         var recorder = services.GetRequiredService<IAgentInstancePresenceRecorder>();
-        await recorder.RecordHeartbeatAsync(new(instance.TeamId, instance.AgentInstanceId, now, deviceLabel), cancellationToken);
-        if (heartbeat is { AgentRunId: null, LeaseId: null, LeaseGeneration: null }) return (new(null, now, null), null);
-        if (heartbeat is not { AgentRunId: Guid runId, LeaseId: Guid leaseId, LeaseGeneration: long generation }) return (new("Invalid", now, null), null);
+        await recorder.RecordHeartbeatAsync(new(instance.TeamId, instance.AgentInstanceId, now, deviceLabel, mappedRepositoryIds), cancellationToken);
+        if (heartbeat is { AgentRunId: null, LeaseId: null, LeaseGeneration: null })
+            return (new(null, now, null), null, mappedRepositoryIds);
+        var runId = heartbeat.AgentRunId!.Value;
+        var leaseId = heartbeat.LeaseId!.Value;
+        var generation = heartbeat.LeaseGeneration!.Value;
         var service = services.GetRequiredService<IAgentDispatchService>();
         var renewed = await service.RenewLeaseAsync(instance, new(runId, leaseId, generation), cancellationToken);
-        return (new(renewed.Error, now, renewed.LeaseExpiresAt), renewed.CancelRequested ? runId : null);
+        return (new(renewed.Error, now, renewed.LeaseExpiresAt), renewed.CancelRequested ? runId : null, mappedRepositoryIds);
     }
 }
