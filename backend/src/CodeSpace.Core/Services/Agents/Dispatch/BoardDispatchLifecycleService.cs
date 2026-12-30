@@ -138,6 +138,17 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         if (card.Status != PendingDispatchStatus) return new("Conflict");
         if (card.ActiveLeaseId != null) return new("Busy");
 
+        if (command.TargetMode == AgentDispatchTargetModes.Pool)
+        {
+            // 按 board_card -> agent_pool 顺序加 FOR KEY SHARE，防止与 AgentPoolService.DeleteAsync 并发软删。
+            var livePoolId = await db.Database.SqlQuery<Guid>($"""
+                SELECT id AS "Value" FROM agent_pool
+                WHERE team_id = {command.TeamId} AND id = {target.PoolId} AND deleted_date IS NULL
+                FOR KEY SHARE
+                """).SingleOrDefaultAsync(cancellationToken);
+            if (livePoolId == Guid.Empty) return new("NotFound");
+        }
+
         // 只有新派工才生成截止时间，重试不延长首次派工的有效期。
         var deadline = requestedDeadline ?? now.Add(DefaultDispatchWindow);
         if (deadline <= now) return new("Stale");

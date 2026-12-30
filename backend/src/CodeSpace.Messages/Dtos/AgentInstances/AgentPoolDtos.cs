@@ -14,6 +14,8 @@ public sealed record AgentPoolSummaryDto
     public required int MemberCount { get; init; }
     public required int EffectiveMemberCount { get; init; }
     public required int OnlineAutoMemberCount { get; init; }
+    public int TotalSlots { get; init; }
+    public int ActiveRunCount { get; init; }
     public required long Version { get; init; }
     public required DateTimeOffset CreatedDate { get; init; }
     public required DateTimeOffset LastModifiedDate { get; init; }
@@ -43,6 +45,7 @@ public sealed record AgentPoolMemberDto
     public IReadOnlyList<string>? Labels { get; init; }
 
     public Guid? OwnerUserId { get; init; }
+    public string? OwnerName { get; init; }
     public required DateTimeOffset AddedAt { get; init; }
 }
 

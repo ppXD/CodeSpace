@@ -31,7 +31,8 @@ public sealed class AgentPoolApiTests(PostgresFixture fixture)
         bool autoAcceptEnabled = true,
         string lifecycleStatus = "Active",
         DateTimeOffset? lastSeenAt = null,
-        IReadOnlyList<string>? labels = null)
+        IReadOnlyList<string>? labels = null,
+        int maxConcurrentRuns = 1)
     {
         var owner = ownerUserId ?? team.Member;
         var binding = await team.Send(team.Binding(bindingKey) with { AutoAcceptEnabled = autoAcceptEnabled }, owner);
@@ -41,6 +42,7 @@ public sealed class AgentPoolApiTests(PostgresFixture fixture)
         entity.DispatchScope = dispatchScope;
         entity.LifecycleStatus = lifecycleStatus;
         entity.PauseReason = lifecycleStatus == "Paused" ? "Manual" : null;
+        entity.MaxConcurrentRuns = maxConcurrentRuns;
         if (lastSeenAt.HasValue)
         {
             db.AgentInstancePresence.Add(new AgentInstancePresence
@@ -269,53 +271,67 @@ public sealed class AgentPoolApiTests(PostgresFixture fixture)
             autoAcceptEnabled: true,
             lifecycleStatus: "Active",
             lastSeenAt: now,
-            labels: ["gpu"]);
+            labels: ["gpu"],
+            maxConcurrentRuns: 3);
         var manualOnlyId = await CreateInstanceAsync(
             team, "manual-only",
             dispatchScope: AgentInstanceDispatchScopes.TeamPool,
             autoAcceptEnabled: false,
             lifecycleStatus: "Active",
-            lastSeenAt: now);
+            lastSeenAt: now,
+            maxConcurrentRuns: 2);
         var offlineAutoId = await CreateInstanceAsync(
             team, "offline-auto",
             dispatchScope: AgentInstanceDispatchScopes.TeamPool,
             autoAcceptEnabled: true,
             lifecycleStatus: "Active",
-            lastSeenAt: now.AddHours(-10));
+            lastSeenAt: now.AddHours(-10),
+            maxConcurrentRuns: 1);
         var scopeDisabledId = await CreateInstanceAsync(
             team, "scope-disabled",
             dispatchScope: AgentInstanceDispatchScopes.OwnerAssignedOnly,
             autoAcceptEnabled: true,
             lifecycleStatus: "Active",
-            lastSeenAt: now);
+            lastSeenAt: now,
+            maxConcurrentRuns: 4);
         var pausedId = await CreateInstanceAsync(
             team, "paused",
             dispatchScope: AgentInstanceDispatchScopes.TeamPool,
             autoAcceptEnabled: true,
             lifecycleStatus: "Paused",
-            lastSeenAt: now);
+            lastSeenAt: now,
+            maxConcurrentRuns: 2);
         var ownerInactiveId = await CreateInstanceAsync(
             team, "owner-inactive",
             ownerUserId: deactivatedOwner,
             dispatchScope: AgentInstanceDispatchScopes.TeamPool,
             autoAcceptEnabled: true,
             lifecycleStatus: "Active",
-            lastSeenAt: now);
+            lastSeenAt: now,
+            maxConcurrentRuns: 2);
 
+        string memberOwnerName;
         using (var deactivateScope = fixture.BeginScope())
         {
             var db = deactivateScope.Resolve<CodeSpaceDbContext>();
             await db.User.Where(u => u.Id == deactivatedOwner)
                 .ExecuteUpdateAsync(s => s.SetProperty(u => u.DeactivatedAt, now));
+            memberOwnerName = await db.User.AsNoTracking()
+                .Where(u => u.Id == team.Member)
+                .Select(u => u.Name)
+                .SingleAsync();
         }
 
-        // Seed 1 active leased run on onlineAutoId to verify batch ActiveRunCount.
+        // Seed 1 active leased run on onlineAutoId and 1 on scopeDisabledId (excluded from pool summary).
         var activeRun = await team.SeedHistoryRunAsync(
             onlineAutoId, status: AgentRunStatus.Running, dispatchState: AgentDispatchStates.Leased);
+        var excludedRun = await team.SeedHistoryRunAsync(
+            scopeDisabledId, status: AgentRunStatus.Running, dispatchState: AgentDispatchStates.Leased);
         using (var runScope = fixture.BeginScope())
         {
             var db = runScope.Resolve<CodeSpaceDbContext>();
-            await db.AgentRunDispatch.Where(d => d.AgentRunId == activeRun.AgentRunId)
+            await db.AgentRunDispatch
+                .Where(d => d.AgentRunId == activeRun.AgentRunId || d.AgentRunId == excludedRun.AgentRunId)
                 .ExecuteUpdateAsync(s => s.SetProperty(d => d.LeaseGeneration, 1));
         }
 
@@ -350,6 +366,8 @@ public sealed class AgentPoolApiTests(PostgresFixture fixture)
         byId[onlineAutoId].AutoDispatchEligible.ShouldBeTrue();
         byId[onlineAutoId].IneligibleReason.ShouldBeNull();
         byId[onlineAutoId].Labels.ShouldBe(["gpu"]);
+        byId[onlineAutoId].OwnerUserId.ShouldBe(team.Member);
+        byId[onlineAutoId].OwnerName.ShouldBe(memberOwnerName);
 
         byId[manualOnlyId].Weight.ShouldBe(100);
         byId[manualOnlyId].EffectiveInPool.ShouldBeTrue();
@@ -373,12 +391,15 @@ public sealed class AgentPoolApiTests(PostgresFixture fixture)
         byId[ownerInactiveId].EffectiveInPool.ShouldBeFalse();
         byId[ownerInactiveId].AutoDispatchEligible.ShouldBeFalse();
         byId[ownerInactiveId].IneligibleReason.ShouldBe("OwnerInactive");
+        byId[ownerInactiveId].OwnerName.ShouldBe($"u-{deactivatedOwner:N}");
 
-        // List summary matches detail counts.
+        // List summary matches detail counts and aggregates capacity/active runs over effective members only.
         var summary = (await team.Send(new ListAgentPoolsQuery())).Single();
         summary.MemberCount.ShouldBe(6);
         summary.EffectiveMemberCount.ShouldBe(3);
         summary.OnlineAutoMemberCount.ShouldBe(1);
+        summary.TotalSlots.ShouldBe(6); // onlineAuto (3) + manualOnly (2) + offlineAuto (1)
+        summary.ActiveRunCount.ShouldBe(1); // excludes active run on scopeDisabledId
 
         // Viewer can read summary/detail, and Labels stay hidden for non-owner Viewer.
         var viewerDetail = await team.Send(new GetAgentPoolQuery(pool.Id), team.Viewer);

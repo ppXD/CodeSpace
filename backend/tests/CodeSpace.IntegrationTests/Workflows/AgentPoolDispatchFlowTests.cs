@@ -848,6 +848,74 @@ public sealed class AgentPoolDispatchFlowTests(PostgresFixture fixture)
         (await outsiderClaim).Error.ShouldBe(BoardDispatchEligibility.NotInPool);
     }
 
+    [SkippableFact]
+    public async Task Pool_soft_deleted_concurrently_causes_create_dispatch_to_return_not_found()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var ct = timeout.Token;
+        var team = await DeviceTeam.Create(fixture);
+        var poolId = await CreatePoolAsync(team, "Delete Race Pool", $"del-{Guid.NewGuid():N}"[..16]);
+        var boardId = await CreateBoardAsync(team, ct);
+        var cardId = await CreateCardAsync(team, boardId, "Pool delete race card", team.Repository, null, ct);
+        var requestId = Guid.NewGuid();
+
+        Task<BoardDispatchMutationResult> createTask;
+        using (var lockScope = fixture.BeginScope())
+        {
+            var db = lockScope.Resolve<CodeSpaceDbContext>();
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                SELECT id FROM board_card WHERE id = {cardId} FOR UPDATE
+                """, ct);
+
+            // Start CreateAsync while board_card is locked so it clears ResolveTargetAsync (pool still live)
+            // and waits on LockCardAsync while DeleteAsync soft-deletes the pool without deadlocking.
+            createTask = Task.Run(async () =>
+            {
+                using var createScope = fixture.BeginScope();
+                return await createScope.Resolve<BoardDispatchLifecycleService>().CreateAsync(
+                    new CreateBoardDispatchCommand(
+                        team.Id,
+                        cardId,
+                        requestId,
+                        AgentDispatchTargetModes.Pool,
+                        TargetUserId: null,
+                        TargetAgentInstanceId: null,
+                        DispatchDeadlineAt: DateTimeOffset.UtcNow.AddMinutes(15),
+                        CommitSha: null,
+                        AcceptanceCriteria: null,
+                        ActorUserId: team.Admin,
+                        TargetAgentPoolId: poolId),
+                    ct);
+            }, ct);
+            await Task.Delay(150, ct);
+            createTask.IsCompleted.ShouldBeFalse();
+
+            await team.Send(new DeleteAgentPoolCommand(poolId), team.Admin);
+            await tx.CommitAsync(ct);
+        }
+
+        var result = await createTask;
+        result.Error.ShouldBe("NotFound");
+        result.Dispatch.ShouldBeNull();
+
+        using (var verifyScope = fixture.BeginScope())
+        {
+            var db = verifyScope.Resolve<CodeSpaceDbContext>();
+            var pool = await db.AgentPool.AsNoTracking().SingleAsync(p => p.Id == poolId, ct);
+            pool.DeletedDate.ShouldNotBeNull();
+            (await db.AgentDispatchBoardAssignment.AsNoTracking()
+                .AnyAsync(a => a.TeamId == team.Id && a.TargetAgentPoolId == poolId && a.ClosedAt == null, ct))
+                .ShouldBeFalse();
+            (await db.AgentDispatchBoardAssignment.AsNoTracking()
+                .AnyAsync(a => a.ExecutionRequestId == requestId, ct))
+                .ShouldBeFalse();
+            var card = await db.BoardCard.AsNoTracking().SingleAsync(c => c.Id == cardId, ct);
+            card.CurrentExecutionRequestId.ShouldBeNull();
+            card.TargetAgentPoolId.ShouldBeNull();
+        }
+    }
+
     private static NodeRunContext BuildNodeContext(Dictionary<string, JsonElement> inputs, NodeRunScope scope) => new()
     {
         NodeId = "n1",

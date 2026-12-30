@@ -50,7 +50,7 @@ public sealed partial class AgentPoolService(
         return pools.Select(pool =>
         {
             var poolMembers = membersByPool[pool.Id];
-            var (memberCount, effectiveCount, onlineAutoCount) = CountEligibility(poolMembers, state, now);
+            var (memberCount, effectiveCount, onlineAutoCount, totalSlots, activeRunCount) = CountEligibility(poolMembers, state, now);
             return new AgentPoolSummaryDto
             {
                 Id = pool.Id,
@@ -62,6 +62,8 @@ public sealed partial class AgentPoolService(
                 MemberCount = memberCount,
                 EffectiveMemberCount = effectiveCount,
                 OnlineAutoMemberCount = onlineAutoCount,
+                TotalSlots = totalSlots,
+                ActiveRunCount = activeRunCount,
                 Version = pool.Version,
                 CreatedDate = pool.CreatedDate,
                 LastModifiedDate = pool.LastModifiedDate,
@@ -130,6 +132,7 @@ public sealed partial class AgentPoolService(
                 IneligibleReason = ineligibleReason,
                 Labels = canSeeLabels ? state.Labels![instance.Id].ToArray() : null,
                 OwnerUserId = instance.OwnerUserId,
+                OwnerName = ownerName,
                 AddedAt = member.CreatedDate,
             });
         }
@@ -370,9 +373,7 @@ public sealed partial class AgentPoolService(
                 .ToDictionaryAsync(u => u.Id, u => u.Name, ct)
             : new Dictionary<Guid, string>();
 
-        var activeRunCounts = includeLabels
-            ? await boardDispatches.CountActiveDispatchesBatchAsync(teamId, presentInstanceIds, ct)
-            : new Dictionary<Guid, int>();
+        var activeRunCounts = await boardDispatches.CountActiveDispatchesBatchAsync(teamId, presentInstanceIds, ct);
 
         ILookup<Guid, string>? labels = null;
         if (includeLabels)
@@ -394,7 +395,7 @@ public sealed partial class AgentPoolService(
         return new LoadedMemberState(instances, presence, activeWriterOwnerIds, ownerNames, activeRunCounts, labels);
     }
 
-    private (int MemberCount, int EffectiveCount, int OnlineAutoCount) CountEligibility(
+    private (int MemberCount, int EffectiveCount, int OnlineAutoCount, int TotalSlots, int ActiveRunCount) CountEligibility(
         IEnumerable<AgentPoolMember> members,
         LoadedMemberState state,
         DateTimeOffset now)
@@ -402,6 +403,8 @@ public sealed partial class AgentPoolService(
         var memberCount = 0;
         var effectiveCount = 0;
         var onlineAutoCount = 0;
+        var totalSlots = 0;
+        var activeRunCount = 0;
         foreach (var member in members)
         {
             if (!state.Instances.TryGetValue(member.AgentInstanceId, out var instance)) continue;
@@ -409,12 +412,14 @@ public sealed partial class AgentPoolService(
             var ownerActive = instance.OwnerUserId is { } ownerId && state.ActiveWriterOwnerIds.Contains(ownerId);
             if (ResolveIneligibleReason(instance, ownerActive) is not null) continue;
             effectiveCount++;
+            totalSlots += instance.MaxConcurrentRuns;
+            activeRunCount += state.ActiveRunCounts.GetValueOrDefault(instance.Id);
             var lastSeenAt = state.Presence.TryGetValue(instance.Id, out var presence) ? presence.LastSeenAt : (DateTimeOffset?)null;
             if (instance.AutoAcceptEnabled
                 && AgentInstancePresencePolicy.ConnectionStatus(lastSeenAt, now, presencePolicy.Threshold) == "Online")
                 onlineAutoCount++;
         }
-        return (memberCount, effectiveCount, onlineAutoCount);
+        return (memberCount, effectiveCount, onlineAutoCount, totalSlots, activeRunCount);
     }
 
     private static string? ResolveIneligibleReason(AgentInstance instance, bool ownerIsActiveWriter)

@@ -29,6 +29,8 @@ export interface AgentPoolSummaryDto {
   memberCount: number;
   effectiveMemberCount: number;
   onlineAutoMemberCount: number;
+  totalSlots?: number;
+  activeRunCount?: number;
   version: number;
   createdDate: string;
   lastModifiedDate: string;
@@ -54,6 +56,7 @@ export interface AgentPoolMemberDto {
   // 缺失表示不可见，空数组表示有权查看且没有标签。
   labels?: string[];
   ownerUserId?: string | null;
+  ownerName?: string | null;
   addedAt: string;
 }
 
