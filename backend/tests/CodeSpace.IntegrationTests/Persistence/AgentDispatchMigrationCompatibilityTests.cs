@@ -26,6 +26,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
     private static readonly string[] PostIntegrationScripts =
     [
         "0268_agent_instance_profile_metadata.sql",
+        "0269_board_project_and_delivery_fields.sql",
     ];
 
     private static readonly string[] Wp5PostBaselineScripts =
@@ -243,9 +244,9 @@ public sealed class AgentDispatchMigrationCompatibilityTests
     /// <summary>
     /// 在本地 PostgreSQL 独立临时库验证全部 5 条正式集成升级路径：
     /// 1) 全新安装；
-    /// 2) 仅看板已有数据升级（0001–0252 + Board 0253–0259 → 全量至 0268）；
-    /// 3) 仅执行端已有数据升级（0001–0252 + WP5 0253–0266，模拟 0266 提前返回并已记账 → 全量含 Board + 0267–0268）；
-    /// 4) 双向旧版本升级（旧版 Board 0253–0259 + 旧版 WP5 0253–0266 含存量数据 → 补装 0267–0268）；
+    /// 2) 仅看板已有数据升级（0001–0252 + Board 0253–0259 → 全量至 0269）；
+    /// 3) 仅执行端已有数据升级（0001–0252 + WP5 0253–0266，模拟 0266 提前返回并已记账 → 全量含 Board + 0267–0269）；
+    /// 4) 双向旧版本升级（旧版 Board 0253–0259 + 旧版 WP5 0253–0266 含存量数据 → 补装 0267–0269）；
     /// 5) 最终版本重复执行 DbUpRunner（零新增、零报错、数据无损）+ 跨路径 Schema 元数据 100% 一致性校验。
     /// </summary>
     [Fact]
@@ -279,7 +280,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             _output.WriteLine($"path=fresh-install; final={journal1.Count}; rerun_added=0; db={freshDb.Name}");
         }
 
-        // 路径 2：仅看板已有数据升级（0001–0252 + Board 0253–0259 → DbUpRunner 升至 0268）+ 路径 5
+        // 路径 2：仅看板已有数据升级（0001–0252 + Board 0253–0259 → DbUpRunner 升至 0269）+ 路径 5
         await using (var boardOnlyDb = await IsolatedDatabase.CreateAsync(_fixture))
         {
             var initialScripts = allProductionScripts
@@ -309,7 +310,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             _output.WriteLine($"path=board-only-upgrade; initial={initialScripts.Length}; final={journalAfterUpgrade.Count}; rerun_added=0; db={boardOnlyDb.Name}");
         }
 
-        // 路径 3：仅执行端已有数据升级（0001–0252 + WP5 0253–0266，模拟 0266 已记账但当时 board_card 尚不存在 → DbUpRunner 补装 Board + 0267–0268）+ 路径 5
+        // 路径 3：仅执行端已有数据升级（0001–0252 + WP5 0253–0266，模拟 0266 已记账但当时 board_card 尚不存在 → DbUpRunner 补装 Board + 0267–0269）+ 路径 5
         await using (var dispatchOnlyDb = await IsolatedDatabase.CreateAsync(_fixture))
         {
             var initialScripts = allProductionScripts
@@ -357,7 +358,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             _output.WriteLine($"path=dispatch-only-upgrade; initial={initialScripts.Length}; final={journalAfterUpgrade.Count}; rerun_added=0; db={dispatchOnlyDb.Name}");
         }
 
-        // 路径 4：双向旧版本升级（旧版 Board 0253–0259 + 旧版 WP5 0253–0266 交叉并存且有存量数据 → 补装 0267–0268）+ 路径 5
+        // 路径 4：双向旧版本升级（旧版 Board 0253–0259 + 旧版 WP5 0253–0266 交叉并存且有存量数据 → 补装 0267–0269）+ 路径 5
         await using (var dualLegacyDb = await IsolatedDatabase.CreateAsync(_fixture))
         {
             var initialScripts = allProductionScripts

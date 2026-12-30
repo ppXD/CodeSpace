@@ -51,8 +51,16 @@ public sealed class JsonSchemaCombinatorsTests
         ["TaskSpecCompilerSchema.ReviewSchema"] = TaskSpecCompilerSchema.ReviewSchema,
     };
 
-    /// <summary>Schemas that only ever VALIDATE: their call site hands the provider a wire form instead (<see cref="PlannerSchema.WireSchema"/>), so they may carry the combinators the wire cannot.</summary>
-    private static readonly string[] ValidationOnly = ["PlannerSchema.ResponseSchema"];
+    /// <summary>Schemas that only ever VALIDATE locally and are never handed to a model's constrained decoder — either because their call site sends a stripped wire form (<see cref="PlannerSchema.WireSchema"/>) or because they describe workflow input/configuration contracts (<c>WorkflowTemplateCatalog</c>).</summary>
+    private static readonly string[] ValidationOnly =
+    [
+        "PlannerSchema.ResponseSchema",
+        "WorkflowTemplateCatalog.RequirementExternalEnvelopeSchema",
+        "WorkflowTemplateCatalog.RequirementExternalEnvelopeWithSourceUrlSchema",
+        "WorkflowTemplateCatalog.RequirementManualEnvelopeSchema",
+        "WorkflowTemplateCatalog.RequirementManualEnvelopeWithSourceUrlSchema",
+        "WorkflowTemplateCatalog.RequirementConfigSchema",
+    ];
 
     public static TheoryData<string> WireFormNames => new(WireForms.Keys);
 
