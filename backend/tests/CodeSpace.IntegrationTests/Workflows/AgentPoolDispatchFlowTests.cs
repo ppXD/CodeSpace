@@ -689,6 +689,165 @@ public sealed class AgentPoolDispatchFlowTests(PostgresFixture fixture)
         assignedCard.GetProperty("dispatchSelector").GetProperty("preferredHarness").GetString().ShouldBe("codex-cli");
     }
 
+    [SkippableFact]
+    public async Task Pool_assignment_released_before_start_creates_replacement_preserving_pool_and_selector()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var ct = timeout.Token;
+        var team = await DeviceTeam.Create(fixture);
+        var poolId = await CreatePoolAsync(
+            team,
+            "Release Pool",
+            $"rel-{Guid.NewGuid():N}"[..16],
+            defaultSelector: new BoardDispatchSelector
+            {
+                Strategy = AgentPoolRoutingStrategies.LeastBusy,
+                RequiredLabels = ["backend"],
+                PreferredHarness = "codex-cli",
+            });
+        var (memberId, auth) = await CreatePoolMemberAsync(
+            team,
+            "rel-a",
+            poolId,
+            mappedRepositoryIds: [team.Repository],
+            labels: ["backend"],
+            profileSummaryJson: """{"skillNames":["git"]}""");
+
+        var boardId = await CreateBoardAsync(team, ct);
+        var cardId = await CreateCardAsync(team, boardId, "Requeue pool card", team.Repository, null, ct);
+        var initial = await DispatchPoolCardAsync(
+            team,
+            cardId,
+            poolId,
+            selector: new BoardDispatchSelector { RequiredCapabilities = ["skill:git"] },
+            ct: ct);
+
+        var claim = await ClaimAsync(auth, initial.ExecutionRequestId, AgentClaimModes.Auto, ct);
+        claim.Error.ShouldBeNull();
+        var lease = claim.Lease.ShouldNotBeNull();
+
+        using (var scope = fixture.BeginScope())
+        {
+            var released = await scope.Resolve<IAgentDispatchService>().ReleaseBeforeStartAsync(
+                auth,
+                new ReleaseBeforeStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "retry"),
+                ct);
+            released.Error.ShouldBeNull();
+        }
+
+        var registry = new RecordingConnectionRegistry();
+        using (var scope = fixture.BeginScope(b => b.RegisterInstance(registry).As<IAgentInstanceConnectionRegistry>()))
+        {
+            await scope.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync(ct);
+        }
+
+        using (var scope = fixture.BeginScope())
+        {
+            var db = scope.Resolve<CodeSpaceDbContext>();
+            var card = await db.BoardCard.AsNoTracking().SingleAsync(c => c.Id == cardId, ct);
+            card.Status.ShouldBe(BoardCardStatus.PendingDispatch);
+            card.DispatchMode.ShouldBe(AgentDispatchTargetModes.Pool);
+            card.TargetAgentPoolId.ShouldBe(poolId);
+            card.AssignmentRevision.ShouldBe(initial.AssignmentRevision + 1);
+            card.CurrentExecutionRequestId.ShouldNotBeNull();
+            card.CurrentExecutionRequestId.ShouldNotBe(initial.ExecutionRequestId);
+            card.CurrentAgentRunId.ShouldBeNull();
+
+            var oldAssignment = await db.AgentDispatchBoardAssignment.AsNoTracking()
+                .SingleAsync(a => a.ExecutionRequestId == initial.ExecutionRequestId, ct);
+            oldAssignment.ClosedAt.ShouldNotBeNull();
+            oldAssignment.CloseReason.ShouldBe(AgentDispatchEventKinds.ReleasedBeforeStart);
+
+            var replacementId = card.CurrentExecutionRequestId!.Value;
+            var replacement = await db.AgentDispatchBoardAssignment.AsNoTracking()
+                .SingleAsync(a => a.ExecutionRequestId == replacementId, ct);
+            replacement.DispatchMode.ShouldBe(AgentDispatchTargetModes.Pool);
+            replacement.TargetAgentPoolId.ShouldBe(poolId);
+            replacement.TargetAssigneeUserId.ShouldBeNull();
+            replacement.TargetAgentInstanceId.ShouldBeNull();
+            replacement.AssignmentRevision.ShouldBe(initial.AssignmentRevision + 1);
+            replacement.ClosedAt.ShouldBeNull();
+
+            var parsedSelector = BoardDispatchSelector.Parse(replacement.DispatchSelectorJson).ShouldNotBeNull();
+            parsedSelector.Strategy.ShouldBe(AgentPoolRoutingStrategies.LeastBusy);
+            parsedSelector.RequiredLabels.ShouldBe(["backend"]);
+            parsedSelector.PreferredHarness.ShouldBe("codex-cli");
+            parsedSelector.RequiredCapabilities.ShouldBe(["skill:git"]);
+
+            var cardSelector = BoardDispatchSelector.Parse(card.DispatchSelectorJson).ShouldNotBeNull();
+            BoardDispatchSelector.Serialize(cardSelector).ShouldBe(BoardDispatchSelector.Serialize(parsedSelector));
+
+            registry.Delivered.Count.ShouldBe(1);
+            registry.Delivered[0].InstanceId.ShouldBe(memberId);
+            registry.Delivered[0].Envelope.Type.ShouldBe("WorkAvailable");
+            registry.Delivered[0].Envelope.Payload.GetProperty("executionRequestId").GetGuid().ShouldBe(replacementId);
+
+            var reclaim = await ClaimAsync(auth, replacementId, AgentClaimModes.Auto, ct);
+            reclaim.Error.ShouldBeNull();
+            reclaim.Lease.ShouldNotBeNull();
+        }
+    }
+
+    [SkippableFact]
+    public async Task Non_pool_member_waiting_on_claimed_pool_card_lock_returns_not_in_pool()
+    {
+        using var timeout = new CancellationTokenSource(TestTimeout);
+        var ct = timeout.Token;
+        var team = await DeviceTeam.Create(fixture);
+        var poolId = await CreatePoolAsync(team, "LockWait Pool", $"lkw-{Guid.NewGuid():N}"[..16]);
+        var (winnerId, _) = await CreatePoolMemberAsync(
+            team, "lkw-winner", poolId, mappedRepositoryIds: [team.Repository]);
+        var (_, outsiderAuth) = await CreatePoolMemberAsync(
+            team, "outsider", poolId, addToPool: false, mappedRepositoryIds: [team.Repository]);
+
+        var boardId = await CreateBoardAsync(team, ct);
+        var cardId = await CreateCardAsync(team, boardId, "Locked pool card", team.Repository, null, ct);
+        var dispatch = await DispatchPoolCardAsync(team, cardId, poolId, ct: ct);
+
+        Task<ClaimDispatchResult> outsiderClaim;
+        using (var lockScope = fixture.BeginScope())
+        {
+            var db = lockScope.Resolve<CodeSpaceDbContext>();
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                SELECT id FROM board_card WHERE id = {cardId} FOR UPDATE
+                """, ct);
+
+            // Start outsider claim while board_card is locked so it clears GetAsync (unclaimed)
+            // and blocks on LockCardAsync until the competing winner commits below.
+            outsiderClaim = Task.Run(
+                () => ClaimAsync(outsiderAuth, dispatch.ExecutionRequestId, AgentClaimModes.Auto, ct),
+                ct);
+            await Task.Delay(150, ct);
+            outsiderClaim.IsCompleted.ShouldBeFalse();
+
+            var winnerRunId = Guid.NewGuid();
+            db.AgentRun.Add(new AgentRun
+            {
+                Id = winnerRunId,
+                TeamId = team.Id,
+                Harness = "codex-cli",
+                AgentHostType = AgentHostTypes.Client,
+                AgentInstanceId = winnerId,
+                AgentInstanceSnapshotJson = "{}",
+                Status = AgentRunStatus.Running,
+                TaskJson = JsonSerializer.Serialize(new AgentTask { Goal = "winner", Harness = "codex-cli" }, Json),
+            });
+            await db.SaveChangesAsync(ct);
+            await db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE board_card
+                SET status = 'InProgress', current_agent_run_id = {winnerRunId}
+                WHERE id = {cardId};
+                UPDATE agent_dispatch_board_assignment
+                SET current_agent_run_id = {winnerRunId}
+                WHERE execution_request_id = {dispatch.ExecutionRequestId};
+                """, ct);
+            await tx.CommitAsync(ct);
+        }
+
+        (await outsiderClaim).Error.ShouldBe(BoardDispatchEligibility.NotInPool);
+    }
+
     private static NodeRunContext BuildNodeContext(Dictionary<string, JsonElement> inputs, NodeRunScope scope) => new()
     {
         NodeId = "n1",

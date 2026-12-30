@@ -512,9 +512,7 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             return new(null, "Ineligible");
         if (view.CurrentAgentRunId != null)
         {
-            if (view.DispatchMode == AgentDispatchTargetModes.Pool
-                && (view.TargetAgentPoolId is not { } claimedPoolId
-                    || !await IsMemberOfActivePoolAsync(instance.TeamId, claimedPoolId, instance.Id, cancellationToken)))
+            if (!await IsTargetPoolMemberAsync(instance, view.DispatchMode, view.TargetAgentPoolId, cancellationToken))
                 return new(null, BoardDispatchEligibility.NotInPool);
             return new(null, "AlreadyClaimed");
         }
@@ -528,7 +526,11 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             || card.AssignmentRevision != view.AssignmentRevision)
             return new(null, "Stale");
         if (card.CurrentAgentRunId != null || card.ActiveLeaseId != null)
+        {
+            if (!await IsTargetPoolMemberAsync(instance, view.DispatchMode, view.TargetAgentPoolId, cancellationToken))
+                return new(null, BoardDispatchEligibility.NotInPool);
             return new(null, "AlreadyClaimed");
+        }
         if (card.Status != PendingDispatchStatus)
             return new(null, "Stale");
 
@@ -537,13 +539,18 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             || assignment.AssignmentRevision != card.AssignmentRevision
             || assignment.BoardId != card.BoardId || assignment.CardId != card.Id)
             return new(null, "Stale");
-        if (assignment.CurrentAgentRunId != null)
-            return new(null, "AlreadyClaimed");
 
-        var writer = await IsWriterMemberAsync(instance.TeamId, instance.OwnerUserId, cancellationToken);
         var memberOfPool = assignment.DispatchMode == AgentDispatchTargetModes.Pool
             && assignment.TargetAgentPoolId is { } targetPoolId
             && await IsMemberOfActivePoolAsync(instance.TeamId, targetPoolId, instance.Id, cancellationToken);
+        if (assignment.CurrentAgentRunId != null)
+        {
+            if (assignment.DispatchMode == AgentDispatchTargetModes.Pool && !memberOfPool)
+                return new(null, BoardDispatchEligibility.NotInPool);
+            return new(null, "AlreadyClaimed");
+        }
+
+        var writer = await IsWriterMemberAsync(instance.TeamId, instance.OwnerUserId, cancellationToken);
         var state = await BuildEligibilityStateAsync(instance,
             new BoardEligibilityAssignment(assignment.ExecutionRequestId, assignment.BoardId,
                 assignment.CardId, assignment.AssignmentRevision, assignment.DispatchMode,
@@ -1268,6 +1275,12 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             .SingleOrDefaultAsync(cancellationToken);
         return AgentInstanceProfileMetadata.ParseMappedRepositoryIds(json);
     }
+
+    private async Task<bool> IsTargetPoolMemberAsync(AgentInstance instance, string dispatchMode,
+        Guid? targetPoolId, CancellationToken cancellationToken) =>
+        dispatchMode != AgentDispatchTargetModes.Pool
+        || (targetPoolId is { } poolId
+            && await IsMemberOfActivePoolAsync(instance.TeamId, poolId, instance.Id, cancellationToken));
 
     private Task<bool> IsMemberOfActivePoolAsync(Guid teamId, Guid poolId, Guid instanceId,
         CancellationToken cancellationToken) =>

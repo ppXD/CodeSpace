@@ -38,13 +38,16 @@ internal static class BoardDispatchInputReader
         }
 
         var normalized = BoardDispatchSelector.NormalizeAndValidate(null, parsed, out var selectorError);
-        if (selectorError != null)
+        if (selectorError != null || normalized == null)
         {
-            error = selectorError;
+            error = selectorError ?? $"Input '{key}' must match the dispatch selector schema.";
             return false;
         }
 
-        selector = normalized;
+        // Preserve omitted strategy as null so ResolveTargetAsync inherits the pool's own default strategy.
+        selector = string.IsNullOrWhiteSpace(parsed?.Strategy)
+            ? normalized with { Strategy = null }
+            : normalized;
         return true;
     }
 

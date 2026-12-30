@@ -549,12 +549,15 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
         var insertedAssignment = await _db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO agent_dispatch_board_assignment (
                 execution_request_id, team_id, board_id, card_id, assignment_revision, dispatch_mode,
-                target_assignee_user_id, target_agent_instance_id, dispatch_deadline_at,
-                commit_sha, acceptance_criteria, created_at, updated_at)
+                target_assignee_user_id, target_agent_instance_id, target_agent_pool_id,
+                dispatch_selector_jsonb, dispatch_deadline_at, commit_sha, acceptance_criteria,
+                created_at, updated_at)
             VALUES (
                 {replacementRequestId}, {context.Assignment.TeamId}, {context.Assignment.BoardId},
                 {context.Assignment.CardId}, {replacementRevision}, {context.Assignment.DispatchMode},
                 {context.Assignment.TargetAssigneeUserId}, {context.Assignment.TargetAgentInstanceId},
+                {context.Assignment.TargetAgentPoolId},
+                CAST({context.Assignment.DispatchSelectorJson} AS jsonb),
                 {context.Assignment.DispatchDeadlineAt}, {context.Assignment.CommitSha},
                 {context.Assignment.AcceptanceCriteria}, {context.Now}, {context.Now})
             """, cancellationToken).ConfigureAwait(false);
@@ -987,6 +990,8 @@ public sealed class BoardExecutionEventSink : IBoardExecutionEventSink
             mode = context.Assignment.DispatchMode,
             targetUserId = context.Assignment.TargetAssigneeUserId,
             targetInstanceId = context.Assignment.TargetAgentInstanceId,
+            targetAgentPoolId = context.Assignment.TargetAgentPoolId,
+            dispatchSelector = BoardDispatchSelector.Parse(context.Assignment.DispatchSelectorJson),
             deadlineAt = context.Assignment.DispatchDeadlineAt,
             commitSha = context.Assignment.CommitSha,
             acceptanceCriteria = context.Assignment.AcceptanceCriteria,

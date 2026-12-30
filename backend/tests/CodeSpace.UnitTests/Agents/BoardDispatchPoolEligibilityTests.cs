@@ -1,6 +1,11 @@
+using System.Text.Json;
 using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Agents.Dispatch;
+using CodeSpace.Core.Services.Workflows.Nodes;
+using CodeSpace.Core.Services.Workflows.Nodes.Builtin;
+using CodeSpace.Core.Services.Workflows.Runtime;
 using CodeSpace.Messages.Agents;
+using Microsoft.Extensions.Logging.Abstractions;
 using Shouldly;
 
 namespace CodeSpace.UnitTests.Agents;
@@ -348,5 +353,58 @@ public sealed class BoardDispatchPoolEligibilityTests
         var a = new LeastBusyCandidate(Guid.NewGuid(), "codex-cli", int.MaxValue - 1, int.MaxValue, t0);
         var b = new LeastBusyCandidate(Guid.NewGuid(), "codex-cli", int.MaxValue, int.MaxValue, t0);
         BoardDispatchEligibility.CompareLeastBusy(a, b, null).ShouldBeLessThan(0);
+    }
+
+    [Fact]
+    public void Board_dispatch_input_reader_preserves_omitted_strategy_as_null()
+    {
+        var poolId = Guid.NewGuid();
+        var scope = new NodeRunScope
+        {
+            Trigger = new Dictionary<string, JsonElement>(),
+            Sys = new Dictionary<string, JsonElement>(),
+        };
+
+        NodeRunContext Build(object selector) => new()
+        {
+            NodeId = "n1",
+            Config = new Dictionary<string, JsonElement>(),
+            RawConfig = JsonDocument.Parse("{}").RootElement,
+            RawInputs = JsonDocument.Parse("{}").RootElement,
+            Inputs = new Dictionary<string, JsonElement>
+            {
+                ["dispatchMode"] = JsonSerializer.SerializeToElement("Pool"),
+                ["targetAgentPoolId"] = JsonSerializer.SerializeToElement(poolId),
+                ["dispatchSelector"] = JsonSerializer.SerializeToElement(selector),
+            },
+            Scope = scope,
+            Logger = NullLogger.Instance,
+            Observability = NodeObservability.NoOp,
+        };
+
+        BoardDispatchInputReader.TryRead(
+            Build(new { requiredLabels = new[] { "Backend" }, preferredHarness = "claude-code" }),
+            assigneeUserId: null,
+            out var omitted,
+            out var omittedError).ShouldBeTrue(omittedError);
+        omitted.ShouldNotBeNull();
+        omitted.DispatchSelector.ShouldNotBeNull();
+        omitted.DispatchSelector.Strategy.ShouldBeNull();
+        omitted.DispatchSelector.RequiredLabels.ShouldBe(["backend"]);
+        omitted.DispatchSelector.PreferredHarness.ShouldBe("claude-code");
+
+        BoardDispatchInputReader.TryRead(
+            Build(new { strategy = "least_busy", requiredLabels = new[] { "frontend" } }),
+            assigneeUserId: null,
+            out var explicitStrategy,
+            out var explicitError).ShouldBeTrue(explicitError);
+        explicitStrategy!.DispatchSelector!.Strategy.ShouldBe(AgentPoolRoutingStrategies.LeastBusy);
+
+        BoardDispatchInputReader.TryRead(
+            Build(new { strategy = "bogus" }),
+            assigneeUserId: null,
+            out _,
+            out var invalidError).ShouldBeFalse();
+        invalidError.ShouldNotBeNull();
     }
 }
