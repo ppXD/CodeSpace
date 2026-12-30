@@ -126,6 +126,8 @@ public sealed class GitLabBranchCompareTests : IDisposable
 
         ex.StatusCode.ShouldBe(statusCode);
         ex.ProviderMessage.ShouldNotContain(TokenSecret);
+        ex.ProviderMessage.ShouldNotContain("GitLab returned HTTP");
+        ex.InnerException.ShouldBeOfType<HttpRequestException>();
     }
 
     private static readonly RemoteRepository Repository = new()

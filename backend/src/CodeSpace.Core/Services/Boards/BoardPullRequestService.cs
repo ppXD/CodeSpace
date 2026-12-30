@@ -1,6 +1,7 @@
 using System.Text.Json;
 using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
+using CodeSpace.Core.Services.Providers.Resilience;
 using CodeSpace.Core.Services.PullRequests;
 using CodeSpace.Messages.Commands.Boards;
 using CodeSpace.Messages.Dtos.Providers;
@@ -41,9 +42,9 @@ public sealed class BoardPullRequestService : IBoardPullRequestService
         CancellationToken cancellationToken)
     {
         var card = await (
-                from c in _db.BoardCard
-                join b in _db.Board on c.BoardId equals b.Id
-                join g in _db.BoardGroup on b.GroupId equals g.Id
+                from c in _db.BoardCard.AsNoTracking()
+                join b in _db.Board.AsNoTracking() on c.BoardId equals b.Id
+                join g in _db.BoardGroup.AsNoTracking() on b.GroupId equals g.Id
                 where c.Id == input.CardId
                       && c.TeamId == input.TeamId
                       && c.DeletedDate == null
@@ -133,7 +134,16 @@ public sealed class BoardPullRequestService : IBoardPullRequestService
                 reused = false;
             }
         }
-        catch (Exception ex) when (ex is ProviderInsufficientScopeException or ProviderApiException or InvalidOperationException)
+        catch (Exception ex) when (
+            ex is ProviderInsufficientScopeException
+                or ProviderApiException
+                or ProviderRateLimitedException
+                or ProviderBaseUrlRedirectsException
+                or ProviderEndpointUnreachableException
+                or ProviderPlanRequirementException
+                or HttpRequestException
+                or InvalidOperationException
+            || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested))
         {
             throw MapProviderException(ex, sourceBranch, targetBranch);
         }
@@ -141,10 +151,28 @@ public sealed class BoardPullRequestService : IBoardPullRequestService
         var prUrl = BoardInputRules.OptionalHttpUrl(pr.WebUrl, "prUrl")
             ?? throw new BoardException(FailureKind.Unavailable, FailureCodes.ProviderError, "代码托管平台未返回有效的 PR URL。");
 
+        // Re-load the card after external HTTP calls so concurrent updates don't trip xmin optimistic concurrency.
+        var trackedCard = await (
+                from c in _db.BoardCard
+                join b in _db.Board on c.BoardId equals b.Id
+                join g in _db.BoardGroup on b.GroupId equals g.Id
+                where c.Id == input.CardId
+                      && c.TeamId == input.TeamId
+                      && c.DeletedDate == null
+                      && b.DeletedDate == null
+                      && g.DeletedDate == null
+                select c)
+            .FirstOrDefaultAsync(cancellationToken)
+            .ConfigureAwait(false)
+            ?? throw BoardException.NotFound("未找到看板卡片。");
+
+        if (trackedCard.ArchivedAt.HasValue)
+            throw BoardException.Conflict("已归档卡片不能创建 PR。");
+
         var now = DateTimeOffset.UtcNow;
-        card.PrUrl = prUrl;
-        card.ProducedBranch = sourceBranch;
-        card.LastModifiedDate = now;
+        trackedCard.PrUrl = prUrl;
+        trackedCard.ProducedBranch = sourceBranch;
+        trackedCard.LastModifiedDate = now;
 
         var actorNameSnapshot = actorLabel.Length > BoardInputRules.AgentNameMaxLength
             ? actorLabel[..BoardInputRules.AgentNameMaxLength]
@@ -154,7 +182,7 @@ public sealed class BoardPullRequestService : IBoardPullRequestService
         {
             Id = Guid.NewGuid(),
             TeamId = input.TeamId,
-            CardId = card.Id,
+            CardId = trackedCard.Id,
             EventType = PullRequestOpenedEventType,
             ActorType = input.ActorUserId.HasValue ? BoardEventActorType.User : BoardEventActorType.System,
             ActorId = input.ActorUserId,
@@ -262,6 +290,10 @@ public sealed class BoardPullRequestService : IBoardPullRequestService
             FailureKind.NotFound,
             FailureCodes.NotFound,
             $"未找到仓库或分支（HTTP 404），请确认分支 {sourceBranch} 与 {targetBranch} 已推送到远端：{apiEx.ProviderMessage}"),
+        ProviderApiException apiEx when apiEx.StatusCode == 429 => new BoardException(
+            FailureKind.Unavailable,
+            FailureCodes.ProviderError,
+            $"代码托管平台触发限流（HTTP 429），请稍后重试：{apiEx.ProviderMessage}"),
         ProviderApiException apiEx when apiEx.StatusCode is >= 400 and < 500 => new BoardException(
             FailureKind.Unprocessable,
             FailureCodes.ProviderError,
@@ -270,6 +302,30 @@ public sealed class BoardPullRequestService : IBoardPullRequestService
             FailureKind.Unavailable,
             FailureCodes.ProviderError,
             $"代码托管平台暂时不可用（HTTP {apiEx.StatusCode}）：{apiEx.ProviderMessage}"),
+        ProviderRateLimitedException => new BoardException(
+            FailureKind.Exhausted,
+            FailureCodes.RateLimited,
+            "代码托管平台请求过于频繁（触发本地限流），请稍后重试。"),
+        ProviderBaseUrlRedirectsException redirectEx => new BoardException(
+            FailureKind.Unavailable,
+            FailureCodes.ProviderError,
+            $"代码托管平台地址发生跨域重定向，无法创建 PR，请检查连接配置：{redirectEx.Message}"),
+        ProviderEndpointUnreachableException unreachableEx => new BoardException(
+            FailureKind.Unavailable,
+            FailureCodes.ProviderError,
+            $"无法连接代码托管平台，请检查网络或服务地址后重试：{unreachableEx.Message}"),
+        ProviderPlanRequirementException planEx => new BoardException(
+            FailureKind.Unprocessable,
+            FailureCodes.ProviderError,
+            $"代码托管平台当前套餐不支持此操作：{planEx.Message}"),
+        HttpRequestException httpEx => new BoardException(
+            FailureKind.Unavailable,
+            FailureCodes.ProviderError,
+            $"请求代码托管平台网络失败，请稍后重试：{httpEx.Message}"),
+        TaskCanceledException => new BoardException(
+            FailureKind.Unavailable,
+            FailureCodes.ProviderError,
+            "请求代码托管平台超时，请稍后重试。"),
         InvalidOperationException invalidEx when invalidEx.Message.Contains("no bound credential", StringComparison.OrdinalIgnoreCase) =>
             BoardException.Invalid($"仓库尚未绑定有效凭据，请先在仓库设置中绑定凭据后重试：{invalidEx.Message}"),
         InvalidOperationException invalidEx =>

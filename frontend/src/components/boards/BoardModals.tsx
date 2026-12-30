@@ -687,15 +687,16 @@ export function CreateBoardCardModal({
 
   const repoOptions = useMemo<Option[]>(() => {
     const allRepos = reposQuery.data ?? [];
-    const filtered = projectId
-      ? allRepos.filter((r) => (r.projects ?? []).some((p) => p.id === projectId))
+    const effectiveProjectId = projectId || board.projectId || "";
+    const filtered = effectiveProjectId
+      ? allRepos.filter((r) => (r.projects ?? []).some((p) => p.id === effectiveProjectId))
       : allRepos;
     const repos = [...filtered].sort((a, b) => a.fullPath.localeCompare(b.fullPath));
     return [
       { value: "", label: "No repository" },
       ...repos.map((r) => ({ value: r.id, label: r.fullPath, desc: r.defaultBranch })),
     ];
-  }, [reposQuery.data, projectId]);
+  }, [reposQuery.data, projectId, board.projectId]);
 
   const { memberOptions, hasIneligibleMembers } = useMemo(() => {
     const allMembers = membersQuery.data ?? [];
@@ -1104,9 +1105,10 @@ export function CreateBoardCardModal({
               disabled={blocked}
               onChange={(nextProjectId) => {
                 setProjectId(nextProjectId);
-                if (nextProjectId && repositoryId) {
+                const nextEffectiveProjectId = nextProjectId || board.projectId || "";
+                if (nextEffectiveProjectId && repositoryId) {
                   const match = (reposQuery.data ?? []).find((r) => r.id === repositoryId);
-                  if (match && !(match.projects ?? []).some((p) => p.id === nextProjectId)) {
+                  if (match && !(match.projects ?? []).some((p) => p.id === nextEffectiveProjectId)) {
                     setRepositoryId("");
                   }
                 }

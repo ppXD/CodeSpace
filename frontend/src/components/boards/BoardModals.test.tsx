@@ -908,4 +908,35 @@ describe("BoardModals — validation and accurate copy", () => {
     expect(screen.getByRole("option", { name: /^No project$/i })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: /Inherit board default/i })).toBeNull();
   });
+
+  it("filters repositories by board default project when 'Inherit board default' is selected and clears incompatible repo", () => {
+    const boardWithProject: BoardSummary = {
+      ...sampleBoard,
+      projectId: "proj-1",
+      projectName: "Solar",
+      projectSlug: "solar",
+    };
+    renderModal(<CreateBoardCardModal board={boardWithProject} onClose={vi.fn()} />);
+
+    // Initially inherits board default (proj-1 -> Solar), so only acme/web should be visible.
+    fireEvent.click(screen.getByRole("button", { name: /No repository/i }));
+    expect(screen.getByRole("option", { name: /acme\/web/i })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /acme\/api/i })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /acme\/web/i }));
+
+    // Switch to proj-2 (Core): acme/web cleared, only acme/api shown.
+    fireEvent.click(screen.getByRole("button", { name: /Solar/i }));
+    fireEvent.click(screen.getByRole("option", { name: /Core/i }));
+    fireEvent.click(screen.getByRole("button", { name: /No repository/i }));
+    expect(screen.getByRole("option", { name: /acme\/api/i })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /acme\/web/i })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: /acme\/api/i }));
+
+    // Switch back to Inherit board default (proj-1): incompatible acme/api cleared, only acme/web shown.
+    fireEvent.click(screen.getByRole("button", { name: /Core/i }));
+    fireEvent.click(screen.getByRole("option", { name: /Inherit board default/i }));
+    fireEvent.click(screen.getByRole("button", { name: /No repository/i }));
+    expect(screen.getByRole("option", { name: /acme\/web/i })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /acme\/api/i })).toBeNull();
+  });
 });

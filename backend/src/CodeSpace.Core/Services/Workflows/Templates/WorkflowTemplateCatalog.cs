@@ -398,6 +398,48 @@ public sealed class WorkflowTemplateCatalog : IWorkflowTemplateCatalog, ISinglet
                 },
                 new NodeDefinition
                 {
+                    Id = "check_not_timed_out",
+                    TypeKey = "logic.if",
+                    Label = "Did wait finish?",
+                    Config = ToElement(new Dictionary<string, object?>
+                    {
+                        ["condition"] = "{{nodes.wait_card.outputs.timedOut}} == false",
+                    }),
+                    Inputs = EmptyObject.Clone(),
+                    Position = new NodePosition { X = 400, Y = 580 },
+                },
+                new NodeDefinition
+                {
+                    Id = "end_timed_out",
+                    TypeKey = "builtin.terminal",
+                    Label = "Wait timed out",
+                    Config = EmptyObject.Clone(),
+                    Inputs = BuildTerminalOutputs("{{nodes.wait_card.outputs.prUrl}}"),
+                    Position = new NodePosition { X = 220, Y = 720 },
+                },
+                new NodeDefinition
+                {
+                    Id = "check_has_repo",
+                    TypeKey = "logic.if",
+                    Label = "Has repository?",
+                    Config = ToElement(new Dictionary<string, object?>
+                    {
+                        ["condition"] = "{{nodes.wait_card.outputs.repositoryId}} is_not_empty",
+                    }),
+                    Inputs = EmptyObject.Clone(),
+                    Position = new NodePosition { X = 520, Y = 720 },
+                },
+                new NodeDefinition
+                {
+                    Id = "end_no_repo",
+                    TypeKey = "builtin.terminal",
+                    Label = "Completed without repo",
+                    Config = EmptyObject.Clone(),
+                    Inputs = BuildTerminalOutputs("{{nodes.wait_card.outputs.prUrl}}"),
+                    Position = new NodePosition { X = 320, Y = 860 },
+                },
+                new NodeDefinition
+                {
                     Id = "check_has_branch",
                     TypeKey = "logic.if",
                     Label = "Has produced branch?",
@@ -406,7 +448,7 @@ public sealed class WorkflowTemplateCatalog : IWorkflowTemplateCatalog, ISinglet
                         ["condition"] = "{{nodes.wait_card.outputs.branchName}} is_not_empty",
                     }),
                     Inputs = EmptyObject.Clone(),
-                    Position = new NodePosition { X = 400, Y = 660 },
+                    Position = new NodePosition { X = 640, Y = 860 },
                 },
                 new NodeDefinition
                 {
@@ -415,7 +457,28 @@ public sealed class WorkflowTemplateCatalog : IWorkflowTemplateCatalog, ISinglet
                     Label = "Completed without PR",
                     Config = EmptyObject.Clone(),
                     Inputs = BuildTerminalOutputs("{{nodes.wait_card.outputs.prUrl}}"),
-                    Position = new NodePosition { X = 220, Y = 830 },
+                    Position = new NodePosition { X = 420, Y = 1000 },
+                },
+                new NodeDefinition
+                {
+                    Id = "check_has_changes",
+                    TypeKey = "logic.if",
+                    Label = "Has changed files?",
+                    Config = ToElement(new Dictionary<string, object?>
+                    {
+                        ["condition"] = "{{nodes.wait_card.outputs.changedFilesCount}} > 0",
+                    }),
+                    Inputs = EmptyObject.Clone(),
+                    Position = new NodePosition { X = 760, Y = 1000 },
+                },
+                new NodeDefinition
+                {
+                    Id = "end_no_changes",
+                    TypeKey = "builtin.terminal",
+                    Label = "Completed without changes",
+                    Config = EmptyObject.Clone(),
+                    Inputs = BuildTerminalOutputs("{{nodes.wait_card.outputs.prUrl}}"),
+                    Position = new NodePosition { X = 520, Y = 1140 },
                 },
                 new NodeDefinition
                 {
@@ -430,7 +493,7 @@ public sealed class WorkflowTemplateCatalog : IWorkflowTemplateCatalog, ISinglet
                         ["targetBranch"] = "{{nodes.wait_card.outputs.defaultBranch}}",
                         ["title"] = "{{trigger.title}}",
                     }),
-                    Position = new NodePosition { X = 540, Y = 830 },
+                    Position = new NodePosition { X = 880, Y = 1140 },
                 },
                 new NodeDefinition
                 {
@@ -443,7 +506,7 @@ public sealed class WorkflowTemplateCatalog : IWorkflowTemplateCatalog, ISinglet
                         ["cardId"] = "{{nodes.create_card.outputs.cardId}}",
                         ["prUrl"] = "{{nodes.open_pr.outputs.url}}",
                     }),
-                    Position = new NodePosition { X = 540, Y = 980 },
+                    Position = new NodePosition { X = 880, Y = 1280 },
                 },
                 new NodeDefinition
                 {
@@ -452,7 +515,7 @@ public sealed class WorkflowTemplateCatalog : IWorkflowTemplateCatalog, ISinglet
                     Label = "PR opened",
                     Config = EmptyObject.Clone(),
                     Inputs = BuildTerminalOutputs("{{nodes.open_pr.outputs.url}}"),
-                    Position = new NodePosition { X = 540, Y = 1130 },
+                    Position = new NodePosition { X = 880, Y = 1420 },
                 },
             ],
             Edges =
@@ -461,9 +524,15 @@ public sealed class WorkflowTemplateCatalog : IWorkflowTemplateCatalog, ISinglet
                 new EdgeDefinition { From = "create_card", To = "wait_card" },
                 new EdgeDefinition { From = "wait_card", To = "check_missing_pr" },
                 new EdgeDefinition { From = "check_missing_pr", SourceHandle = "false", To = "end_delivered" },
-                new EdgeDefinition { From = "check_missing_pr", SourceHandle = "true", To = "check_has_branch" },
+                new EdgeDefinition { From = "check_missing_pr", SourceHandle = "true", To = "check_not_timed_out" },
+                new EdgeDefinition { From = "check_not_timed_out", SourceHandle = "false", To = "end_timed_out" },
+                new EdgeDefinition { From = "check_not_timed_out", SourceHandle = "true", To = "check_has_repo" },
+                new EdgeDefinition { From = "check_has_repo", SourceHandle = "false", To = "end_no_repo" },
+                new EdgeDefinition { From = "check_has_repo", SourceHandle = "true", To = "check_has_branch" },
                 new EdgeDefinition { From = "check_has_branch", SourceHandle = "false", To = "end_no_pr" },
-                new EdgeDefinition { From = "check_has_branch", SourceHandle = "true", To = "open_pr" },
+                new EdgeDefinition { From = "check_has_branch", SourceHandle = "true", To = "check_has_changes" },
+                new EdgeDefinition { From = "check_has_changes", SourceHandle = "false", To = "end_no_changes" },
+                new EdgeDefinition { From = "check_has_changes", SourceHandle = "true", To = "open_pr" },
                 new EdgeDefinition { From = "open_pr", To = "sync_pr_url" },
                 new EdgeDefinition { From = "sync_pr_url", To = "end_pr_opened" },
             ],

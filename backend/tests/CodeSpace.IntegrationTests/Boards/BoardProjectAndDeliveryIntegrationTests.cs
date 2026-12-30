@@ -397,6 +397,184 @@ public sealed class BoardProjectAndDeliveryIntegrationTests
         }
     }
 
+    [Fact]
+    public async Task Delivered_event_updates_branch_and_count_atomically_and_ignores_zero_change_branch()
+    {
+        var (teamId, ownerId, projectId, _, repoId) = await SeedTeamProjectsAndRepoAsync();
+        Guid cardId;
+
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var boards = scope.Resolve<IBoardService>();
+            var group = await boards.CreateGroupAsync(teamId, new CreateBoardGroupInput { Name = "DeliveredAtomic" }, ownerId, CancellationToken.None);
+            var board = await boards.CreateBoardAsync(teamId, new CreateBoardInput
+            {
+                GroupId = group.Id,
+                Name = "Delivered Atomic Board",
+                ProjectId = projectId,
+                DefaultCompletionPolicy = BoardCompletionPolicy.ExternalConfirm,
+            }, ownerId, CancellationToken.None);
+
+            var created = await boards.CreateCardAsync(teamId, new CreateBoardCardInput
+            {
+                BoardId = board.Id,
+                Title = "Delivered atomic card",
+                RepositoryId = repoId,
+                SplitMode = "single",
+            }, BoardActor.User(ownerId, "Owner"), CancellationToken.None);
+            cardId = created.Card.Id;
+        }
+
+        var instance = await RegisterInstanceAsync(teamId, ownerId, repoId);
+
+        // Round 1: delivered with branch + changedFilesCount = 0 -> must NOT persist produced_branch or 0
+        Guid reqId1;
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var dispatched = await scope.Resolve<IMediator>().Send(new DispatchBoardCardCommand
+            {
+                CardId = cardId,
+                TargetMode = AgentDispatchTargetModes.Instance,
+                TargetAgentInstanceId = instance.AgentInstanceId,
+                DispatchTimeoutSeconds = 600,
+            });
+            reqId1 = dispatched.ExecutionRequestId;
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IAgentDispatchService>();
+            var claimed = await dispatch.ClaimAsync(instance, new ClaimDispatchCommand(reqId1, Guid.NewGuid(), AgentClaimModes.Auto));
+            var lease = claimed.Lease.ShouldNotBeNull();
+            (await dispatch.GrantStartAsync(instance, new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration))).Error.ShouldBeNull();
+            (await dispatch.MarkStartedAsync(instance, new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "ext-del-0"))).Error.ShouldBeNull();
+            (await dispatch.CompleteAsync(instance, new CompleteRunCommand(
+                lease.AgentRunId,
+                lease.LeaseId,
+                lease.LeaseGeneration,
+                AgentRunStatus.Succeeded,
+                JsonSerializer.SerializeToElement(new
+                {
+                    summary = "Delivered with zero changes",
+                    outcome = "completed",
+                    branchName = "codespace/empty-delivered",
+                    changedFilesCount = 0,
+                })))).Error.ShouldBeNull();
+
+            await scope.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync(CancellationToken.None);
+
+            var afterZeroDelivered = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, cardId, CancellationToken.None)).ShouldNotBeNull();
+            afterZeroDelivered.Status.ShouldBe(BoardCardStatus.PendingReview);
+            afterZeroDelivered.ProducedBranch.ShouldBeNull();
+            afterZeroDelivered.ChangedFilesCount.ShouldBeNull();
+        }
+
+        // Round 2: return review, deliver valid branch with changedFilesCount = 3
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var current = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, cardId, CancellationToken.None))!;
+            await scope.Resolve<IMediator>().Send(new ReturnBoardCardReviewCommand
+            {
+                CardId = cardId,
+                ExpectedAssignmentRevision = 1,
+                ExpectedDeliveredAt = current.DeliveredAt,
+                Reason = "Add changes",
+            });
+        }
+
+        Guid reqId2;
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var dispatched = await scope.Resolve<IMediator>().Send(new DispatchBoardCardCommand
+            {
+                CardId = cardId,
+                TargetMode = AgentDispatchTargetModes.Instance,
+                TargetAgentInstanceId = instance.AgentInstanceId,
+                DispatchTimeoutSeconds = 600,
+            });
+            reqId2 = dispatched.ExecutionRequestId;
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IAgentDispatchService>();
+            var claimed = await dispatch.ClaimAsync(instance, new ClaimDispatchCommand(reqId2, Guid.NewGuid(), AgentClaimModes.Auto));
+            var lease = claimed.Lease.ShouldNotBeNull();
+            (await dispatch.GrantStartAsync(instance, new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration))).Error.ShouldBeNull();
+            (await dispatch.MarkStartedAsync(instance, new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "ext-del-3"))).Error.ShouldBeNull();
+            (await dispatch.CompleteAsync(instance, new CompleteRunCommand(
+                lease.AgentRunId,
+                lease.LeaseId,
+                lease.LeaseGeneration,
+                AgentRunStatus.Succeeded,
+                JsonSerializer.SerializeToElement(new
+                {
+                    summary = "Delivered three files",
+                    outcome = "completed",
+                    branchName = "codespace/round-two",
+                    changedFilesCount = 3,
+                })))).Error.ShouldBeNull();
+
+            await scope.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync(CancellationToken.None);
+
+            var afterRoundTwo = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, cardId, CancellationToken.None)).ShouldNotBeNull();
+            afterRoundTwo.ProducedBranch.ShouldBe("codespace/round-two");
+            afterRoundTwo.ChangedFilesCount.ShouldBe(3);
+        }
+
+        // Round 3: return review, deliver NEW branch with null changedFilesCount -> must clear stale count 3 to null atomically
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var current = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, cardId, CancellationToken.None))!;
+            await scope.Resolve<IMediator>().Send(new ReturnBoardCardReviewCommand
+            {
+                CardId = cardId,
+                ExpectedAssignmentRevision = 2,
+                ExpectedDeliveredAt = current.DeliveredAt,
+                Reason = "Rework on new branch",
+            });
+        }
+
+        Guid reqId3;
+        using (var scope = _fixture.BeginScopeAs(ownerId, teamId))
+        {
+            var dispatched = await scope.Resolve<IMediator>().Send(new DispatchBoardCardCommand
+            {
+                CardId = cardId,
+                TargetMode = AgentDispatchTargetModes.Instance,
+                TargetAgentInstanceId = instance.AgentInstanceId,
+                DispatchTimeoutSeconds = 600,
+            });
+            reqId3 = dispatched.ExecutionRequestId;
+        }
+
+        using (var scope = _fixture.BeginScope())
+        {
+            var dispatch = scope.Resolve<IAgentDispatchService>();
+            var claimed = await dispatch.ClaimAsync(instance, new ClaimDispatchCommand(reqId3, Guid.NewGuid(), AgentClaimModes.Auto));
+            var lease = claimed.Lease.ShouldNotBeNull();
+            (await dispatch.GrantStartAsync(instance, new GrantStartCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration))).Error.ShouldBeNull();
+            (await dispatch.MarkStartedAsync(instance, new MarkRunStartedCommand(lease.AgentRunId, lease.LeaseId, lease.LeaseGeneration, "ext-del-null"))).Error.ShouldBeNull();
+            (await dispatch.CompleteAsync(instance, new CompleteRunCommand(
+                lease.AgentRunId,
+                lease.LeaseId,
+                lease.LeaseGeneration,
+                AgentRunStatus.Succeeded,
+                JsonSerializer.SerializeToElement(new
+                {
+                    summary = "Delivered new branch without file count",
+                    outcome = "completed",
+                    branchName = "codespace/round-three",
+                })))).Error.ShouldBeNull();
+
+            await scope.Resolve<AgentDispatchOutboxService>().DeliverPendingBoardEventsAsync(CancellationToken.None);
+
+            var afterRoundThree = (await scope.Resolve<IBoardService>().GetCardAsync(teamId, cardId, CancellationToken.None)).ShouldNotBeNull();
+            afterRoundThree.ProducedBranch.ShouldBe("codespace/round-three");
+            afterRoundThree.ChangedFilesCount.ShouldBeNull();
+        }
+    }
+
     private async Task<(Guid TeamId, Guid OwnerId, Guid ProjectId, Guid OtherProjectId, Guid RepoId)> SeedTeamProjectsAndRepoAsync()
     {
         var teamId = Guid.NewGuid();

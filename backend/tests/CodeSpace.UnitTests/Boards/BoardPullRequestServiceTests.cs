@@ -3,6 +3,7 @@ using CodeSpace.Core.Persistence.Db;
 using CodeSpace.Core.Persistence.Entities;
 using CodeSpace.Core.Services.Boards;
 using CodeSpace.Core.Services.Identity;
+using CodeSpace.Core.Services.Providers.Resilience;
 using CodeSpace.Core.Services.PullRequests;
 using CodeSpace.Core.Handlers.CommandHandlers.Boards;
 using CodeSpace.Messages.Commands.Boards;
@@ -800,6 +801,147 @@ public class BoardPullRequestServiceTests
         }, CancellationToken.None));
         ex403.Kind.ShouldBe(FailureKind.Forbidden);
         ex403.Code.ShouldBe(FailureCodes.ProviderUnauthorized);
+    }
+
+    [Fact]
+    public async Task Reloads_card_after_external_call_so_concurrent_update_does_not_fail_persistence()
+    {
+        await using var db = CreateDb();
+        var teamId = Guid.NewGuid();
+        var (_, _, card, _) = SeedBoardAndCard(db, teamId, bindRepo: true, defaultBranch: "main");
+        await db.SaveChangesAsync();
+
+        var prs = new FakePullRequestService
+        {
+            OnOpen = async (_, _, input, _, ct) =>
+            {
+                // Simulate a concurrent writer modifying the card while HTTP is in flight.
+                var concurrent = await db.BoardCard.SingleAsync(c => c.Id == card.Id, ct);
+                concurrent.Title = "Concurrently edited title";
+                await db.SaveChangesAsync(ct);
+                db.ChangeTracker.Clear();
+                return MakePr(202, input.SourceBranch, input.TargetBranch);
+            },
+        };
+        var service = new BoardPullRequestService(db, prs);
+
+        var result = await service.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/card-202",
+            Title = "PR 202",
+            ActorLabel = "user",
+        }, CancellationToken.None);
+
+        result.Number.ShouldBe(202);
+        var updated = await db.BoardCard.AsNoTracking().SingleAsync(c => c.Id == card.Id);
+        updated.Title.ShouldBe("Concurrently edited title");
+        updated.PrUrl.ShouldBe("https://git.example.com/acme/demo/pulls/202");
+        updated.ProducedBranch.ShouldBe("codespace/card-202");
+    }
+
+    [Fact]
+    public async Task Maps_rate_limit_redirect_network_and_timeout_errors_and_rethrows_caller_cancel()
+    {
+        await using var db = CreateDb();
+        var teamId = Guid.NewGuid();
+        var (_, _, card, _) = SeedBoardAndCard(db, teamId, bindRepo: true);
+        await db.SaveChangesAsync();
+
+        var rateLimitService = new BoardPullRequestService(db, new FakePullRequestService
+        {
+            OnCompare = (_, _, _, _, _) => throw new ProviderApiException(ProviderKind.GitLab, 429, "CompareBranchesAsync", "Too Many Requests", new Exception("raw")),
+        });
+        var ex429 = await Should.ThrowAsync<BoardException>(() => rateLimitService.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/429",
+            Title = "Rate limited",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+        ex429.Kind.ShouldBe(FailureKind.Unavailable);
+        ex429.Message.ShouldContain("429");
+
+        var localRateLimitService = new BoardPullRequestService(db, new FakePullRequestService
+        {
+            OnOpen = (_, _, _, _, _) => throw new ProviderRateLimitedException(Guid.NewGuid(), "OpenPullRequestAsync"),
+        });
+        var exLocalRateLimit = await Should.ThrowAsync<BoardException>(() => localRateLimitService.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/local-rate-limit",
+            Title = "Local rate limited",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+        exLocalRateLimit.Kind.ShouldBe(FailureKind.Exhausted);
+        exLocalRateLimit.Code.ShouldBe(FailureCodes.RateLimited);
+        exLocalRateLimit.Message.ShouldContain("限流");
+
+        var redirectService = new BoardPullRequestService(db, new FakePullRequestService
+        {
+            OnOpen = (_, _, _, _, _) => throw new ProviderBaseUrlRedirectsException(
+                ProviderKind.GitLab,
+                new Uri("https://git.example.com/api/v4/projects/1"),
+                new Uri("https://other.example.com/login")),
+        });
+        var exRedirect = await Should.ThrowAsync<BoardException>(() => redirectService.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/redirect",
+            Title = "Redirect",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+        exRedirect.Kind.ShouldBe(FailureKind.Unavailable);
+        exRedirect.Message.ShouldContain("重定向");
+
+        var httpService = new BoardPullRequestService(db, new FakePullRequestService
+        {
+            OnOpen = (_, _, _, _, _) => throw new HttpRequestException("connection reset"),
+        });
+        var exHttp = await Should.ThrowAsync<BoardException>(() => httpService.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/http",
+            Title = "Network error",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+        exHttp.Kind.ShouldBe(FailureKind.Unavailable);
+        exHttp.Message.ShouldContain("网络失败");
+
+        var timeoutService = new BoardPullRequestService(db, new FakePullRequestService
+        {
+            OnOpen = (_, _, _, _, _) => throw new TaskCanceledException("HttpClient timeout"),
+        });
+        var exTimeout = await Should.ThrowAsync<BoardException>(() => timeoutService.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/timeout",
+            Title = "Timeout",
+            ActorLabel = "user",
+        }, CancellationToken.None));
+        exTimeout.Kind.ShouldBe(FailureKind.Unavailable);
+        exTimeout.Message.ShouldContain("超时");
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var cancelService = new BoardPullRequestService(db, new FakePullRequestService
+        {
+            OnOpen = (_, _, _, _, ct) => throw new TaskCanceledException("caller cancelled", null, ct),
+        });
+        await Should.ThrowAsync<TaskCanceledException>(() => cancelService.OpenForCardAsync(new OpenBoardCardPullRequestInput
+        {
+            TeamId = teamId,
+            CardId = card.Id,
+            SourceBranch = "codespace/cancel",
+            Title = "Cancel",
+            ActorLabel = "user",
+        }, cts.Token));
     }
 
     private sealed class StubCurrentTeam(Guid id) : ICurrentTeam

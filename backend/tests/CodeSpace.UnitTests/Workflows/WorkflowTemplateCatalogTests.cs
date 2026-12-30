@@ -114,33 +114,48 @@ public sealed class WorkflowTemplateCatalogTests
         });
 
         var ifNodes = instance.Definition.Nodes.Where(n => n.TypeKey == "logic.if").ToList();
-        ifNodes.Count.ShouldBe(2);
+        ifNodes.Count.ShouldBe(5);
 
         var checkMissingPr = ifNodes.Single(n => n.Id == "check_missing_pr");
+        var checkNotTimedOut = ifNodes.Single(n => n.Id == "check_not_timed_out");
+        var checkHasRepo = ifNodes.Single(n => n.Id == "check_has_repo");
         var checkHasBranch = ifNodes.Single(n => n.Id == "check_has_branch");
+        var checkHasChanges = ifNodes.Single(n => n.Id == "check_has_changes");
 
         var missingPrCondition = checkMissingPr.Config.GetProperty("condition").GetString();
+        var notTimedOutCondition = checkNotTimedOut.Config.GetProperty("condition").GetString();
+        var hasRepoCondition = checkHasRepo.Config.GetProperty("condition").GetString();
         var hasBranchCondition = checkHasBranch.Config.GetProperty("condition").GetString();
+        var hasChangesCondition = checkHasChanges.Config.GetProperty("condition").GetString();
 
         missingPrCondition.ShouldBe("{{nodes.wait_card.outputs.prUrl}} is_empty");
+        notTimedOutCondition.ShouldBe("{{nodes.wait_card.outputs.timedOut}} == false");
+        hasRepoCondition.ShouldBe("{{nodes.wait_card.outputs.repositoryId}} is_not_empty");
         hasBranchCondition.ShouldBe("{{nodes.wait_card.outputs.branchName}} is_not_empty");
+        hasChangesCondition.ShouldBe("{{nodes.wait_card.outputs.changedFilesCount}} > 0");
 
-        foreach (var condition in new[] { missingPrCondition!, hasBranchCondition! })
+        foreach (var condition in new[] { missingPrCondition!, notTimedOutCondition!, hasRepoCondition!, hasBranchCondition!, hasChangesCondition! })
         {
             condition.ShouldNotContain("&&");
             condition.ShouldNotContain("||");
         }
 
-        // Verify branch wiring matches Spec 3.4 exactly.
+        // Verify fallback guard chain before open_pr.
         instance.Definition.Edges.ShouldContain(e => e.From == "check_missing_pr" && e.SourceHandle == "false" && e.To == "end_delivered");
-        instance.Definition.Edges.ShouldContain(e => e.From == "check_missing_pr" && e.SourceHandle == "true" && e.To == "check_has_branch");
+        instance.Definition.Edges.ShouldContain(e => e.From == "check_missing_pr" && e.SourceHandle == "true" && e.To == "check_not_timed_out");
+        instance.Definition.Edges.ShouldContain(e => e.From == "check_not_timed_out" && e.SourceHandle == "false" && e.To == "end_timed_out");
+        instance.Definition.Edges.ShouldContain(e => e.From == "check_not_timed_out" && e.SourceHandle == "true" && e.To == "check_has_repo");
+        instance.Definition.Edges.ShouldContain(e => e.From == "check_has_repo" && e.SourceHandle == "false" && e.To == "end_no_repo");
+        instance.Definition.Edges.ShouldContain(e => e.From == "check_has_repo" && e.SourceHandle == "true" && e.To == "check_has_branch");
         instance.Definition.Edges.ShouldContain(e => e.From == "check_has_branch" && e.SourceHandle == "false" && e.To == "end_no_pr");
-        instance.Definition.Edges.ShouldContain(e => e.From == "check_has_branch" && e.SourceHandle == "true" && e.To == "open_pr");
+        instance.Definition.Edges.ShouldContain(e => e.From == "check_has_branch" && e.SourceHandle == "true" && e.To == "check_has_changes");
+        instance.Definition.Edges.ShouldContain(e => e.From == "check_has_changes" && e.SourceHandle == "false" && e.To == "end_no_changes");
+        instance.Definition.Edges.ShouldContain(e => e.From == "check_has_changes" && e.SourceHandle == "true" && e.To == "open_pr");
         instance.Definition.Edges.ShouldContain(e => e.From == "open_pr" && e.To == "sync_pr_url");
         instance.Definition.Edges.ShouldContain(e => e.From == "sync_pr_url" && e.To == "end_pr_opened");
 
         // Verify terminal nodes emit the unified workflow output contract.
-        foreach (var terminalId in new[] { "end_delivered", "end_no_pr", "end_pr_opened" })
+        foreach (var terminalId in new[] { "end_delivered", "end_timed_out", "end_no_repo", "end_no_pr", "end_no_changes", "end_pr_opened" })
         {
             var terminal = instance.Definition.Nodes.Single(n => n.Id == terminalId);
             terminal.TypeKey.ShouldBe("builtin.terminal");
