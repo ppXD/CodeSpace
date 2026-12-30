@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { agentInstancesApi, type AgentInstanceDto } from "@/api/agentInstances";
 import { agentPoolsApi, type AgentPoolDetailDto, type AgentPoolSummaryDto } from "@/api/agentPools";
+import { ApiError } from "@/api/request";
 import { DialogProvider } from "@/components/dialog";
 import { renderRoute, stubFetch } from "@/test/route-harness";
 
@@ -378,5 +379,78 @@ describe("AgentPools route and split-authority controls", () => {
       });
     });
     expect(await screen.findByRole("switch", { name: "Allow team pool dispatch" })).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("re-seeds member checkboxes from the latest server state when refreshing after a 409 conflict", async () => {
+    setupDefaultFetch();
+    const getPoolSpy = vi.spyOn(agentPoolsApi, "get").mockResolvedValue(basePoolDetail);
+    const replaceMembersSpy = vi
+      .spyOn(agentPoolsApi, "replaceMembers")
+      .mockRejectedValueOnce(new ApiError(409, "version_conflict", "Pool was updated by another member."));
+
+    await renderRoute("/teams/acme/agents/pools");
+    await screen.findByText("Frontend Pool");
+    fireEvent.click(screen.getByRole("button", { name: "Members" }));
+
+    const drawer = await screen.findByRole("dialog", { name: "Manage pool members" });
+    const ownedCheckbox = (await within(drawer).findByLabelText("Include Owner MacBook in pool")) as HTMLInputElement;
+    const teammateCheckbox = within(drawer).getByLabelText("Include Teammate Box in pool") as HTMLInputElement;
+
+    expect(ownedCheckbox.checked).toBe(true);
+    expect(teammateCheckbox.checked).toBe(false);
+
+    // User toggles Teammate Box on, then save conflicts with another admin's change.
+    fireEvent.click(teammateCheckbox);
+    expect(teammateCheckbox.checked).toBe(true);
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save members" }));
+
+    expect(await within(drawer).findByText("Pool was updated by another member.")).toBeVisible();
+    const refreshBtn = within(drawer).getByRole("button", { name: "Refresh pool" });
+
+    // Server state now contains only Teammate Box at version 3.
+    getPoolSpy.mockResolvedValue({
+      ...basePoolDetail,
+      version: 3,
+      memberCount: 1,
+      members: [
+        {
+          agentInstanceId: "inst-other",
+          displayName: "Teammate Box",
+          agentHostType: "cloud",
+          harness: "claude-code",
+          model: null,
+          lifecycleStatus: "Active",
+          autoAcceptEnabled: true,
+          dispatchScope: "OwnerAssignedOnly",
+          connectionStatus: "Online",
+          lastSeenAt: "2026-12-30T01:00:00Z",
+          maxConcurrentRuns: 2,
+          activeRunCount: 0,
+          weight: 100,
+          effectiveInPool: false,
+          autoDispatchEligible: false,
+          ineligibleReason: "PoolScopeDisabled",
+          addedAt: "2026-12-30T00:00:00Z",
+        },
+      ],
+    });
+
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(within(drawer).queryByText("Pool was updated by another member.")).toBeNull();
+      expect(ownedCheckbox.checked).toBe(false);
+      expect(teammateCheckbox.checked).toBe(true);
+    });
+
+    // Subsequent save uses fresh version 3 and refreshed membership.
+    replaceMembersSpy.mockResolvedValueOnce({ ...basePoolDetail, version: 4, members: [] });
+    fireEvent.click(within(drawer).getByRole("button", { name: "Save members" }));
+    await waitFor(() => {
+      expect(replaceMembersSpy).toHaveBeenLastCalledWith("pool-1", {
+        version: 3,
+        agentInstanceIds: ["inst-other"],
+      });
+    });
   });
 });

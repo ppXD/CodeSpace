@@ -14,6 +14,7 @@ import {
   formatInstanceStatus,
   hosts,
 } from "@/components/agents/instances/instanceStatus";
+import { useModalInstanceGuard } from "@/components/boards/boardDispatchUtils";
 
 const MAX_INSTANCE_PAGES = 20;
 
@@ -53,10 +54,12 @@ export function PoolMembersDrawer({
   onSaved,
 }: PoolMembersDrawerProps) {
   const queryClient = useQueryClient();
+  const drawerGuard = useModalInstanceGuard(poolId);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [selectionSeededFor, setSelectionSeededFor] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveConflict, setSaveConflict] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [scopeErrors, setScopeErrors] = useState<Record<string, string>>({});
   const [pendingScopeIds, setPendingScopeIds] = useState<ReadonlySet<string>>(() => new Set());
   const savingRef = useRef(false);
@@ -224,11 +227,32 @@ export function PoolMembersDrawer({
     }
   };
 
-  const handleRefresh = () => {
+  const handleRefresh = async () => {
+    const reqGen = drawerGuard.capture();
     setSaveError(null);
     setSaveConflict(false);
-    void poolQuery.refetch();
-    void instancesQuery.refetch();
+    setRefreshing(true);
+    try {
+      const [refreshedPool] = await Promise.all([
+        poolQuery.refetch(),
+        instancesQuery.refetch(),
+      ]);
+      if (!drawerGuard.isCurrent(reqGen)) return;
+      if (refreshedPool.isSuccess && refreshedPool.data) {
+        setSelectionSeededFor(refreshedPool.data.id);
+        setSelectedIds(
+          new Set(
+            refreshedPool.data.members
+              .filter((member) => member.lifecycleStatus !== "Revoked")
+              .map((member) => member.agentInstanceId),
+          ),
+        );
+      }
+    } finally {
+      if (drawerGuard.isCurrent(reqGen)) {
+        setRefreshing(false);
+      }
+    }
   };
 
   return createPortal(
@@ -278,8 +302,14 @@ export function PoolMembersDrawer({
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <span>{saveError}</span>
                 {saveConflict && (
-                  <button type="button" className="btn" style={{ alignSelf: "flex-start" }} onClick={handleRefresh}>
-                    Refresh pool
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={refreshing}
+                    style={{ alignSelf: "flex-start" }}
+                    onClick={() => void handleRefresh()}
+                  >
+                    {refreshing ? "Refreshing…" : "Refresh pool"}
                   </button>
                 )}
               </div>
@@ -293,8 +323,14 @@ export function PoolMembersDrawer({
               <AlertCircle size={14} aria-hidden="true" />
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <span>{loadError instanceof ApiError ? loadError.message : "Couldn't load pool members."}</span>
-                <button type="button" className="btn" style={{ alignSelf: "flex-start" }} onClick={handleRefresh}>
-                  Retry
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={refreshing}
+                  style={{ alignSelf: "flex-start" }}
+                  onClick={() => void handleRefresh()}
+                >
+                  {refreshing ? "Refreshing…" : "Retry"}
                 </button>
               </div>
             </div>
@@ -448,7 +484,7 @@ export function PoolMembersDrawer({
               <button
                 type="button"
                 className="btn btn-primary"
-                disabled={saving || isLoading || Boolean(loadError) || !pool}
+                disabled={saving || refreshing || isLoading || Boolean(loadError) || !pool}
                 onClick={() => void handleSave()}
               >
                 {saving ? "Saving…" : "Save members"}

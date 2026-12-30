@@ -270,4 +270,74 @@ describe("ExecutorPicker Pool mode", () => {
     expect(await screen.findByText(/previous agent pool is no longer available/i)).toBeInTheDocument();
     expect((screen.getByRole("button", { name: "Dispatch" }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("preserves requiredCapabilities on Pool re-dispatch and clears them when switching to another pool", async () => {
+    vi.spyOn(crypto, "randomUUID").mockReturnValue("66666666-6666-4666-8666-666666666666");
+    dispatchCardMutate.mockResolvedValue({ executionRequestId: "66666666-6666-4666-8666-666666666666" });
+
+    const poolCard = makeCard({
+      dispatchManaged: true,
+      dispatchMode: "Pool",
+      targetAgentPoolId: "pool-fe",
+      targetAgentPoolName: "Frontend Pool",
+      dispatchSelector: {
+        requiredLabels: ["react"],
+        preferredHarness: "codex-cli",
+        requiredCapabilities: ["skill:git"],
+      },
+    });
+
+    expect(executorValueFromCard(poolCard).poolRequiredCapabilities).toEqual(["skill:git"]);
+
+    const first = renderWithQuery(<DispatchCardModal card={poolCard} isRedispatch teamSlug="acme" onClose={vi.fn()} />);
+    expect(await screen.findByText(/4\/5 available slots/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByText("Advanced routing overrides"));
+    expect(screen.getByText(/Leave any field empty to inherit the pool's default rule/i)).toBeInTheDocument();
+    expect(screen.getByText(/skill:git/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Re-dispatch" }));
+    await waitFor(() => {
+      expect(dispatchCardMutate).toHaveBeenCalledWith({
+        cardId: "card-1",
+        input: {
+          targetMode: "Pool",
+          targetAgentPoolId: "pool-fe",
+          dispatchSelector: {
+            requiredLabels: ["react"],
+            preferredHarness: "codex-cli",
+            requiredCapabilities: ["skill:git"],
+          },
+          executionRequestId: "66666666-6666-4666-8666-666666666666",
+          dispatchTimeoutSeconds: 86400,
+        },
+      });
+    });
+    first.unmount();
+
+    // Switching to another pool must not leak the previous pool's preserved requiredCapabilities.
+    dispatchCardMutate.mockClear();
+    renderWithQuery(<DispatchCardModal card={poolCard} isRedispatch teamSlug="acme" onClose={vi.fn()} />);
+    const poolTrigger = screen.getByRole("button", { name: "Target agent pool" });
+    await waitFor(() => expect(poolTrigger).toHaveTextContent("Frontend Pool"));
+    fireEvent.click(poolTrigger);
+    fireEvent.click(screen.getByRole("option", { name: /Nightly Pool/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Re-dispatch" }));
+
+    await waitFor(() => {
+      expect(dispatchCardMutate).toHaveBeenCalledWith({
+        cardId: "card-1",
+        input: {
+          targetMode: "Pool",
+          targetAgentPoolId: "pool-idle",
+          dispatchSelector: {
+            requiredLabels: ["react"],
+            preferredHarness: "codex-cli",
+          },
+          executionRequestId: "66666666-6666-4666-8666-666666666666",
+          dispatchTimeoutSeconds: 86400,
+        },
+      });
+    });
+  });
 });

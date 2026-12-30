@@ -31,6 +31,7 @@ export interface ExecutorValue {
   targetAgentPoolId: string;
   poolRequiredLabels?: string;
   poolPreferredHarness?: string;
+  poolRequiredCapabilities?: string[];
   agentDefinitionId: string;
   harness: string;
   model: string;
@@ -70,6 +71,9 @@ export function executorKindFromCard(card: BoardCardDto): Exclude<ExecutorKind, 
 
 export function executorValueFromCard(card: BoardCardDto): ExecutorValue {
   const kind = executorKindFromCard(card);
+  const preservedCapabilities = kind === "Pool" && card.dispatchSelector?.requiredCapabilities?.length
+    ? [...card.dispatchSelector.requiredCapabilities]
+    : undefined;
   return {
     kind,
     targetUserId: card.targetAssigneeUserId ?? card.assigneeUserId ?? "",
@@ -77,6 +81,7 @@ export function executorValueFromCard(card: BoardCardDto): ExecutorValue {
     targetAgentPoolId: card.targetAgentPoolId ?? "",
     poolRequiredLabels: kind === "Pool" ? (card.dispatchSelector?.requiredLabels ?? []).join(", ") : "",
     poolPreferredHarness: kind === "Pool" ? card.dispatchSelector?.preferredHarness ?? "" : "",
+    ...(preservedCapabilities ? { poolRequiredCapabilities: preservedCapabilities } : {}),
     agentDefinitionId: card.agentDefinitionId ?? "",
     // Only a Custom executor (Builtin with no Agent definition) carries operator-typed harness/model.
     // Prefill the last dispatched values so re-dispatch never silently falls back to the default harness.
@@ -116,9 +121,15 @@ export function useExecutorPicker(args: {
   const [kind, setKindState] = useState<ExecutorKind>(initialKind);
   const [targetUserId, setTargetUserId] = useState(() => args.initialValue?.targetUserId ?? "");
   const [targetAgentInstanceId, setTargetAgentInstanceId] = useState(() => args.initialValue?.targetAgentInstanceId ?? "");
-  const [targetAgentPoolId, setTargetAgentPoolId] = useState(() => args.initialValue?.targetAgentPoolId ?? "");
+  const initialPoolId = args.initialValue?.targetAgentPoolId ?? "";
+  const [targetAgentPoolId, setTargetAgentPoolId] = useState(() => initialPoolId);
   const [poolRequiredLabels, setPoolRequiredLabels] = useState(() => args.initialValue?.poolRequiredLabels ?? "");
   const [poolPreferredHarness, setPoolPreferredHarness] = useState(() => args.initialValue?.poolPreferredHarness ?? "");
+  const [initialPoolCapabilities] = useState<string[]>(() =>
+    args.initialValue?.poolRequiredCapabilities?.length
+      ? [...args.initialValue.poolRequiredCapabilities]
+      : [],
+  );
   const [agentDefinitionId, setAgentDefinitionId] = useState(() => args.initialValue?.agentDefinitionId ?? "");
   const [harness, setHarness] = useState(() => args.initialValue?.harness ?? "");
   const [model, setModel] = useState(() => args.initialValue?.model ?? "");
@@ -340,6 +351,9 @@ export function useExecutorPicker(args: {
     ? `Preferred harness must be ${SELECTOR_MAX_HARNESS_LENGTH} characters or fewer.`
     : null;
   const poolSelectorValid = !poolLabelsError && !poolHarnessError;
+  const preservedPoolCapabilities = effectiveTargetPoolId && (!initialPoolId || effectiveTargetPoolId === initialPoolId)
+    ? initialPoolCapabilities
+    : [];
 
   const ready = kind === "None"
     ? true
@@ -366,6 +380,7 @@ export function useExecutorPicker(args: {
       const selector: BoardDispatchSelector = {};
       if (parsedPoolLabels.length > 0) selector.requiredLabels = parsedPoolLabels;
       if (trimmedPoolHarness) selector.preferredHarness = trimmedPoolHarness;
+      if (preservedPoolCapabilities.length > 0) selector.requiredCapabilities = [...preservedPoolCapabilities];
       return {
         targetMode: "Pool",
         targetAgentPoolId: effectiveTargetPoolId,
@@ -401,7 +416,7 @@ export function useExecutorPicker(args: {
     selectedInstance,
     poolsQuery, pools, poolOptions, poolsLoaded, stalePoolTarget,
     effectiveTargetPoolId, selectedPool, selectedPoolSlots,
-    poolLabelsError, poolHarnessError,
+    poolLabelsError, poolHarnessError, preservedPoolCapabilities,
     agentsQuery, agents, agentsLoading, agentsLoaded, verifiedAgent, staleAgentTarget,
     ready, buildDispatchTarget,
   };
@@ -463,7 +478,7 @@ export function ExecutorFields({
     selectedInstance,
     poolsQuery, poolOptions, poolsLoaded, stalePoolTarget,
     effectiveTargetPoolId, selectedPool, selectedPoolSlots,
-    poolLabelsError, poolHarnessError,
+    poolLabelsError, poolHarnessError, preservedPoolCapabilities,
     agentsQuery, agents, agentsLoading, agentsLoaded, staleAgentTarget,
   } = picker;
 
@@ -734,6 +749,9 @@ export function ExecutorFields({
           <details className="brd-pool-advanced">
             <summary>Advanced routing overrides</summary>
             <div className="brd-pool-advanced-body">
+              <span className="wf-form-help">
+                Leave any field empty to inherit the pool's default rule.
+              </span>
               <div className="wf-form-row">
                 <label className="wf-form-label" htmlFor="dispatch-pool-labels">Required labels override</label>
                 <input
@@ -769,6 +787,14 @@ export function ExecutorFields({
                   <span className="wf-form-help wf-form-help-err">{poolHarnessError}</span>
                 )}
               </div>
+              {preservedPoolCapabilities.length > 0 && (
+                <div className="wf-form-row">
+                  <span className="wf-form-label">Preserved required capabilities</span>
+                  <span className="wf-form-help">
+                    {preservedPoolCapabilities.join(", ")} (kept from the previous dispatch for this pool)
+                  </span>
+                </div>
+              )}
             </div>
           </details>
         </div>
