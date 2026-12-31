@@ -40,6 +40,7 @@ public class BoardCardConfiguration : IEntityTypeConfiguration<BoardCard>
         builder.Property(c => c.SourceId).HasMaxLength(256);
         builder.Property(c => c.ProducedBranch).HasMaxLength(512);
         builder.Property(c => c.DispatchMode).HasMaxLength(32);
+        builder.Property(c => c.DispatchSelectorJson).HasColumnName("dispatch_selector_jsonb").HasColumnType("jsonb");
         builder.Property(c => c.DispatchCommitSha).HasMaxLength(128);
         builder.Property(c => c.DispatchClosedReason).HasMaxLength(64);
         builder.Property(c => c.Xmin)

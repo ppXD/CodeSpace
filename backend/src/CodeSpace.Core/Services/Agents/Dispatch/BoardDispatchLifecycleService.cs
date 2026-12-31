@@ -28,7 +28,9 @@ public sealed record CreateBoardDispatchCommand(
     Guid ActorUserId,
     string ActorType = "User",
     Guid? ActorId = null,
-    string? ActorName = null);
+    string? ActorName = null,
+    Guid? TargetAgentPoolId = null,
+    BoardDispatchSelector? DispatchSelector = null);
 
 public sealed record BindBoardDispatchCommand(Guid TeamId, Guid ExecutionRequestId, Guid AgentRunId, long AssignmentRevision);
 public sealed record CloseBoardDispatchCommand(Guid TeamId, Guid ExecutionRequestId, string Reason, bool ReturnToPending, Guid? ExpectedCardId = null);
@@ -47,7 +49,9 @@ public sealed record BoardDispatchView(
     string? AcceptanceCriteria,
     Guid? CurrentAgentRunId,
     DateTimeOffset? ClosedAt,
-    string? CloseReason);
+    string? CloseReason,
+    Guid? TargetAgentPoolId = null,
+    string? DispatchSelectorJson = null);
 
 public sealed record BoardDispatchMutationResult(string? Error, BoardDispatchView? Dispatch = null);
 
@@ -58,6 +62,7 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
     AgentDispatchRequestIdentityStore identities,
     IPostCommitActions postCommit,
     IAgentInstanceConnectionRegistry connections,
+    AgentInstancePresencePolicy presencePolicy,
     ILogger<BoardDispatchLifecycleService> logger) : IScopedDependency
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
@@ -92,7 +97,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
 
         if (card.CurrentExecutionRequestId == requestId)
         {
-            if (!Matches(card, command.TargetMode, target.AssigneeUserId, target.InstanceId, requestedDeadline, commitSha, acceptance.Value))
+            if (!Matches(card, command.TargetMode, target.AssigneeUserId, target.InstanceId,
+                    target.PoolId, target.SelectorJson, requestedDeadline, commitSha, acceptance.Value))
                 return new("Conflict");
             return new((string?)null, await RequireViewAsync(command.TeamId, requestId, cancellationToken));
         }
@@ -105,7 +111,7 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                 && existing.BoardId == card.BoardId
                 && existing.CardId == command.CardId
                 && Matches(Map(existing), command.TargetMode, target.AssigneeUserId, target.InstanceId,
-                    requestedDeadline, commitSha, acceptance.Value)
+                    target.PoolId, target.SelectorJson, requestedDeadline, commitSha, acceptance.Value)
                 ? new((string?)null, Map(existing))
                 : new("Conflict");
         }
@@ -132,6 +138,17 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         if (card.Status != PendingDispatchStatus) return new("Conflict");
         if (card.ActiveLeaseId != null) return new("Busy");
 
+        if (command.TargetMode == AgentDispatchTargetModes.Pool)
+        {
+            // 按 board_card -> agent_pool 顺序加 FOR KEY SHARE，防止与 AgentPoolService.DeleteAsync 并发软删。
+            var livePoolId = await db.Database.SqlQuery<Guid>($"""
+                SELECT id AS "Value" FROM agent_pool
+                WHERE team_id = {command.TeamId} AND id = {target.PoolId} AND deleted_date IS NULL
+                FOR KEY SHARE
+                """).SingleOrDefaultAsync(cancellationToken);
+            if (livePoolId == Guid.Empty) return new("NotFound");
+        }
+
         // 只有新派工才生成截止时间，重试不延长首次派工的有效期。
         var deadline = requestedDeadline ?? now.Add(DefaultDispatchWindow);
         if (deadline <= now) return new("Stale");
@@ -146,6 +163,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             mode = command.TargetMode,
             targetUserId = target.AssigneeUserId,
             targetInstanceId = target.InstanceId,
+            targetAgentPoolId = target.PoolId,
+            dispatchSelector = target.Selector,
             deadlineAt = deadline,
             commitSha,
             acceptanceCriteria = acceptance.Value
@@ -184,6 +203,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                     dispatch_mode = {command.TargetMode},
                     target_assignee_user_id = {target.AssigneeUserId},
                     target_agent_instance_id = {target.InstanceId},
+                    target_agent_pool_id = {target.PoolId},
+                    dispatch_selector_jsonb = CAST({target.SelectorJson} AS jsonb),
                     dispatch_deadline_at = {deadline},
                     dispatch_commit_sha = {commitSha},
                     dispatch_acceptance_criteria = {acceptance.Value},
@@ -200,13 +221,15 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 INSERT INTO agent_dispatch_board_assignment (
                     execution_request_id, team_id, board_id, card_id, assignment_revision, dispatch_mode,
-                    target_assignee_user_id, target_agent_instance_id, dispatch_deadline_at,
-                    commit_sha, acceptance_criteria, created_at, updated_at
+                    target_assignee_user_id, target_agent_instance_id, target_agent_pool_id,
+                    dispatch_selector_jsonb, dispatch_deadline_at, commit_sha, acceptance_criteria,
+                    created_at, updated_at
                 )
                 VALUES (
                     {requestId}, {command.TeamId}, {card.BoardId}, {command.CardId}, {revision},
-                    {command.TargetMode}, {target.AssigneeUserId}, {target.InstanceId}, {deadline},
-                    {commitSha}, {acceptance.Value}, {now}, {now}
+                    {command.TargetMode}, {target.AssigneeUserId}, {target.InstanceId}, {target.PoolId},
+                    CAST({target.SelectorJson} AS jsonb), {deadline}, {commitSha}, {acceptance.Value},
+                    {now}, {now}
                 )
                 ON CONFLICT (execution_request_id) DO NOTHING
                 """, cancellationToken);
@@ -218,6 +241,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                 dispatchMode = command.TargetMode,
                 targetUserId = target.AssigneeUserId,
                 targetAgentInstanceId = target.InstanceId,
+                targetAgentPoolId = target.PoolId,
+                dispatchSelector = target.Selector,
                 dispatchDeadlineAt = deadline,
                 commitSha,
                 acceptanceCriteria = acceptance.Value
@@ -492,36 +517,60 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             return new(null, "Ineligible");
 
         var view = await GetAsync(instance.TeamId, query.ExecutionRequestId, cancellationToken);
-        if (view == null || view.ClosedAt != null || view.CurrentAgentRunId != null
-            || view.DispatchMode == AgentDispatchTargetModes.Builtin)
+        if (view == null || view.ClosedAt != null
+            || view.DispatchMode == AgentDispatchTargetModes.Builtin
+            || !BoardDispatchEligibility.TargetsInstance(view, instance))
             return new(null, "Ineligible");
+        if (view.CurrentAgentRunId != null)
+        {
+            if (!await IsTargetPoolMemberAsync(instance, view.DispatchMode, view.TargetAgentPoolId, cancellationToken))
+                return new(null, BoardDispatchEligibility.NotInPool);
+            return new(null, "AlreadyClaimed");
+        }
         var now = await NowAsync(cancellationToken);
         if (view.DispatchDeadlineAt <= now) return new(null, "Stale");
 
         var card = await LockCardAsync(instance.TeamId, view.CardId, cancellationToken);
         if (card == null || !card.BoardLive || !card.DispatchManaged
             || card.DeletedDate != null || card.ArchivedAt != null
-            || card.Status != PendingDispatchStatus
             || card.CurrentExecutionRequestId != view.ExecutionRequestId
-            || card.AssignmentRevision != view.AssignmentRevision
-            || card.CurrentAgentRunId != null || card.ActiveLeaseId != null)
+            || card.AssignmentRevision != view.AssignmentRevision)
+            return new(null, "Stale");
+        if (card.CurrentAgentRunId != null || card.ActiveLeaseId != null)
+        {
+            if (!await IsTargetPoolMemberAsync(instance, view.DispatchMode, view.TargetAgentPoolId, cancellationToken))
+                return new(null, BoardDispatchEligibility.NotInPool);
+            return new(null, "AlreadyClaimed");
+        }
+        if (card.Status != PendingDispatchStatus)
             return new(null, "Stale");
 
         var assignment = await LockAssignmentAsync(instance.TeamId, query.ExecutionRequestId, cancellationToken);
-        if (assignment == null || assignment.ClosedAt != null || assignment.CurrentAgentRunId != null
+        if (assignment == null || assignment.ClosedAt != null
             || assignment.AssignmentRevision != card.AssignmentRevision
             || assignment.BoardId != card.BoardId || assignment.CardId != card.Id)
             return new(null, "Stale");
+
+        var memberOfPool = assignment.DispatchMode == AgentDispatchTargetModes.Pool
+            && assignment.TargetAgentPoolId is { } targetPoolId
+            && await IsMemberOfActivePoolAsync(instance.TeamId, targetPoolId, instance.Id, cancellationToken);
+        if (assignment.CurrentAgentRunId != null)
+        {
+            if (assignment.DispatchMode == AgentDispatchTargetModes.Pool && !memberOfPool)
+                return new(null, BoardDispatchEligibility.NotInPool);
+            return new(null, "AlreadyClaimed");
+        }
 
         var writer = await IsWriterMemberAsync(instance.TeamId, instance.OwnerUserId, cancellationToken);
         var state = await BuildEligibilityStateAsync(instance,
             new BoardEligibilityAssignment(assignment.ExecutionRequestId, assignment.BoardId,
                 assignment.CardId, assignment.AssignmentRevision, assignment.DispatchMode,
                 assignment.TargetAssigneeUserId, assignment.TargetAgentInstanceId,
-                assignment.DispatchDeadlineAt, assignment.CommitSha, assignment.AcceptanceCriteria),
+                assignment.DispatchDeadlineAt, assignment.CommitSha, assignment.AcceptanceCriteria,
+                assignment.TargetAgentPoolId, assignment.DispatchSelectorJson),
             new BoardEligibilityCard(card.RepositoryId, card.LabelsJson ?? "[]", card.Title,
                 card.DescriptionMd, card.RepositoryVisible),
-            writer, cancellationToken);
+            writer, memberOfPool, cancellationToken);
         var verdict = BoardDispatchEligibility.Evaluate(state, query.Mode, now, forClaim: true);
         return verdict.Eligible ? new(verdict.Dispatch) : new(null, verdict.Reason ?? "Ineligible");
     }
@@ -565,12 +614,17 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         var writer = await IsWriterMemberAsync(instance.TeamId, ownerUserId, cancellationToken);
         var labels = await LoadInstanceLabelsAsync(instance, cancellationToken);
         var grants = await LoadActiveRepositoryGrantsAsync(instance, cancellationToken);
+        var mappedRepositoryIds = await LoadMappedRepositoryIdsAsync(instance, cancellationToken);
+        var capabilities = BoardDispatchEligibility.ParseCapabilities(instance.ProfileSummaryJson);
         var busy = await IsInstanceBusyAsync(instance, cancellationToken);
         var items = new List<AgentInstanceBoardTaskDto>(pageRows.Length);
         foreach (var row in pageRows)
         {
             var verdict = BoardDispatchEligibility.Evaluate(
-                new BoardEligibilityState(instance, row.ToAssignment(), row.ToCard(), labels, grants, busy, writer),
+                new BoardEligibilityState(instance, row.ToAssignment(), row.ToCard(), labels, grants, busy, writer,
+                    MemberOfTargetPool: row.DispatchMode == AgentDispatchTargetModes.Pool,
+                    MappedRepositoryIds: mappedRepositoryIds,
+                    InstanceCapabilities: capabilities),
                 AgentClaimModes.Manual, now, forClaim: false);
             items.Add(new AgentInstanceBoardTaskDto
             {
@@ -627,14 +681,21 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
 
         var card = await LoadVisibleCardAsync(teamId, view, cancellationToken);
         if (card == null) return;
-        var candidates = await LoadNotificationCandidatesAsync(view, cancellationToken);
         var assignment = BoardDispatchEligibility.ToAssignment(view);
+        if (view.DispatchMode == AgentDispatchTargetModes.Pool)
+        {
+            await NotifyPoolPendingAsync(teamId, executionRequestId, view, assignment, card.ToCard(), now, cancellationToken);
+            return;
+        }
+
+        var candidates = await LoadNotificationCandidatesAsync(view, cancellationToken);
         foreach (var candidate in candidates)
         {
             if (candidate.LifecycleStatus != "Active" || !candidate.AutoAcceptEnabled) continue;
             if (!BoardDispatchEligibility.TargetsInstance(assignment, candidate)) continue;
             if (!await IsWriterMemberAsync(candidate.TeamId, candidate.OwnerUserId, cancellationToken)) continue;
-            var state = await BuildEligibilityStateAsync(candidate, assignment, card.ToCard(), true, cancellationToken);
+            var state = await BuildEligibilityStateAsync(candidate, assignment, card.ToCard(),
+                writerMember: true, memberOfTargetPool: false, cancellationToken);
             var verdict = BoardDispatchEligibility.Evaluate(state, AgentClaimModes.Auto, now, forClaim: false);
             if (!verdict.Eligible) continue;
             try
@@ -646,6 +707,126 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
             catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 // 单个设备发送失败不影响其余候选，请求仍可在该实例重连后补推。
+            }
+        }
+    }
+
+    private async Task NotifyPoolPendingAsync(
+        Guid teamId,
+        Guid executionRequestId,
+        BoardDispatchView view,
+        BoardEligibilityAssignment assignment,
+        BoardEligibilityCard card,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        if (view.TargetAgentPoolId is not { } poolId) return;
+        var onlineSince = now - presencePolicy.Threshold;
+        var candidates = await (
+                from pm in db.AgentPoolMember.AsNoTracking()
+                join p in db.AgentPool.AsNoTracking()
+                    on new { pm.TeamId, Id = pm.PoolId } equals new { p.TeamId, p.Id }
+                join i in db.AgentInstance.AsNoTracking()
+                    on new { pm.TeamId, Id = pm.AgentInstanceId } equals new { i.TeamId, i.Id }
+                join pr in db.AgentInstancePresence.AsNoTracking()
+                    on new { i.TeamId, AgentInstanceId = i.Id } equals new { pr.TeamId, pr.AgentInstanceId }
+                where pm.TeamId == teamId
+                    && pm.PoolId == poolId
+                    && p.DeletedDate == null
+                    && i.LifecycleStatus == "Active"
+                    && i.AutoAcceptEnabled
+                    && i.DispatchScope == AgentInstanceDispatchScopes.TeamPool
+                    && pr.LastSeenAt >= onlineSince
+                select new
+                {
+                    Instance = i,
+                    pr.LastSeenAt,
+                    pr.ReportedCapabilitiesJson,
+                })
+            .ToListAsync(cancellationToken);
+        if (candidates.Count == 0) return;
+
+        var instanceIds = candidates.Select(c => c.Instance.Id).ToArray();
+        var ownerIds = candidates
+            .Where(c => c.Instance.OwnerUserId.HasValue)
+            .Select(c => c.Instance.OwnerUserId!.Value)
+            .Distinct()
+            .ToArray();
+        var activeWriterOwners = ownerIds.Length == 0
+            ? new HashSet<Guid>()
+            : (await db.TeamMembership.AsNoTracking()
+                .Where(row => row.TeamId == teamId
+                    && ownerIds.Contains(row.UserId)
+                    && row.Team.DeletedDate == null
+                    && !row.User.IsBot
+                    && row.User.DeletedDate == null
+                    && row.User.DeactivatedAt == null
+                    && (row.Role == TeamRole.Member || row.Role == TeamRole.Admin || row.Role == TeamRole.Owner))
+                .Select(row => row.UserId)
+                .ToListAsync(cancellationToken))
+                .ToHashSet();
+        var activeCounts = await CountActiveDispatchesBatchAsync(teamId, instanceIds, cancellationToken);
+        var labelsByInstance = (await db.AgentInstanceLabel.AsNoTracking()
+                .Where(row => row.TeamId == teamId && instanceIds.Contains(row.AgentInstanceId))
+                .Select(row => new { row.AgentInstanceId, row.LabelKey })
+                .ToListAsync(cancellationToken))
+            .GroupBy(row => row.AgentInstanceId)
+            .ToDictionary(g => g.Key, g => g.Select(x => x.LabelKey).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        var grantsByInstance = (await db.AgentInstanceRepositoryGrant.AsNoTracking()
+                .Where(row => row.TeamId == teamId && instanceIds.Contains(row.AgentInstanceId) && row.RevokedAt == null)
+                .Select(row => new { row.AgentInstanceId, row.RepositoryId })
+                .ToListAsync(cancellationToken))
+            .GroupBy(row => row.AgentInstanceId)
+            .ToDictionary(g => g.Key, g => g.Select(x => x.RepositoryId).ToHashSet());
+
+        var emptyLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var emptyGrants = new HashSet<Guid>();
+        var eligible = new List<LeastBusyCandidate>();
+        foreach (var entry in candidates)
+        {
+            var instance = entry.Instance;
+            if (instance.OwnerUserId is not { } ownerId || !activeWriterOwners.Contains(ownerId)) continue;
+            var activeCount = activeCounts.GetValueOrDefault(instance.Id);
+            var labels = labelsByInstance.GetValueOrDefault(instance.Id) ?? emptyLabels;
+            var grants = grantsByInstance.GetValueOrDefault(instance.Id) ?? emptyGrants;
+            var mappedRepoIds = AgentInstanceProfileMetadata.ParseMappedRepositoryIds(entry.ReportedCapabilitiesJson);
+            var capabilities = BoardDispatchEligibility.ParseCapabilities(instance.ProfileSummaryJson);
+            var state = new BoardEligibilityState(
+                instance,
+                assignment,
+                card,
+                labels,
+                grants,
+                InstanceBusy: activeCount >= instance.MaxConcurrentRuns,
+                WriterMember: true,
+                MemberOfTargetPool: true,
+                MappedRepositoryIds: mappedRepoIds,
+                InstanceCapabilities: capabilities);
+            if (!BoardDispatchEligibility.Evaluate(state, AgentClaimModes.Auto, now, forClaim: false).Eligible)
+                continue;
+            eligible.Add(new LeastBusyCandidate(
+                instance.Id,
+                instance.Harness,
+                activeCount,
+                instance.MaxConcurrentRuns,
+                entry.LastSeenAt));
+        }
+
+        var preferredHarness = BoardDispatchSelector.Parse(view.DispatchSelectorJson)?.PreferredHarness;
+        eligible.Sort((left, right) => BoardDispatchEligibility.CompareLeastBusy(left, right, preferredHarness));
+        foreach (var candidate in eligible)
+        {
+            try
+            {
+                if (await connections.TryPushAsync(
+                        candidate.InstanceId,
+                        WsEnvelope.BoardWorkAvailable(executionRequestId),
+                        cancellationToken))
+                    break;
+            }
+            catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                // 首选设备推送异常时顺延下一合格候选。
             }
         }
     }
@@ -674,9 +855,14 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         if (rows.Count == 0) return ([], null);
         var labels = await LoadInstanceLabelsAsync(stored, cancellationToken);
         var grants = await LoadActiveRepositoryGrantsAsync(stored, cancellationToken);
+        var mappedRepositoryIds = await LoadMappedRepositoryIdsAsync(stored, cancellationToken);
+        var capabilities = BoardDispatchEligibility.ParseCapabilities(stored.ProfileSummaryJson);
         var ids = rows.Take(pageSize).Where(row => BoardDispatchEligibility.Evaluate(
                 new BoardEligibilityState(stored, row.ToAssignment(), row.ToCard(), labels, grants,
-                    InstanceBusy: false, WriterMember: true), AgentClaimModes.Auto, now, forClaim: false).Eligible)
+                    InstanceBusy: false, WriterMember: true,
+                    MemberOfTargetPool: row.DispatchMode == AgentDispatchTargetModes.Pool,
+                    MappedRepositoryIds: mappedRepositoryIds,
+                    InstanceCapabilities: capabilities), AgentClaimModes.Auto, now, forClaim: false).Eligible)
             .Select(row => row.ExecutionRequestId).ToArray();
         var next = rows.Count > pageSize
             ? BoardTaskCursor.Encode(stored.TeamId, owner, stored.Id, null,
@@ -836,6 +1022,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                 'dispatchMode', c.dispatch_mode,
                 'targetAssigneeUserId', c.target_assignee_user_id,
                 'targetAgentInstanceId', c.target_agent_instance_id,
+                'targetAgentPoolId', c.target_agent_pool_id,
+                'dispatchSelectorJson', c.dispatch_selector_jsonb::text,
                 'dispatchDeadlineAt', c.dispatch_deadline_at,
                 'dispatchCommitSha', c.dispatch_commit_sha,
                 'dispatchAcceptanceCriteria', c.dispatch_acceptance_criteria,
@@ -855,38 +1043,63 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         return json == null ? null : JsonSerializer.Deserialize<CardDispatchRow>(json, JsonOptions);
     }
 
-    private async Task<(Guid? AssigneeUserId, Guid? InstanceId, string? Error)> ResolveTargetAsync(
+    private async Task<(Guid? AssigneeUserId, Guid? InstanceId, Guid? PoolId, string? SelectorJson,
+        BoardDispatchSelector? Selector, string? Error)> ResolveTargetAsync(
         CreateBoardDispatchCommand command, CancellationToken cancellationToken)
     {
         switch (command.TargetMode)
         {
             case AgentDispatchTargetModes.Member:
                 if (command.TargetUserId is not { } userId || userId == Guid.Empty
-                    || command.TargetAgentInstanceId != null)
-                    return (null, null, "Invalid");
+                    || command.TargetAgentInstanceId != null
+                    || command.TargetAgentPoolId != null
+                    || command.DispatchSelector != null)
+                    return (null, null, null, null, null, "Invalid");
                 var member = await db.TeamMembership.AsNoTracking().AnyAsync(row =>
                     row.TeamId == command.TeamId && row.UserId == userId
                     && row.Team.DeletedDate == null && row.User.DeletedDate == null
                     && row.User.DeactivatedAt == null && !row.User.IsBot, cancellationToken);
-                return member ? (userId, null, null) : (null, null, "NotFound");
+                return member ? (userId, null, null, null, null, null) : (null, null, null, null, null, "NotFound");
 
             case AgentDispatchTargetModes.Instance:
                 if (command.TargetAgentInstanceId is not { } instanceId || instanceId == Guid.Empty
-                    || command.TargetUserId != null)
-                    return (null, null, "Invalid");
+                    || command.TargetUserId != null
+                    || command.TargetAgentPoolId != null
+                    || command.DispatchSelector != null)
+                    return (null, null, null, null, null, "Invalid");
                 var instance = await db.AgentInstance.AsNoTracking().SingleOrDefaultAsync(row =>
                     row.TeamId == command.TeamId && row.Id == instanceId
                     && row.LifecycleStatus != "Revoked", cancellationToken);
-                return instance == null ? (null, null, "NotFound")
-                    : (instance.OwnerUserId, instanceId, null);
+                return instance == null ? (null, null, null, null, null, "NotFound")
+                    : (instance.OwnerUserId, instanceId, null, null, null, null);
 
             case AgentDispatchTargetModes.Builtin:
                 return command.TargetUserId == null && command.TargetAgentInstanceId == null
-                    ? (null, null, null)
-                    : (null, null, "Invalid");
+                    && command.TargetAgentPoolId == null && command.DispatchSelector == null
+                    ? (null, null, null, null, null, null)
+                    : (null, null, null, null, null, "Invalid");
+
+            case AgentDispatchTargetModes.Pool:
+                if (command.TargetAgentPoolId is not { } poolId || poolId == Guid.Empty
+                    || command.TargetUserId != null || command.TargetAgentInstanceId != null)
+                    return (null, null, null, null, null, "Invalid");
+                var pool = await db.AgentPool.AsNoTracking().SingleOrDefaultAsync(row =>
+                    row.TeamId == command.TeamId && row.Id == poolId && row.DeletedDate == null,
+                    cancellationToken);
+                if (pool == null) return (null, null, null, null, null, "NotFound");
+
+                var poolDefault = BoardDispatchSelector.Parse(pool.DefaultSelectorJson)
+                    ?? new BoardDispatchSelector { Strategy = pool.RoutingStrategy };
+                if (string.IsNullOrWhiteSpace(poolDefault.Strategy))
+                    poolDefault = poolDefault with { Strategy = pool.RoutingStrategy };
+                var mergedSelector = BoardDispatchSelector.NormalizeAndValidate(
+                    poolDefault, command.DispatchSelector, out var selectorError);
+                if (selectorError != null || mergedSelector == null)
+                    return (null, null, null, null, null, "Invalid");
+                return (null, null, poolId, BoardDispatchSelector.Serialize(mergedSelector), mergedSelector, null);
 
             default:
-                return (null, null, "Invalid");
+                return (null, null, null, null, null, "Invalid");
         }
     }
 
@@ -901,6 +1114,7 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
     {
         DateTimeOffset? cursorTime = cursor?.CreatedDate;
         Guid? cursorCardId = cursor?.CardId;
+        var allowPool = instance.DispatchScope == AgentInstanceDispatchScopes.TeamPool;
         var rows = await db.Database.SqlQuery<string>($"""
             SELECT jsonb_build_object(
                 'executionRequestId', a.execution_request_id,
@@ -910,6 +1124,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                 'dispatchMode', a.dispatch_mode,
                 'targetAssigneeUserId', a.target_assignee_user_id,
                 'targetAgentInstanceId', a.target_agent_instance_id,
+                'targetAgentPoolId', a.target_agent_pool_id,
+                'dispatchSelectorJson', a.dispatch_selector_jsonb::text,
                 'dispatchDeadlineAt', a.dispatch_deadline_at,
                 'commitSha', a.commit_sha,
                 'acceptanceCriteria', a.acceptance_criteria,
@@ -954,6 +1170,19 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
                       AND a.target_agent_instance_id IS NULL)
                   OR (a.dispatch_mode = 'Instance' AND a.target_agent_instance_id = {instance.Id}
                       AND (a.target_assignee_user_id IS NULL OR a.target_assignee_user_id = {ownerUserId}))
+                  OR ({allowPool}
+                      AND a.dispatch_mode = 'Pool'
+                      AND a.target_agent_pool_id IS NOT NULL
+                      AND a.target_assignee_user_id IS NULL
+                      AND a.target_agent_instance_id IS NULL
+                      AND EXISTS (
+                          SELECT 1 FROM agent_pool_member pm
+                          JOIN agent_pool p ON p.id = pm.pool_id AND p.team_id = pm.team_id
+                          WHERE pm.team_id = a.team_id
+                            AND pm.pool_id = a.target_agent_pool_id
+                            AND pm.agent_instance_id = {instance.Id}
+                            AND p.deleted_date IS NULL
+                      ))
               )
               AND (CAST({boardId} AS uuid) IS NULL OR a.board_id = CAST({boardId} AS uuid))
               AND (CAST({cursorTime} AS timestamptz) IS NULL
@@ -1035,13 +1264,45 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
 
     private async Task<BoardEligibilityState> BuildEligibilityStateAsync(AgentInstance instance,
         BoardEligibilityAssignment assignment, BoardEligibilityCard card, bool writerMember,
-        CancellationToken cancellationToken)
+        bool memberOfTargetPool, CancellationToken cancellationToken)
     {
         var labels = await LoadInstanceLabelsAsync(instance, cancellationToken);
         var grants = await LoadActiveRepositoryGrantsAsync(instance, cancellationToken);
+        var mappedRepositoryIds = await LoadMappedRepositoryIdsAsync(instance, cancellationToken);
+        var capabilities = BoardDispatchEligibility.ParseCapabilities(instance.ProfileSummaryJson);
         var busy = await IsInstanceBusyAsync(instance, cancellationToken);
-        return new(instance, assignment, card, labels, grants, busy, writerMember);
+        return new(instance, assignment, card, labels, grants, busy, writerMember,
+            MemberOfTargetPool: memberOfTargetPool,
+            MappedRepositoryIds: mappedRepositoryIds,
+            InstanceCapabilities: capabilities);
     }
+
+    private async Task<IReadOnlySet<Guid>?> LoadMappedRepositoryIdsAsync(AgentInstance instance,
+        CancellationToken cancellationToken)
+    {
+        var json = await db.AgentInstancePresence.AsNoTracking()
+            .Where(row => row.TeamId == instance.TeamId && row.AgentInstanceId == instance.Id)
+            .Select(row => row.ReportedCapabilitiesJson)
+            .SingleOrDefaultAsync(cancellationToken);
+        return AgentInstanceProfileMetadata.ParseMappedRepositoryIds(json);
+    }
+
+    private async Task<bool> IsTargetPoolMemberAsync(AgentInstance instance, string dispatchMode,
+        Guid? targetPoolId, CancellationToken cancellationToken) =>
+        dispatchMode != AgentDispatchTargetModes.Pool
+        || (targetPoolId is { } poolId
+            && await IsMemberOfActivePoolAsync(instance.TeamId, poolId, instance.Id, cancellationToken));
+
+    private Task<bool> IsMemberOfActivePoolAsync(Guid teamId, Guid poolId, Guid instanceId,
+        CancellationToken cancellationToken) =>
+        (from pm in db.AgentPoolMember.AsNoTracking()
+         join p in db.AgentPool.AsNoTracking()
+             on new { pm.TeamId, Id = pm.PoolId } equals new { p.TeamId, p.Id }
+         where pm.TeamId == teamId
+             && pm.PoolId == poolId
+             && pm.AgentInstanceId == instanceId
+             && p.DeletedDate == null
+         select pm.PoolId).AnyAsync(cancellationToken);
 
     private async Task<HashSet<string>> LoadInstanceLabelsAsync(AgentInstance instance, CancellationToken cancellationToken)
     {
@@ -1061,13 +1322,36 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         return grants.ToHashSet();
     }
 
-    private Task<bool> IsInstanceBusyAsync(AgentInstance instance, CancellationToken cancellationToken) =>
-        db.AgentRunDispatch.AsNoTracking().AnyAsync(row => row.TeamId == instance.TeamId
-            && row.AgentInstanceId == instance.Id && row.LeaseGeneration > 0
+    public Task<int> CountActiveDispatchesAsync(Guid teamId, Guid instanceId, CancellationToken cancellationToken) =>
+        db.AgentRunDispatch.AsNoTracking().CountAsync(row => row.TeamId == teamId
+            && row.AgentInstanceId == instanceId && row.LeaseGeneration > 0
             && (row.DispatchState == AgentDispatchStates.Leased
                 || row.DispatchState == AgentDispatchStates.StartGranted
                 || row.DispatchState == AgentDispatchStates.Started
                 || row.DispatchState == AgentDispatchStates.Uncertain), cancellationToken);
+
+    public async Task<IReadOnlyDictionary<Guid, int>> CountActiveDispatchesBatchAsync(Guid teamId,
+        IReadOnlyCollection<Guid> instanceIds, CancellationToken cancellationToken)
+    {
+        if (instanceIds.Count == 0) return new Dictionary<Guid, int>();
+        var ids = instanceIds.Distinct().ToArray();
+        var rows = await db.AgentRunDispatch.AsNoTracking()
+            .Where(row => row.TeamId == teamId
+                && row.AgentInstanceId != null
+                && ids.Contains(row.AgentInstanceId.Value)
+                && row.LeaseGeneration > 0
+                && (row.DispatchState == AgentDispatchStates.Leased
+                    || row.DispatchState == AgentDispatchStates.StartGranted
+                    || row.DispatchState == AgentDispatchStates.Started
+                    || row.DispatchState == AgentDispatchStates.Uncertain))
+            .GroupBy(row => row.AgentInstanceId!.Value)
+            .Select(group => new { InstanceId = group.Key, Count = group.Count() })
+            .ToListAsync(cancellationToken);
+        return rows.ToDictionary(row => row.InstanceId, row => row.Count);
+    }
+
+    private async Task<bool> IsInstanceBusyAsync(AgentInstance instance, CancellationToken cancellationToken) =>
+        await CountActiveDispatchesAsync(instance.TeamId, instance.Id, cancellationToken) >= instance.MaxConcurrentRuns;
 
     private async Task<bool> IsWriterMemberAsync(Guid teamId, Guid? userId, CancellationToken cancellationToken) =>
         userId is { } owner && await db.TeamMembership.AsNoTracking().AnyAsync(row => row.TeamId == teamId
@@ -1110,20 +1394,27 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         return normalized.Length > maxLength ? (null, true) : (normalized, false);
     }
 
+    private static string? CanonicalizeSelectorJson(string? json) =>
+        json == null ? null : BoardDispatchSelector.Serialize(BoardDispatchSelector.Parse(json));
+
     private static bool Matches(CardDispatchRow row, string mode, Guid? assigneeUserId, Guid? instanceId,
-        DateTimeOffset? deadline, string? commitSha, string? acceptance) =>
+        Guid? poolId, string? selectorJson, DateTimeOffset? deadline, string? commitSha, string? acceptance) =>
         row.DispatchMode == mode
         && row.TargetAssigneeUserId == assigneeUserId
         && row.TargetAgentInstanceId == instanceId
+        && row.TargetAgentPoolId == poolId
+        && string.Equals(CanonicalizeSelectorJson(row.DispatchSelectorJson), CanonicalizeSelectorJson(selectorJson), StringComparison.Ordinal)
         && row.DispatchDeadlineAt.HasValue && (deadline == null || row.DispatchDeadlineAt == deadline)
         && string.Equals(row.DispatchCommitSha, commitSha, StringComparison.Ordinal)
         && string.Equals(row.DispatchAcceptanceCriteria, acceptance, StringComparison.Ordinal);
 
     private static bool Matches(BoardDispatchView row, string mode, Guid? assigneeUserId, Guid? instanceId,
-        DateTimeOffset? deadline, string? commitSha, string? acceptance) =>
+        Guid? poolId, string? selectorJson, DateTimeOffset? deadline, string? commitSha, string? acceptance) =>
         row.DispatchMode == mode
         && row.TargetAssigneeUserId == assigneeUserId
         && row.TargetAgentInstanceId == instanceId
+        && row.TargetAgentPoolId == poolId
+        && string.Equals(CanonicalizeSelectorJson(row.DispatchSelectorJson), CanonicalizeSelectorJson(selectorJson), StringComparison.Ordinal)
         && (deadline == null || row.DispatchDeadlineAt == deadline)
         && string.Equals(row.CommitSha, commitSha, StringComparison.Ordinal)
         && string.Equals(row.AcceptanceCriteria, acceptance, StringComparison.Ordinal);
@@ -1132,7 +1423,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         row.ExecutionRequestId, row.TeamId, row.BoardId, row.CardId, row.AssignmentRevision,
         row.DispatchMode, row.TargetAssigneeUserId, row.TargetAgentInstanceId,
         row.DispatchDeadlineAt, row.CommitSha, row.AcceptanceCriteria,
-        row.CurrentAgentRunId, row.ClosedAt, row.CloseReason);
+        row.CurrentAgentRunId, row.ClosedAt, row.CloseReason,
+        row.TargetAgentPoolId, row.DispatchSelectorJson);
 
     private sealed record CardDispatchRow(
         Guid Id,
@@ -1151,6 +1443,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         string? DispatchMode,
         Guid? TargetAssigneeUserId,
         Guid? TargetAgentInstanceId,
+        Guid? TargetAgentPoolId,
+        string? DispatchSelectorJson,
         DateTimeOffset? DispatchDeadlineAt,
         string? DispatchCommitSha,
         string? DispatchAcceptanceCriteria,
@@ -1167,6 +1461,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
         string DispatchMode,
         Guid? TargetAssigneeUserId,
         Guid? TargetAgentInstanceId,
+        Guid? TargetAgentPoolId,
+        string? DispatchSelectorJson,
         DateTimeOffset DispatchDeadlineAt,
         string? CommitSha,
         string? AcceptanceCriteria,
@@ -1181,7 +1477,8 @@ public sealed class BoardDispatchLifecycleService(CodeSpaceDbContext db,
     {
         public BoardEligibilityAssignment ToAssignment() => new(
             ExecutionRequestId, BoardId, CardId, AssignmentRevision, DispatchMode,
-            TargetAssigneeUserId, TargetAgentInstanceId, DispatchDeadlineAt, CommitSha, AcceptanceCriteria);
+            TargetAssigneeUserId, TargetAgentInstanceId, DispatchDeadlineAt, CommitSha, AcceptanceCriteria,
+            TargetAgentPoolId, DispatchSelectorJson);
 
         public BoardEligibilityCard ToCard() => new(
             RepositoryId, LabelsJson, Title, DescriptionMd, RepositoryId == null || RepositoryFullPath != null);

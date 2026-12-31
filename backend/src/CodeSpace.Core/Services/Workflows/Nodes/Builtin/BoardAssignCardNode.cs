@@ -40,8 +40,20 @@ public sealed class BoardAssignCardNode : INodeRuntime
               "properties": {
                 "cardId": { "type": "string", "format": "uuid", "description": "Card UUID." },
                 "assigneeUserId": { "type": "string", "format": "uuid", "x-selector": "user", "description": "Optional team member UUID. Omit to return the card to the team pool." },
-                "dispatchMode": { "type": "string", "enum": ["Member", "Instance", "Builtin"], "x-enumLabels": { "Member": "Member", "Instance": "Agent instance", "Builtin": "Built-in" }, "description": "Optional WP5 dispatch mode. When any WP5 dispatch parameter is provided, routes through WP5 board dispatch." },
+                "dispatchMode": { "type": "string", "enum": ["Member", "Instance", "Builtin", "Pool"], "x-enumLabels": { "Member": "Member", "Instance": "Agent instance", "Builtin": "Built-in", "Pool": "Agent pool" }, "description": "Optional WP5 dispatch mode. When any WP5 dispatch parameter is provided, routes through WP5 board dispatch." },
                 "targetAgentInstanceId": { "type": "string", "format": "uuid", "description": "Optional target agent instance UUID (required for Instance mode)." },
+                "targetAgentPoolId": { "type": "string", "format": "uuid", "x-selector": "agentPool", "description": "Optional target agent pool UUID (required for Pool mode)." },
+                "dispatchSelector": {
+                  "type": "object",
+                  "properties": {
+                    "strategy": { "type": "string", "enum": ["least_busy"], "description": "Optional routing strategy override." },
+                    "requiredLabels": { "type": "array", "items": { "type": "string" }, "description": "Extra capability labels merged with card labels." },
+                    "preferredHarness": { "type": "string", "description": "Preferred harness prioritized before load ratio." },
+                    "requiredCapabilities": { "type": "array", "items": { "type": "string" }, "description": "Required skill/MCP names (optional skill: or mcp: prefix)." }
+                  },
+                  "additionalProperties": false,
+                  "description": "Optional selector override merged with the target pool default selector (Pool mode only)."
+                },
                 "executionRequestId": { "type": "string", "format": "uuid", "description": "Optional stable execution request ID for idempotent WP5 dispatch retries." },
                 "dispatchDeadlineAt": { "type": "string", "format": "date-time", "description": "Optional ISO-8601 dispatch deadline timestamp." },
                 "dispatchTimeoutSeconds": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Optional WP5 dispatch window in seconds when dispatchDeadlineAt is omitted." },

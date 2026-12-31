@@ -43,22 +43,37 @@ public sealed class AgentInstancePorts(CodeSpaceDbContext db, TimeProvider clock
     {
         if (!AgentInstanceProfileMetadata.TryNormalizeDeviceLabel(record.DeviceLabel, out var deviceLabel))
             throw AgentInstanceException.Invalid();
-        return db.Database.ExecuteSqlInterpolatedAsync($"""
-            INSERT INTO agent_instance_presence (team_id, agent_instance_id, last_seen_at, device_label)
-            SELECT team_id, id, {record.ReceivedAt.ToUniversalTime()}, {deviceLabel} FROM agent_instance
-            WHERE team_id = {record.TeamId} AND id = {record.AgentInstanceId} AND lifecycle_status <> 'Revoked'
-              AND EXISTS (SELECT 1 FROM team WHERE id = {record.TeamId} AND deleted_date IS NULL)
+        if (!AgentInstanceProfileMetadata.TryNormalizeMappedRepositoryIds(record.MappedRepositoryIds, out var mappedRepositoryIds))
+            throw AgentInstanceException.Invalid();
+        var receivedAt = record.ReceivedAt.ToUniversalTime();
+        var reportedCapabilitiesJson = mappedRepositoryIds is null
+            ? null
+            : AgentInstanceProfileMetadata.SerializeReportedCapabilities(mappedRepositoryIds, receivedAt);
+        return db.Database.ExecuteSqlInterpolatedAsync($$"""
+            INSERT INTO agent_instance_presence (team_id, agent_instance_id, last_seen_at, device_label, reported_capabilities_jsonb)
+            SELECT team_id, id, {{receivedAt}}, {{deviceLabel}}, COALESCE(CAST({{reportedCapabilitiesJson}} AS jsonb), '{}'::jsonb)
+            FROM agent_instance
+            WHERE team_id = {{record.TeamId}} AND id = {{record.AgentInstanceId}} AND lifecycle_status <> 'Revoked'
+              AND EXISTS (SELECT 1 FROM team WHERE id = {{record.TeamId}} AND deleted_date IS NULL)
             FOR SHARE
             ON CONFLICT (agent_instance_id) DO UPDATE
               SET last_seen_at = EXCLUDED.last_seen_at,
-                  device_label = COALESCE(EXCLUDED.device_label, agent_instance_presence.device_label)
+                  device_label = COALESCE(EXCLUDED.device_label, agent_instance_presence.device_label),
+                  reported_capabilities_jsonb = CASE
+                    WHEN CAST({{reportedCapabilitiesJson}} AS jsonb) IS NULL THEN agent_instance_presence.reported_capabilities_jsonb
+                    ELSE CAST({{reportedCapabilitiesJson}} AS jsonb)
+                  END
             WHERE agent_instance_presence.team_id = EXCLUDED.team_id
               AND (
                 agent_instance_presence.last_seen_at < EXCLUDED.last_seen_at
                 OR (
                   agent_instance_presence.last_seen_at = EXCLUDED.last_seen_at
-                  AND EXCLUDED.device_label IS NOT NULL
-                  AND agent_instance_presence.device_label IS DISTINCT FROM EXCLUDED.device_label
+                  AND (
+                    (EXCLUDED.device_label IS NOT NULL
+                      AND agent_instance_presence.device_label IS DISTINCT FROM EXCLUDED.device_label)
+                    OR (CAST({{reportedCapabilitiesJson}} AS jsonb) IS NOT NULL
+                      AND agent_instance_presence.reported_capabilities_jsonb IS DISTINCT FROM CAST({{reportedCapabilitiesJson}} AS jsonb))
+                  )
                 )
               )
             """, cancellationToken);

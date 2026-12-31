@@ -871,6 +871,178 @@ a.ai-instance-card:hover .ai-instance-chevron {
   color: var(--muted);
 }
 
+/* ---------- Concurrency, dispatch scope & pools ---------- */
+.ai-pill-scope {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.ai-pill-scope[data-scope="TeamPool"] {
+  background: color-mix(in srgb, var(--good) 12%, var(--panel));
+  border-color: color-mix(in srgb, var(--good) 32%, transparent);
+  color: color-mix(in srgb, var(--good) 85%, var(--ink));
+}
+.ai-pill-scope[data-eligible="true"] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: color-mix(in srgb, var(--accent) 88%, var(--ink));
+}
+.ai-pill-scope[data-warn="true"] {
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel));
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+  color: color-mix(in srgb, var(--warn) 85%, var(--ink));
+}
+
+.ai-concurrency-dd {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+.ai-concurrency-select {
+  min-height: 28px;
+  padding: 2px 8px;
+  font-size: 12.5px;
+}
+.ai-field-hint {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.ai-scope-control {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ai-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--panel);
+  flex-shrink: 0;
+  transition: background var(--dur, 130ms) var(--ease, ease), border-color var(--dur, 130ms) var(--ease, ease);
+}
+.ai-switch[aria-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.ai-switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform var(--dur, 130ms) var(--ease, ease), background var(--dur, 130ms) var(--ease, ease);
+}
+.ai-switch[aria-checked="true"] .ai-switch-thumb {
+  transform: translateX(14px);
+  background: #fff;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ai-switch, .ai-switch-thumb { transition: none; }
+}
+
+.ai-pool-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ai-pool-metrics {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ai-pool-drawer {
+  width: min(640px, 96vw);
+}
+.ai-pool-member-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ai-pool-member-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.ai-pool-member-row[data-selected="true"] {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: color-mix(in srgb, var(--accent-soft) 40%, var(--panel));
+}
+.ai-pool-member-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ai-pool-member-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  cursor: pointer;
+}
+.ai-pool-member-check input[type="checkbox"] {
+  margin-top: 3px;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+.ai-pool-member-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.ai-pool-member-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.ai-pool-member-scope-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+.ai-pool-drawer-foot {
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
 /* ---------- Responsive ---------- */
 @media (max-width: 840px) {
   .ai-config-grid { grid-template-columns: 1fr; }

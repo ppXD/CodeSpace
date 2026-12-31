@@ -13,6 +13,9 @@ public static class AgentInstanceProfileMetadata
     public const int MaxCapabilityItems = 50;
     public const int MaxCapabilityInputItems = MaxCapabilityItems * 4;
     public const int MaxCapabilityNameLength = 128;
+    public const int MaxMappedRepositoryIds = 500;
+    public const int MinMaxConcurrentRuns = 1;
+    public const int MaxMaxConcurrentRuns = 8;
 
     public static bool TryNormalizeDeviceLabel(string? value, out string? normalized)
     {
@@ -119,6 +122,85 @@ public static class AgentInstanceProfileMetadata
                 SkillNames = skills,
                 McpServerNames = mcps,
             };
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    public static bool TryNormalizeMappedRepositoryIds(
+        IReadOnlyList<Guid>? values,
+        out IReadOnlyList<Guid>? normalized)
+    {
+        if (values is null)
+        {
+            normalized = null;
+            return true;
+        }
+        if (values.Count == 0)
+        {
+            normalized = [];
+            return true;
+        }
+        if (values.Count > MaxMappedRepositoryIds)
+        {
+            normalized = null;
+            return false;
+        }
+
+        var unique = new HashSet<Guid>(values.Count);
+        foreach (var id in values)
+        {
+            if (id == Guid.Empty)
+            {
+                normalized = null;
+                return false;
+            }
+            unique.Add(id);
+        }
+
+        normalized = unique.Order().ToArray();
+        return true;
+    }
+
+    public static string SerializeReportedCapabilities(IReadOnlyList<Guid> repoIds, DateTimeOffset reportedAt)
+    {
+        if (!TryNormalizeMappedRepositoryIds(repoIds, out var normalized) || normalized is null)
+            throw AgentInstanceException.Invalid();
+        return JsonSerializer.Serialize(new
+        {
+            MappedRepositoryIds = normalized,
+            ReportedAt = reportedAt.ToUniversalTime(),
+        }, AgentJson.Options);
+    }
+
+    public static IReadOnlySet<Guid>? ParseMappedRepositoryIds(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        var trimmed = json.Trim();
+        if (trimmed == "{}") return null;
+
+        try
+        {
+            using var document = JsonDocument.Parse(trimmed);
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("mappedRepositoryIds", out var property)
+                || property.ValueKind != JsonValueKind.Array)
+                return null;
+
+            var ids = new HashSet<Guid>();
+            foreach (var item in property.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String
+                    && Guid.TryParse(item.GetString(), out var id)
+                    && id != Guid.Empty)
+                {
+                    ids.Add(id);
+                    if (ids.Count >= MaxMappedRepositoryIds) break;
+                }
+            }
+            return ids;
         }
         catch (JsonException)
         {

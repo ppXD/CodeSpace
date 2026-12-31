@@ -36,6 +36,8 @@ public sealed class AgentDispatchBoardAssignmentConfiguration : IEntityTypeConfi
         builder.Property(row => row.DispatchMode).HasColumnName("dispatch_mode").HasMaxLength(32);
         builder.Property(row => row.TargetAssigneeUserId).HasColumnName("target_assignee_user_id");
         builder.Property(row => row.TargetAgentInstanceId).HasColumnName("target_agent_instance_id");
+        builder.Property(row => row.TargetAgentPoolId).HasColumnName("target_agent_pool_id");
+        builder.Property(row => row.DispatchSelectorJson).HasColumnName("dispatch_selector_jsonb").HasColumnType("jsonb");
         builder.Property(row => row.DispatchDeadlineAt).HasColumnName("dispatch_deadline_at");
         builder.Property(row => row.CommitSha).HasColumnName("commit_sha").HasMaxLength(128);
         builder.Property(row => row.AcceptanceCriteria).HasColumnName("acceptance_criteria");
@@ -46,6 +48,10 @@ public sealed class AgentDispatchBoardAssignmentConfiguration : IEntityTypeConfi
         builder.Property(row => row.UpdatedAt).HasColumnName("updated_at").HasDefaultValueSql("NOW()");
         builder.HasOne<AgentInstance>().WithMany()
             .HasForeignKey(row => row.TargetAgentInstanceId).OnDelete(DeleteBehavior.Restrict);
+        builder.HasOne<AgentPool>().WithMany()
+            .HasForeignKey(row => new { row.TeamId, row.TargetAgentPoolId })
+            .HasPrincipalKey(p => new { p.TeamId, p.Id })
+            .OnDelete(DeleteBehavior.Restrict);
         builder.HasIndex(row => new { row.TeamId, row.CardId, row.AssignmentRevision }).IsUnique()
             .HasDatabaseName("ak_agent_dispatch_board_revision");
     }

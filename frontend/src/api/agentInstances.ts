@@ -3,6 +3,8 @@ import { fetchJson } from "./request";
 
 export type AgentInstanceAction = "pause" | "resume" | "revoke" | "labels" | "repository-grants" | "settings" | "rotate";
 export type AgentDispatchState = "Queued" | "Leased" | "StartGranted" | "Started" | "Uncertain" | "Settled";
+export type AgentInstanceDispatchScope = "OwnerAssignedOnly" | "TeamPool";
+export type AgentInstanceSourceOrigin = "manual" | "metis_bot" | "cloud";
 
 export interface AgentInstanceCapabilitiesSummary {
   skillNames: string[];
@@ -23,6 +25,10 @@ export interface AgentInstanceDto {
   pauseReason: "Manual" | "Logout" | null;
   autoAcceptEnabled: boolean;
   requireLabelMatch?: boolean;
+  maxConcurrentRuns?: number;
+  dispatchScope?: AgentInstanceDispatchScope;
+  sourceOrigin?: AgentInstanceSourceOrigin | string;
+  activeRunCount?: number;
   capabilitiesSummary?: AgentInstanceCapabilitiesSummary | null;
   lastSeenAt: string | null;
   connectionStatus: "NeverConnected" | "Online" | "Offline";
@@ -30,8 +36,15 @@ export interface AgentInstanceDto {
   // 缺失表示不可见，空数组表示有权查看且没有记录。
   labels?: string[];
   repositoryIds?: string[];
+  mappedRepositoryIds?: string[];
   allowedActions: AgentInstanceAction[];
   version: number;
+}
+
+export interface UpdateAgentInstanceSettingsInput {
+  version: number;
+  maxConcurrentRuns?: number;
+  dispatchScope?: AgentInstanceDispatchScope;
 }
 
 export interface AgentInstancePage<T> {
@@ -97,4 +110,7 @@ export const agentInstancesApi = {
 
   submitTrial: (id: string, input: { prompt?: string; requestId?: string } = {}, signal?: AbortSignal) =>
     fetchJson<AgentInstanceTrialResult>(`${instancePath(id)}/trials`, { method: "POST", body: JSON.stringify(input), signal }),
+
+  updateSettings: (id: string, input: UpdateAgentInstanceSettingsInput, signal?: AbortSignal) =>
+    fetchJson<AgentInstanceDto>(`${instancePath(id)}/settings`, { method: "PATCH", body: JSON.stringify(input), signal }),
 };

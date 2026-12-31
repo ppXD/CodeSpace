@@ -48,7 +48,8 @@ public record RunCompletedNotice(Guid AgentRunId, Guid LeaseId, long LeaseGenera
 public record RunCompletedAck(string? Error);
 public sealed record HeartbeatNotice(Guid? AgentRunId = null, Guid? LeaseId = null,
     [property: JsonNumberHandling(WriteAsString | AllowReadingFromString)] long? LeaseGeneration = null,
-    string? DeviceLabel = null);
+    string? DeviceLabel = null,
+    IReadOnlyList<Guid>? MappedRepositoryIds = null);
 public sealed record HeartbeatAck(string? Error, DateTimeOffset ServerTime, DateTimeOffset? LeaseExpiresAt);
 public record ReconcileRequest(Guid AgentRunId, string? ExternalSessionRef);
 public record ReconcileAck(string? Error, DispatchLease? Lease);

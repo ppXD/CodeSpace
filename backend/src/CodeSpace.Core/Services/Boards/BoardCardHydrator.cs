@@ -65,6 +65,7 @@ internal static class BoardCardHydrator
         }
         var leaseIds = cards.Where(c => c.ActiveLeaseId.HasValue).Select(c => c.ActiveLeaseId!.Value).Distinct().ToList();
         var instanceIds = cards.Where(c => c.TargetAgentInstanceId.HasValue).Select(c => c.TargetAgentInstanceId!.Value).Distinct().ToList();
+        var poolIds = cards.Where(c => c.TargetAgentPoolId.HasValue).Select(c => c.TargetAgentPoolId!.Value).Distinct().ToList();
 
         var leases = leaseIds.Count == 0
             ? new Dictionary<Guid, BoardCardLease>()
@@ -151,6 +152,12 @@ internal static class BoardCardHydrator
                 .Select(r => new { r.Id, r.FullPath, r.DefaultBranch })
                 .ToListAsync(cancellationToken).ConfigureAwait(false))
                 .ToDictionary(r => r.Id, r => (r.FullPath, r.DefaultBranch));
+
+        var pools = poolIds.Count == 0
+            ? new Dictionary<Guid, string>()
+            : await db.AgentPool.AsNoTracking()
+                .Where(p => p.TeamId == teamId && poolIds.Contains(p.Id))
+                .ToDictionaryAsync(p => p.Id, p => p.Name, cancellationToken).ConfigureAwait(false);
 
         var users = userIds.Count == 0
             ? new Dictionary<Guid, string>()
@@ -272,6 +279,11 @@ internal static class BoardCardHydrator
                 TargetAgentInstanceName = c.TargetAgentInstanceId.HasValue
                     ? ResolveInstanceDisplayName(c.TargetAgentInstanceId.Value)
                     : null,
+                TargetAgentPoolId = c.TargetAgentPoolId,
+                TargetAgentPoolName = c.TargetAgentPoolId.HasValue
+                    ? pools.GetValueOrDefault(c.TargetAgentPoolId.Value)
+                    : null,
+                DispatchSelector = BoardDispatchSelector.Parse(c.DispatchSelectorJson),
                 TargetAssigneeUserId = c.TargetAssigneeUserId,
                 TargetAssigneeUserName = c.TargetAssigneeUserId.HasValue
                     ? users.GetValueOrDefault(c.TargetAssigneeUserId.Value)

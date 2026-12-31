@@ -125,11 +125,13 @@ export function resolveActiveAgentName(card: BoardCardDto): string | null {
       builtinAgentName(card)
       ?? nonEmpty(card.lastAgentName)
       ?? nonEmpty(card.targetAgentInstanceName)
-      ?? (card.dispatchMode === "Builtin"
-        ? "Builtin agent"
-        : member
-          ? `${member.trim()}'s agent`
-          : "Dispatched agent")
+      ?? (card.dispatchMode === "Pool"
+        ? nonEmpty(card.targetAgentPoolName) ?? "Pool agent"
+        : card.dispatchMode === "Builtin"
+          ? "Builtin agent"
+          : member
+            ? `${member.trim()}'s agent`
+            : "Dispatched agent")
     );
   }
   return null;
@@ -143,6 +145,7 @@ export function resolveQueuedTargetLabel(card: BoardCardDto): string | null {
   if (card.dispatchManaged === true) {
     if (!hasOpenWp5Dispatch(card)) return null;
     if (card.dispatchMode === "Builtin") return builtinAgentName(card) ?? "Builtin agent";
+    if (card.dispatchMode === "Pool") return nonEmpty(card.targetAgentPoolName) ?? "Agent pool";
     const instanceName = nonEmpty(card.targetAgentInstanceName);
     if (instanceName) return instanceName;
     const member = nonEmpty(card.targetAssigneeUserName) ?? nonEmpty(card.assigneeUserName);
@@ -165,6 +168,9 @@ export function resolveDispatchTargetLabel(card: BoardCardDto): string | null {
   }
   if (card.dispatchMode === "Instance") {
     return nonEmpty(card.targetAgentInstanceName) ?? nonEmpty(card.targetAgentInstanceId) ?? "Agent instance";
+  }
+  if (card.dispatchMode === "Pool") {
+    return nonEmpty(card.targetAgentPoolName) ?? nonEmpty(card.targetAgentPoolId) ?? "Agent pool";
   }
   if (card.dispatchMode === "Member") {
     return nonEmpty(card.targetAssigneeUserName) ?? nonEmpty(card.assigneeUserName) ?? "Team member";
@@ -407,6 +413,7 @@ export function formatDispatchMode(mode: string | null | undefined): string {
   switch (mode) {
     case "Member": return "Member";
     case "Instance": return "Instance";
+    case "Pool": return "Pool";
     case "Builtin": return "Builtin";
     default: return mode ? mode : "Unknown";
   }

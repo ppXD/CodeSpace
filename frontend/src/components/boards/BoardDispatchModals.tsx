@@ -98,6 +98,8 @@ function DispatchForm({ card, isRedispatch = false, teamSlug, onClose, onDispatc
         setError({ title: "Target required", message: "Select a team member before dispatching." });
       } else if (picker.kind === "Instance") {
         setError({ title: "Target required", message: "Select an agent instance before dispatching." });
+      } else if (picker.kind === "Pool") {
+        setError({ title: "Target required", message: "Select an agent pool before dispatching." });
       } else if (picker.kind === "Agent") {
         setError({ title: "Target required", message: "Select an available team agent before dispatching." });
       } else {

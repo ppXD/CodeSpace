@@ -19,6 +19,8 @@ public sealed record RegisterAgentInstanceCommand : ICommand<AgentInstanceBindin
     public string? Description { get; init; }
     public string? HostDeviceKey { get; init; }
     public bool RequireLabelMatch { get; init; }
+    public int? MaxConcurrentRuns { get; init; }
+    public string? SourceOrigin { get; init; }
     public AgentInstanceCapabilitiesSummary? CapabilitiesSummary { get; init; }
     public required IReadOnlyList<Guid> RepositoryIds { get; init; }
     public bool AutoAcceptEnabled { get; init; }
@@ -46,7 +48,8 @@ public sealed record ReplaceAgentInstanceGrantsCommand(Guid Id, long Version, IR
 public sealed record ChangeAgentInstanceStateCommand(Guid Id, long Version, string Action,
     string? PauseReason = null, bool? AutoAcceptEnabled = null, string? Model = null,
     string? DisplayName = null, string? Description = null, string? HostDeviceKey = null,
-    bool? RequireLabelMatch = null, AgentInstanceCapabilitiesSummary? CapabilitiesSummary = null)
+    bool? RequireLabelMatch = null, AgentInstanceCapabilitiesSummary? CapabilitiesSummary = null,
+    int? MaxConcurrentRuns = null, string? DispatchScope = null)
     : ICommand<AgentInstanceDto>, IRequireTeamPermission
 {
     public string RequiredPermission => TeamPermissions.AgentsWrite;

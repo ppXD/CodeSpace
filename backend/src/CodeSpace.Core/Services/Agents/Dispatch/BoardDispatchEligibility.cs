@@ -19,7 +19,9 @@ public sealed record BoardEligibilityAssignment(
     Guid? TargetAgentInstanceId,
     DateTimeOffset DispatchDeadlineAt,
     string? CommitSha,
-    string? AcceptanceCriteria);
+    string? AcceptanceCriteria,
+    Guid? TargetAgentPoolId = null,
+    string? DispatchSelectorJson = null);
 
 /// <summary>看板卡片上参与资格判定的内容。</summary>
 public sealed record BoardEligibilityCard(
@@ -37,7 +39,17 @@ public sealed record BoardEligibilityState(
     IReadOnlySet<string> InstanceLabels,
     IReadOnlySet<Guid> ActiveRepositoryGrants,
     bool InstanceBusy,
-    bool WriterMember);
+    bool WriterMember,
+    bool MemberOfTargetPool = false,
+    IReadOnlySet<Guid>? MappedRepositoryIds = null,
+    IReadOnlySet<string>? InstanceCapabilities = null);
+
+public sealed record LeastBusyCandidate(
+    Guid InstanceId,
+    string Harness,
+    int ActiveCount,
+    int MaxConcurrentRuns,
+    DateTimeOffset LastSeenAt);
 
 public sealed record BoardEligibilityVerdict(bool Eligible, string? Reason, DispatchAssignment? Dispatch = null);
 
@@ -48,10 +60,64 @@ public static class BoardDispatchEligibility
 {
     public const string Ineligible = "Ineligible";
     public const string Paused = "Paused";
+    public const string NotInPool = "NotInPool";
+    public const string PoolScopeDisabled = "PoolScopeDisabled";
     public const string LabelMismatch = "LabelMismatch";
+    public const string CapabilityMismatch = "CapabilityMismatch";
     public const string RepositoryNotGranted = "RepositoryNotGranted";
+    public const string RepositoryNotMapped = "RepositoryNotMapped";
     public const string InstanceBusy = "InstanceBusy";
     public const string Stale = "Stale";
+
+    private const string SkillPrefix = "skill:";
+    private const string McpPrefix = "mcp:";
+
+    public static IReadOnlySet<string> ParseCapabilities(string? profileSummaryJson)
+    {
+        var summary = AgentInstanceProfileMetadata.ParseSummary(profileSummaryJson);
+        if (summary is null) return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var capabilities = new HashSet<string>(
+            summary.SkillNames.Count + summary.McpServerNames.Count,
+            StringComparer.OrdinalIgnoreCase);
+        foreach (var skill in summary.SkillNames)
+        {
+            if (!string.IsNullOrWhiteSpace(skill))
+                capabilities.Add(SkillPrefix + skill.Trim());
+        }
+        foreach (var mcp in summary.McpServerNames)
+        {
+            if (!string.IsNullOrWhiteSpace(mcp))
+                capabilities.Add(McpPrefix + mcp.Trim());
+        }
+        return capabilities;
+    }
+
+    public static int CompareLeastBusy(LeastBusyCandidate left, LeastBusyCandidate right, string? preferredHarness)
+    {
+        var trimmedPreferred = string.IsNullOrWhiteSpace(preferredHarness) ? null : preferredHarness.Trim();
+        if (trimmedPreferred is not null)
+        {
+            var leftPreferred = string.Equals(left.Harness?.Trim(), trimmedPreferred, StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+            var rightPreferred = string.Equals(right.Harness?.Trim(), trimmedPreferred, StringComparison.OrdinalIgnoreCase) ? 0 : 1;
+            var preferredCmp = leftPreferred.CompareTo(rightPreferred);
+            if (preferredCmp != 0) return preferredCmp;
+        }
+
+        // Cross-multiply with long to avoid floating-point rounding drift and int overflow.
+        var leftMax = Math.Max(1, left.MaxConcurrentRuns);
+        var rightMax = Math.Max(1, right.MaxConcurrentRuns);
+        var ratioCmp = ((long)left.ActiveCount * rightMax).CompareTo((long)right.ActiveCount * leftMax);
+        if (ratioCmp != 0) return ratioCmp;
+
+        var activeCmp = left.ActiveCount.CompareTo(right.ActiveCount);
+        if (activeCmp != 0) return activeCmp;
+
+        var seenCmp = right.LastSeenAt.CompareTo(left.LastSeenAt);
+        if (seenCmp != 0) return seenCmp;
+
+        return left.InstanceId.CompareTo(right.InstanceId);
+    }
 
     public static IReadOnlyList<string> ParseLabels(string? json)
     {
@@ -79,6 +145,9 @@ public static class BoardDispatchEligibility
             AgentDispatchTargetModes.Member => assignment.TargetAgentInstanceId == null
                 && assignment.TargetAssigneeUserId != null
                 && assignment.TargetAssigneeUserId == instance.OwnerUserId,
+            AgentDispatchTargetModes.Pool => assignment.TargetAgentPoolId != null
+                && assignment.TargetAgentInstanceId == null
+                && assignment.TargetAssigneeUserId == null,
             _ => false
         };
 
@@ -95,7 +164,9 @@ public static class BoardDispatchEligibility
         view.TargetAgentInstanceId,
         view.DispatchDeadlineAt,
         view.CommitSha,
-        view.AcceptanceCriteria);
+        view.AcceptanceCriteria,
+        view.TargetAgentPoolId,
+        view.DispatchSelectorJson);
 
     public static BoardEligibilityVerdict Evaluate(BoardEligibilityState state, string claimMode,
         DateTimeOffset now, bool forClaim)
@@ -111,23 +182,55 @@ public static class BoardDispatchEligibility
         if (state.Assignment.DispatchDeadlineAt <= now)
             return Not(Stale);
 
-        var cardLabels = ParseLabels(state.Card.LabelsJson);
-        if (cardLabels.Count == 0)
+        var isPool = state.Assignment.DispatchMode == AgentDispatchTargetModes.Pool;
+        if (isPool)
         {
-            if (state.Assignment.DispatchMode == AgentDispatchTargetModes.Member
-                && state.Instance.RequireLabelMatch)
+            if (!state.MemberOfTargetPool)
+                return Not(NotInPool);
+            if (state.Instance.DispatchScope != AgentInstanceDispatchScopes.TeamPool)
+                return Not(PoolScopeDisabled);
+        }
+
+        var selector = BoardDispatchSelector.Parse(state.Assignment.DispatchSelectorJson);
+        var effectiveLabels = MergeLabels(ParseLabels(state.Card.LabelsJson), selector?.RequiredLabels);
+        if (effectiveLabels.Count == 0)
+        {
+            if (state.Instance.RequireLabelMatch
+                && state.Assignment.DispatchMode is AgentDispatchTargetModes.Member or AgentDispatchTargetModes.Pool)
                 return Not(LabelMismatch);
         }
         else
         {
             var instanceLabels = state.InstanceLabels.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (cardLabels.Any(label => !instanceLabels.Contains(label)))
+            if (effectiveLabels.Any(label => !instanceLabels.Contains(label)))
                 return Not(LabelMismatch);
         }
 
-        if (state.Card.RepositoryId is { } repositoryId
-            && (!state.Card.RepositoryVisible || !state.ActiveRepositoryGrants.Contains(repositoryId)))
-            return Not(RepositoryNotGranted);
+        if (selector?.RequiredCapabilities is { Count: > 0 } requiredCapabilities)
+        {
+            var rawCapabilities = state.InstanceCapabilities ?? ParseCapabilities(state.Instance.ProfileSummaryJson);
+            var capabilities = rawCapabilities is HashSet<string> set && Equals(set.Comparer, StringComparer.OrdinalIgnoreCase)
+                ? set
+                : rawCapabilities.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (requiredCapabilities.Any(req => !HasCapability(capabilities, req)))
+                return Not(CapabilityMismatch);
+        }
+
+        if (state.Card.RepositoryId is { } repositoryId)
+        {
+            if (!state.Card.RepositoryVisible || !state.ActiveRepositoryGrants.Contains(repositoryId))
+                return Not(RepositoryNotGranted);
+
+            if (isPool)
+            {
+                if (state.MappedRepositoryIds is null || !state.MappedRepositoryIds.Contains(repositoryId))
+                    return Not(RepositoryNotMapped);
+            }
+            else if (state.MappedRepositoryIds is not null && !state.MappedRepositoryIds.Contains(repositoryId))
+            {
+                return Not(RepositoryNotMapped);
+            }
+        }
 
         if (state.InstanceBusy)
             return Not(InstanceBusy);
@@ -155,6 +258,36 @@ public static class BoardDispatchEligibility
             state.Assignment.AssignmentRevision,
             task,
             state.Assignment.DispatchDeadlineAt));
+    }
+
+    private static List<string> MergeLabels(IReadOnlyList<string> cardLabels, IReadOnlyList<string>? selectorLabels)
+    {
+        var merged = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var label in cardLabels)
+            merged.Add(label);
+        if (selectorLabels is not null)
+        {
+            foreach (var label in selectorLabels)
+            {
+                if (!string.IsNullOrWhiteSpace(label))
+                    merged.Add(label.Trim().ToLowerInvariant());
+            }
+        }
+        return merged.ToList();
+    }
+
+    private static bool HasCapability(HashSet<string> capabilities, string? rawRequired)
+    {
+        if (string.IsNullOrWhiteSpace(rawRequired)) return false;
+        var required = rawRequired.Trim();
+        if (required.StartsWith(SkillPrefix, StringComparison.OrdinalIgnoreCase))
+            return required.Length > SkillPrefix.Length && capabilities.Contains(required);
+        if (required.StartsWith(McpPrefix, StringComparison.OrdinalIgnoreCase))
+            return required.Length > McpPrefix.Length && capabilities.Contains(required);
+
+        return capabilities.Contains(required)
+            || capabilities.Contains(SkillPrefix + required)
+            || capabilities.Contains(McpPrefix + required);
     }
 
     private static BoardEligibilityVerdict Not(string reason) => new(false, reason);

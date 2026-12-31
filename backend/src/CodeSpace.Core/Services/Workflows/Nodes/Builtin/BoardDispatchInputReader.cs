@@ -8,6 +8,49 @@ namespace CodeSpace.Core.Services.Workflows.Nodes.Builtin;
 
 internal static class BoardDispatchInputReader
 {
+    private static readonly JsonSerializerOptions SelectorJsonOptions = new(JsonSerializerDefaults.Web);
+
+    private static bool TryReadOptionalSelector(
+        NodeRunContext context,
+        string key,
+        out BoardDispatchSelector? selector,
+        out string? error)
+    {
+        selector = null;
+        error = null;
+        if (!context.Inputs.TryGetValue(key, out var el) || el.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+            return true;
+        if (el.ValueKind != JsonValueKind.Object)
+        {
+            error = $"Input '{key}' must be an object.";
+            return false;
+        }
+
+        BoardDispatchSelector? parsed;
+        try
+        {
+            parsed = JsonSerializer.Deserialize<BoardDispatchSelector>(el.GetRawText(), SelectorJsonOptions);
+        }
+        catch (JsonException)
+        {
+            error = $"Input '{key}' must match the dispatch selector schema.";
+            return false;
+        }
+
+        var normalized = BoardDispatchSelector.NormalizeAndValidate(null, parsed, out var selectorError);
+        if (selectorError != null || normalized == null)
+        {
+            error = selectorError ?? $"Input '{key}' must match the dispatch selector schema.";
+            return false;
+        }
+
+        // Preserve omitted strategy as null so ResolveTargetAsync inherits the pool's own default strategy.
+        selector = string.IsNullOrWhiteSpace(parsed?.Strategy)
+            ? normalized with { Strategy = null }
+            : normalized;
+        return true;
+    }
+
     private static bool TryReadOptionalDateTimeOffset(NodeRunContext context, string key, out DateTimeOffset? value, out string? error)
     {
         value = null;
@@ -38,7 +81,8 @@ internal static class BoardDispatchInputReader
     {
         dispatchInput = null;
         if (!BoardNodeHelpers.TryEnsureNoSecretsInFields(context,
-            ["dispatchMode", "targetAgentInstanceId", "executionRequestId", "dispatchDeadlineAt",
+            ["dispatchMode", "targetAgentInstanceId", "targetAgentPoolId", "dispatchSelector",
+             "executionRequestId", "dispatchDeadlineAt",
              "dispatchTimeoutSeconds", "commitSha", "acceptanceCriteria", "agentDefinitionId", "harness", "model"], out error))
             return false;
 
@@ -47,6 +91,10 @@ internal static class BoardDispatchInputReader
         if (!BoardNodeHelpers.TryReadOptionalGuid(context, "agentDefinitionId", out var agentDefinitionId, out error, failOnBoundEmpty: true))
             return false;
         if (!BoardNodeHelpers.TryReadOptionalGuid(context, "targetAgentInstanceId", out var targetInstanceId, out error))
+            return false;
+        if (!BoardNodeHelpers.TryReadOptionalGuid(context, "targetAgentPoolId", out var targetPoolId, out error))
+            return false;
+        if (!TryReadOptionalSelector(context, "dispatchSelector", out var dispatchSelector, out error))
             return false;
         if (!BoardNodeHelpers.TryReadOptionalGuid(context, "executionRequestId", out var executionRequestId, out error))
             return false;
@@ -80,6 +128,8 @@ internal static class BoardDispatchInputReader
 
         var hasWp5DispatchFields = rawMode != null
             || targetInstanceId.HasValue
+            || targetPoolId.HasValue
+            || dispatchSelector != null
             || executionRequestId.HasValue
             || deadlineAt.HasValue
             || timeoutSeconds.HasValue
@@ -96,6 +146,10 @@ internal static class BoardDispatchInputReader
         {
             resolvedMode = rawMode;
         }
+        else if (targetPoolId.HasValue)
+        {
+            resolvedMode = AgentDispatchTargetModes.Pool;
+        }
         else if (targetInstanceId.HasValue)
         {
             resolvedMode = AgentDispatchTargetModes.Instance;
@@ -106,7 +160,27 @@ internal static class BoardDispatchInputReader
         }
         else
         {
-            error = "Input 'dispatchMode' (Member, Instance, or Builtin) is required when using WP5 dispatch parameters without assigneeUserId or targetAgentInstanceId.";
+            error = "Input 'dispatchMode' (Member, Instance, Builtin, or Pool) is required when using WP5 dispatch parameters without assigneeUserId, targetAgentInstanceId, or targetAgentPoolId.";
+            return false;
+        }
+
+        var isPool = string.Equals(resolvedMode, AgentDispatchTargetModes.Pool, StringComparison.OrdinalIgnoreCase);
+        if (isPool)
+        {
+            if (!targetPoolId.HasValue)
+            {
+                error = "Input 'targetAgentPoolId' is required when 'dispatchMode' is Pool.";
+                return false;
+            }
+            if (targetInstanceId.HasValue)
+            {
+                error = "Input 'targetAgentPoolId' cannot be combined with 'targetAgentInstanceId'.";
+                return false;
+            }
+        }
+        else if (targetPoolId.HasValue || dispatchSelector != null)
+        {
+            error = "Inputs 'targetAgentPoolId' and 'dispatchSelector' require 'dispatchMode' to be Pool.";
             return false;
         }
 
@@ -116,6 +190,8 @@ internal static class BoardDispatchInputReader
             TargetMode = resolvedMode,
             TargetUserId = isMember ? assigneeUserId : null,
             TargetAgentInstanceId = targetInstanceId,
+            TargetAgentPoolId = targetPoolId,
+            DispatchSelector = dispatchSelector,
             AgentDefinitionId = agentDefinitionId,
             ExecutionRequestId = executionRequestId,
             DispatchDeadlineAt = deadlineAt,

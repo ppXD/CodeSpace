@@ -36,6 +36,8 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         "board_card_event",
         "agent_run",
         "agent_instance",
+        "agent_pool",
+        "agent_pool_member",
         "agent_instance_trial",
         "agent_run_dispatch",
         "agent_run_dispatch_event",
@@ -111,7 +113,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         firstJournal.Distinct(StringComparer.Ordinal).Count().ShouldBe(firstJournal.Count, "同一脚本不得重复记账");
         AssertDispatchIndexOrder(firstJournal);
 
-        await AssertDispatchIndexesAsync(database.ConnectionString);
+        await AssertDispatchIndexesAsync(database.ConnectionString, postConcurrencyMigration: true);
 
         new DbUpRunner(database.ConnectionString).Run();
 
@@ -269,7 +271,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             journal1.Count.ShouldBe(expectedFinalScripts.Count);
             journal1.ShouldBe(expectedFinalScripts, ignoreOrder: true);
             AssertDispatchIndexOrder(journal1);
-            await AssertKeyIndexesAsync(freshDb.ConnectionString);
+            await AssertKeyIndexesAsync(freshDb.ConnectionString, postConcurrencyMigration: true);
             await VerifyBoardDispatchIntegrationSchemaAsync(freshDb.ConnectionString);
             await AssertLeaseDispatchExclusivityConstraintEnforcedAsync(freshDb.ConnectionString);
 
@@ -298,7 +300,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             journalAfterUpgrade.Count.ShouldBe(expectedFinalScripts.Count);
             journalAfterUpgrade.ShouldBe(expectedFinalScripts, ignoreOrder: true);
             await VerifyBoardStateAsync(boardOnlyDb.ConnectionString, identity, boardMarker);
-            await AssertKeyIndexesAsync(boardOnlyDb.ConnectionString);
+            await AssertKeyIndexesAsync(boardOnlyDb.ConnectionString, postConcurrencyMigration: true);
             await VerifyWp5BackfillAsync(boardOnlyDb.ConnectionString);
             await VerifyBoardDispatchIntegrationSchemaAsync(boardOnlyDb.ConnectionString);
             await AssertLeaseDispatchExclusivityConstraintEnforcedAsync(boardOnlyDb.ConnectionString);
@@ -346,7 +348,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             journalAfterUpgrade.Last().ShouldBe(postIntegrationScripts[^1]);
 
             await VerifyDispatchStateAsync(dispatchOnlyDb.ConnectionString, identity, dispatchMarker);
-            await AssertKeyIndexesAsync(dispatchOnlyDb.ConnectionString);
+            await AssertKeyIndexesAsync(dispatchOnlyDb.ConnectionString, postConcurrencyMigration: true);
             await VerifyWp5BackfillAsync(dispatchOnlyDb.ConnectionString);
             await VerifyBoardDispatchIntegrationSchemaAsync(dispatchOnlyDb.ConnectionString);
             await AssertLeaseDispatchExclusivityConstraintEnforcedAsync(dispatchOnlyDb.ConnectionString);
@@ -396,7 +398,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             await VerifyBoardStateAsync(dualLegacyDb.ConnectionString, identity, boardMarker);
             await VerifyDispatchStateAsync(dualLegacyDb.ConnectionString, identity, dispatchMarker);
             await VerifyLegacyWp5DispatchedCardAsync(dualLegacyDb.ConnectionString, wp5CardId);
-            await AssertKeyIndexesAsync(dualLegacyDb.ConnectionString);
+            await AssertKeyIndexesAsync(dualLegacyDb.ConnectionString, postConcurrencyMigration: true);
             await VerifyWp5BackfillAsync(dualLegacyDb.ConnectionString);
             await VerifyBoardDispatchIntegrationSchemaAsync(dualLegacyDb.ConnectionString);
             await AssertLeaseDispatchExclusivityConstraintEnforcedAsync(dualLegacyDb.ConnectionString);
@@ -1775,13 +1777,13 @@ public sealed class AgentDispatchMigrationCompatibilityTests
         reader.IsDBNull(5).ShouldBeTrue();
     }
 
-    private static async Task AssertKeyIndexesAsync(string connectionString)
+    private static async Task AssertKeyIndexesAsync(string connectionString, bool postConcurrencyMigration = false)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
 
         await AssertBoardIndexesAsync(connection);
-        await AssertDispatchIndexesAsync(connection);
+        await AssertDispatchIndexesAsync(connection, postConcurrencyMigration);
     }
 
     private static async Task AssertBoardIndexesAsync(NpgsqlConnection connection)
@@ -1825,14 +1827,14 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             "deleted_date IS NULL");
     }
 
-    private static async Task AssertDispatchIndexesAsync(string connectionString)
+    private static async Task AssertDispatchIndexesAsync(string connectionString, bool postConcurrencyMigration = false)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
-        await AssertDispatchIndexesAsync(connection);
+        await AssertDispatchIndexesAsync(connection, postConcurrencyMigration);
     }
 
-    private static async Task AssertDispatchIndexesAsync(NpgsqlConnection connection)
+    private static async Task AssertDispatchIndexesAsync(NpgsqlConnection connection, bool postConcurrencyMigration = false)
     {
         await AssertIndexAsync(
             connection,
@@ -1888,7 +1890,7 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             "source_kind",
             "source_id",
             "execution_request_id");
-        await AssertActiveDispatchIndexesAsync(connection);
+        await AssertActiveDispatchIndexesAsync(connection, postConcurrencyMigration);
         await AssertIndexAsync(
             connection,
             "ux_agent_run_dispatch_claim_request",
@@ -1927,7 +1929,9 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             "delivered_at IS NULL");
     }
 
-    private static async Task AssertActiveDispatchIndexesAsync(NpgsqlConnection connection)
+    private static async Task AssertActiveDispatchIndexesAsync(
+        NpgsqlConnection connection,
+        bool postConcurrencyMigration = false)
     {
         // 由同一 PostgreSQL 实例规范化期望谓词，避免依赖版本特有的类型转换及 IN 展开格式。
         await using var transaction = await connection.BeginTransactionAsync();
@@ -1938,11 +1942,36 @@ public sealed class AgentDispatchMigrationCompatibilityTests
             CREATE UNIQUE INDEX expected_instance_slot ON expected_dispatch (team_id, agent_instance_id)
                 WHERE agent_instance_id IS NOT NULL AND lease_generation > 0
                   AND dispatch_state IN ('Leased', 'StartGranted', 'Started', 'Uncertain');
+            CREATE INDEX expected_instance_lookup ON expected_dispatch (team_id, agent_instance_id)
+                WHERE agent_instance_id IS NOT NULL AND lease_generation > 0
+                  AND dispatch_state IN ('Leased', 'StartGranted', 'Started', 'Uncertain');
             """);
 
-        foreach (var suffix in new[] { "board_card", "instance_slot" })
+        var checks = postConcurrencyMigration
+            ? new[]
+            {
+                (Name: "ux_agent_run_dispatch_active_board_card", Expected: "pg_temp.expected_board_card", Unique: true),
+                (Name: "ix_agent_run_dispatch_active_instance", Expected: "pg_temp.expected_instance_lookup", Unique: false),
+            }
+            : new[]
+            {
+                (Name: "ux_agent_run_dispatch_active_board_card", Expected: "pg_temp.expected_board_card", Unique: true),
+                (Name: "ux_agent_run_dispatch_active_instance_slot", Expected: "pg_temp.expected_instance_slot", Unique: true),
+            };
+
+        if (postConcurrencyMigration)
         {
-            var name = $"ux_agent_run_dispatch_active_{suffix}";
+            await using var dropped = new NpgsqlCommand(
+                "SELECT to_regclass('public.ux_agent_run_dispatch_active_instance_slot') IS NULL",
+                connection,
+                transaction);
+            ((bool)(await dropped.ExecuteScalarAsync())!)
+                .ShouldBeTrue("0270 升级后必须移除旧单槽唯一索引 ux_agent_run_dispatch_active_instance_slot");
+        }
+
+        foreach (var check in checks)
+        {
+            var name = check.Name;
             await using var command = new NpgsqlCommand("""
                 SELECT actual.indisunique, actual.indisvalid, actual.indisready, actual.indislive,
                        ARRAY(SELECT pg_get_indexdef(actual.indexrelid, position, false)
@@ -1956,10 +1985,10 @@ public sealed class AgentDispatchMigrationCompatibilityTests
                   AND expected.indexrelid = to_regclass(@expected)
                 """, connection, transaction);
             command.Parameters.AddWithValue("actual", $"public.{name}");
-            command.Parameters.AddWithValue("expected", $"pg_temp.expected_{suffix}");
+            command.Parameters.AddWithValue("expected", check.Expected);
             await using var reader = await command.ExecuteReaderAsync();
             (await reader.ReadAsync()).ShouldBeTrue($"派发表缺少索引 {name}");
-            reader.GetBoolean(0).ShouldBeTrue($"{name} 必须唯一");
+            reader.GetBoolean(0).ShouldBe(check.Unique, $"{name} 的唯一性不符合预期");
             reader.GetBoolean(1).ShouldBeTrue($"{name} 必须有效");
             reader.GetBoolean(2).ShouldBeTrue($"{name} 必须可写");
             reader.GetBoolean(3).ShouldBeTrue($"{name} 必须处于存活状态");

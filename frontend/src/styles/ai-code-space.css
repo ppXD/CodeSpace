@@ -8951,6 +8951,31 @@ input.lt3-chip2-add::placeholder { color: var(--accent); opacity: 0.75; }
   flex-shrink: 0;
 }
 
+.mdl .brd-pool-advanced {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 8px 12px;
+  background: var(--panel-2);
+}
+
+.mdl .brd-pool-advanced > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+  user-select: none;
+}
+
+.mdl .brd-pool-advanced[open] > summary {
+  margin-bottom: 10px;
+}
+
+.mdl .brd-pool-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .mdl .brd-checkbox-row {
   display: flex;
   align-items: flex-start;

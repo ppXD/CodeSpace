@@ -1,3 +1,4 @@
+using CodeSpace.Messages.Agents;
 using CodeSpace.Messages.Enums;
 
 namespace CodeSpace.Messages.Dtos.Boards;
@@ -95,6 +96,9 @@ public sealed record BoardCardDto
     public string? DispatchMode { get; init; }
     public Guid? TargetAgentInstanceId { get; init; }
     public string? TargetAgentInstanceName { get; init; }
+    public Guid? TargetAgentPoolId { get; init; }
+    public string? TargetAgentPoolName { get; init; }
+    public BoardDispatchSelector? DispatchSelector { get; init; }
     public Guid? TargetAssigneeUserId { get; init; }
     public string? TargetAssigneeUserName { get; init; }
     public Guid? AgentDefinitionId { get; init; }
@@ -197,6 +201,8 @@ public sealed record DispatchBoardCardResult
     public required string DispatchMode { get; init; }
     public Guid? TargetAssigneeUserId { get; init; }
     public Guid? TargetAgentInstanceId { get; init; }
+    public Guid? TargetAgentPoolId { get; init; }
+    public BoardDispatchSelector? DispatchSelector { get; init; }
     public required DateTimeOffset DispatchDeadlineAt { get; init; }
     public string? CommitSha { get; init; }
     public string? AcceptanceCriteria { get; init; }
@@ -220,6 +226,8 @@ public sealed record CreateAndDispatchBoardCardResult
     public required string DispatchMode { get; init; }
     public Guid? TargetAssigneeUserId { get; init; }
     public Guid? TargetAgentInstanceId { get; init; }
+    public Guid? TargetAgentPoolId { get; init; }
+    public BoardDispatchSelector? DispatchSelector { get; init; }
     public required DateTimeOffset DispatchDeadlineAt { get; init; }
     public string? CommitSha { get; init; }
     public string? AcceptanceCriteria { get; init; }

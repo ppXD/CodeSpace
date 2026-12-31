@@ -106,6 +106,8 @@ public class CodeSpaceDbContext : DbContext, IUnitOfWork, IDataProtectionKeyCont
     public DbSet<MessageReference> MessageReference => Set<MessageReference>();
     public DbSet<UserProviderIdentity> UserProviderIdentity => Set<UserProviderIdentity>();
     public DbSet<AgentInstance> AgentInstance => Set<AgentInstance>();
+    public DbSet<AgentPool> AgentPool => Set<AgentPool>();
+    public DbSet<AgentPoolMember> AgentPoolMember => Set<AgentPoolMember>();
     public DbSet<AgentInstanceTrial> AgentInstanceTrial => Set<AgentInstanceTrial>();
     public DbSet<AgentInstancePresence> AgentInstancePresence => Set<AgentInstancePresence>();
     public DbSet<AgentInstanceLabel> AgentInstanceLabel => Set<AgentInstanceLabel>();
